@@ -329,6 +329,7 @@ export function createInboxSession(db, opts = {}) {
         name: r.name,
         is_self: r.id === sessionId,
         online: isPidAlive(r.pid),
+        pid: r.pid,
         harness: r.harness,
         branch: r.branch,
         cwd: r.cwd,

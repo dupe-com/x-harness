@@ -257,6 +257,66 @@ try {
   assert.equal(claudeStopLoop.code, 0);
   assert.deepEqual(claudeStopLoop.data, {});
 
+  // 7d. Regression: Stop hook does NOT block on a different live session's unread in the same cwd
+  // Spawn a sibling agy MCP server under a separate intermediate host process (different ppid).
+  const siblingWrapper = spawn(
+    RUNTIME,
+    [
+      "-e",
+      `import { spawn } from "node:child_process";
+       const child = spawn(${JSON.stringify(RUNTIME)}, [${JSON.stringify(BIN)}, "serve"], {
+         env: process.env,
+         stdio: ["pipe", "pipe", "pipe"],
+       });
+       process.stdin.pipe(child.stdin);
+       child.stdout.pipe(process.stdout);
+       child.on("exit", (c) => process.exit(c ?? 0));`,
+    ],
+    {
+      env: { ...process.env, AGENT_INBOX_DB: DB_PATH, AGENT_INBOX_HARNESS: "agy" },
+      stdio: ["pipe", "pipe", "pipe"],
+    }
+  );
+  const sendRpc = (proc, id, method, params = {}) =>
+    new Promise((res) => {
+      let buf = "";
+      const onData = (chunk) => {
+        buf += String(chunk);
+        let idx;
+        while ((idx = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.id === id) {
+            proc.stdout.off("data", onData);
+            res(msg);
+          }
+        }
+      };
+      proc.stdout.on("data", onData);
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  try {
+    await sendRpc(siblingWrapper, 1, "initialize", { protocolVersion: "2025-03-26" });
+    await sendRpc(siblingWrapper, 2, "tools/call", {
+      name: "inbox_register",
+      arguments: { name: "agy-sibling", summary: "Different host session in same cwd" },
+    });
+    // Send unread to agy-sibling only; agy-review (our host process) has 0 unread
+    await claude.callTool("inbox_send", { to: "agy-sibling", body: "Only for sibling" });
+
+    const agyStopNoLeak = await runHookCmd(["--harness", "agy", "--event", "Stop"], {
+      hookEventName: "Stop",
+      continuationActive: false,
+      cwd: process.cwd(),
+    });
+    assert.equal(agyStopNoLeak.code, 0);
+    assert.deepEqual(agyStopNoLeak.data, {});
+  } finally {
+    siblingWrapper.kill();
+  }
+
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {
   agy1.close();

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -439,6 +440,55 @@ export async function runWatch(argv) {
   }
 }
 
+function getProcessParentMap() {
+  try {
+    const res = spawnSync("ps", ["-eo", "pid=,ppid="], {
+      encoding: "utf8",
+      timeout: 1000,
+    });
+    if (res.status !== 0 || !res.stdout) return null;
+    const map = new Map();
+    for (const line of res.stdout.split("\n")) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (m) map.set(Number(m[1]), Number(m[2]));
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+function resolveHookHandles(candidates) {
+  if (candidates.length === 0) return [];
+
+  const pidMap = getProcessParentMap();
+  if (pidMap) {
+    const hookAncestors = new Map();
+    let cur = process.pid;
+    for (let depth = 0; depth <= 12 && cur > 1; depth++) {
+      if (hookAncestors.has(cur)) break;
+      hookAncestors.set(cur, depth);
+      cur = pidMap.get(cur) ?? 0;
+    }
+
+    const matched = [];
+    for (const a of candidates) {
+      const agentPpid = pidMap.get(a.pid);
+      if (agentPpid && hookAncestors.has(agentPpid)) {
+        matched.push({ name: a.name, depth: hookAncestors.get(agentPpid) });
+      }
+    }
+
+    if (matched.length > 0) {
+      const minDepth = Math.min(...matched.map((m) => m.depth));
+      return matched.filter((m) => m.depth === minDepth).map((m) => m.name);
+    }
+  }
+
+  // Only fall back to cwd matching when unambiguous; never block on a sibling session's unread.
+  return candidates.length === 1 ? [candidates[0].name] : [];
+}
+
 function formatUnreadNotice(entries) {
   const sections = [];
   for (const { handle, messages } of entries) {
@@ -531,13 +581,12 @@ export async function runHook(argv) {
       handles = [flags.name.trim()];
     } else {
       const online = session.listAgents(false);
-      handles = online
-        .filter((a) => {
-          if (a.harness !== harness) return false;
-          if (!targetCwd) return true;
-          return normalizePath(a.cwd) === targetCwd;
-        })
-        .map((a) => a.name);
+      const candidates = online.filter((a) => {
+        if (a.harness !== harness) return false;
+        if (!targetCwd) return true;
+        return normalizePath(a.cwd) === targetCwd;
+      });
+      handles = resolveHookHandles(candidates);
     }
 
     const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
