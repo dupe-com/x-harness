@@ -154,6 +154,73 @@ try {
   assert.equal(peerCheck.data.count, 1);
   assert.equal(peerCheck.data.messages[0].body, "Preview deployed");
 
+  // 7. Lifecycle hooks (`PreInvocation` for agy, `UserPromptSubmit` for claude)
+  const runHookCmd = (args, stdinObj) =>
+    new Promise((resolveHook, rejectHook) => {
+      const p = spawn(RUNTIME, [BIN, "hook", ...args], {
+        env: { ...process.env, AGENT_INBOX_DB: DB_PATH },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      p.stdout.setEncoding("utf8");
+      p.stdout.on("data", (d) => (out += d));
+      p.on("error", rejectHook);
+      p.on("exit", (code) => resolveHook({ code, data: JSON.parse(out.trim()) }));
+      p.stdin.end(JSON.stringify(stdinObj));
+    });
+
+  // 7a. No unread -> {}
+  const emptyHook = await runHookCmd(["--harness", "agy"], {
+    hookEventName: "PreInvocation",
+    invocationNum: 1,
+    cwd: process.cwd(),
+  });
+  assert.equal(emptyHook.code, 0);
+  assert.deepEqual(emptyHook.data, {});
+
+  // 7b. Unread message for agy -> injects systemMessage on invocationNum=1, skips invocationNum=2, does not mark read
+  await claude.callTool("inbox_send", {
+    to: "agy-review",
+    subject: "Hook test",
+    body: "Please check src/api.mjs",
+  });
+  const agyHook1 = await runHookCmd(["--harness", "agy"], {
+    hookEventName: "PreInvocation",
+    invocationNum: 1,
+    cwd: process.cwd(),
+  });
+  assert.equal(agyHook1.code, 0);
+  const injected = agyHook1.data.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+  assert.ok(injected.includes("claude-api"), `Expected sender in hook output: ${injected}`);
+  assert.ok(injected.includes("Hook test"), `Expected subject in hook output: ${injected}`);
+  assert.ok(injected.includes("Please check src/api.mjs"), `Expected body in hook output: ${injected}`);
+
+  const agyHook2 = await runHookCmd(["--harness", "agy"], {
+    hookEventName: "PreInvocation",
+    invocationNum: 2,
+    cwd: process.cwd(),
+  });
+  assert.equal(agyHook2.code, 0);
+  assert.deepEqual(agyHook2.data, {});
+
+  // Peek must be non-destructive: inbox_check still returns the unread message
+  const agyAfterHook = await agy1.callTool("inbox_check");
+  assert.equal(agyAfterHook.data.count, 1);
+
+  // 7c. Unread message for claude -> injects hookSpecificOutput.additionalContext
+  await agy1.callTool("inbox_send", {
+    to: "claude-api",
+    subject: "Claude hook",
+    body: "CI is green",
+  });
+  const claudeHook = await runHookCmd(["--harness", "claude"], {
+    hook_event_name: "UserPromptSubmit",
+    cwd: process.cwd(),
+  });
+  assert.equal(claudeHook.code, 0);
+  assert.equal(claudeHook.data.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+  assert.ok(claudeHook.data.hookSpecificOutput?.additionalContext?.includes("CI is green"));
+
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {
   agy1.close();

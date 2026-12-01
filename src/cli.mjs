@@ -1,4 +1,13 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +44,50 @@ function getRuntimeInvocation() {
   };
 }
 
+function shellQuote(arg) {
+  return /[^a-zA-Z0-9_./:-]/.test(arg) ? JSON.stringify(arg) : arg;
+}
+
+function getHookCommand(harness) {
+  return `${shellQuote(process.execPath)} ${shellQuote(BIN_PATH)} hook --harness ${harness}`;
+}
+
+function normalizePath(p) {
+  if (!p) return null;
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+async function readStdinText() {
+  if (process.stdin.isTTY) return "";
+  return await new Promise((resolvePromise) => {
+    let data = "";
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolvePromise(data);
+      }
+    };
+    const timer = setTimeout(finish, 300);
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      data += chunk;
+    });
+    process.stdin.on("end", () => {
+      clearTimeout(timer);
+      finish();
+    });
+    process.stdin.on("error", () => {
+      clearTimeout(timer);
+      finish();
+    });
+  });
+}
+
 function readJsonSafe(path) {
   if (!existsSync(path)) return {};
   const txt = readFileSync(path, "utf8").trim();
@@ -60,6 +113,7 @@ function getHarnessSpecs(home = homedir()) {
       label: "Antigravity (agy)",
       detectDir: join(home, ".gemini"),
       configPath: join(home, ".gemini", "config", "mcp_config.json"),
+      hookConfigPath: join(home, ".gemini", "config", "hooks.json"),
       install() {
         const data = readJsonSafe(this.configPath);
         data.mcpServers = data.mcpServers || {};
@@ -81,11 +135,36 @@ function getHarnessSpecs(home = homedir()) {
       isConfigured() {
         return Boolean(readJsonSafe(this.configPath).mcpServers?.["agent-inbox"]);
       },
+      installHook() {
+        const data = readJsonSafe(this.hookConfigPath);
+        data["agent-inbox"] = {
+          PreInvocation: [
+            {
+              type: "command",
+              command: getHookCommand("agy"),
+              timeout: 5,
+            },
+          ],
+        };
+        writeJsonSafe(this.hookConfigPath, data, 0o600);
+      },
+      uninstallHook() {
+        if (!existsSync(this.hookConfigPath)) return false;
+        const data = readJsonSafe(this.hookConfigPath);
+        if (!data["agent-inbox"]) return false;
+        delete data["agent-inbox"];
+        writeJsonSafe(this.hookConfigPath, data, 0o600);
+        return true;
+      },
+      isHookConfigured() {
+        return Boolean(readJsonSafe(this.hookConfigPath)["agent-inbox"]?.PreInvocation?.length);
+      },
     },
     claude: {
       label: "Claude Code",
       detectDir: join(home, ".claude"),
       configPath: join(home, ".claude.json"),
+      hookConfigPath: join(home, ".claude", "settings.json"),
       install() {
         const data = readJsonSafe(this.configPath);
         data.mcpServers = data.mcpServers || {};
@@ -106,6 +185,56 @@ function getHarnessSpecs(home = homedir()) {
       },
       isConfigured() {
         return Boolean(readJsonSafe(this.configPath).mcpServers?.["agent-inbox"]);
+      },
+      installHook() {
+        const data = readJsonSafe(this.hookConfigPath);
+        data.hooks = data.hooks || {};
+        const existing = Array.isArray(data.hooks.UserPromptSubmit) ? data.hooks.UserPromptSubmit : [];
+        const isInboxEntry = (entry) =>
+          Array.isArray(entry?.hooks) &&
+          entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"));
+        const filtered = existing.filter((entry) => !isInboxEntry(entry));
+        filtered.push({
+          matcher: "",
+          hooks: [
+            {
+              type: "command",
+              command: getHookCommand("claude"),
+              timeout: 5,
+            },
+          ],
+        });
+        data.hooks.UserPromptSubmit = filtered;
+        writeJsonSafe(this.hookConfigPath, data, 0o600);
+      },
+      uninstallHook() {
+        if (!existsSync(this.hookConfigPath)) return false;
+        const data = readJsonSafe(this.hookConfigPath);
+        const existing = data.hooks?.UserPromptSubmit;
+        if (!Array.isArray(existing)) return false;
+        const isInboxEntry = (entry) =>
+          Array.isArray(entry?.hooks) &&
+          entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"));
+        const filtered = existing.filter((entry) => !isInboxEntry(entry));
+        if (filtered.length === existing.length) return false;
+        if (filtered.length === 0) {
+          delete data.hooks.UserPromptSubmit;
+        } else {
+          data.hooks.UserPromptSubmit = filtered;
+        }
+        writeJsonSafe(this.hookConfigPath, data, 0o600);
+        return true;
+      },
+      isHookConfigured() {
+        const existing = readJsonSafe(this.hookConfigPath).hooks?.UserPromptSubmit;
+        return (
+          Array.isArray(existing) &&
+          existing.some(
+            (entry) =>
+              Array.isArray(entry?.hooks) &&
+              entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"))
+          )
+        );
       },
     },
     codex: {
@@ -245,6 +374,140 @@ export async function runWatch(argv) {
   }
 }
 
+function formatUnreadNotice(entries) {
+  const sections = [];
+  for (const { handle, messages } of entries) {
+    const plural = messages.length === 1 ? "message" : "messages";
+    const lines = [`[agent-inbox] ${messages.length} unread ${plural} for ${handle}:`];
+    for (const m of messages) {
+      const tag = m.to_name === "*" ? "broadcast" : m.priority === "urgent" ? "URGENT" : "dm";
+      const subj = m.subject ? ` | ${m.subject}` : "";
+      const preview = String(m.body ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200);
+      lines.push(`- [${tag}] from ${m.from_name} (${m.thread_id})${subj}: ${preview}`);
+    }
+    sections.push(lines.join("\n"));
+  }
+  sections.push("Call `inbox_check` to read full messages and mark them read.");
+  return sections.join("\n");
+}
+
+export async function runHook(argv) {
+  const flags = parseFlags(argv);
+  let payload = {};
+  try {
+    const raw = (await readStdinText()).trim();
+    if (raw) payload = JSON.parse(raw);
+  } catch {
+    // Ignore malformed or empty stdin; fail-open
+  }
+
+  const harness =
+    (typeof flags.harness === "string" && flags.harness) ||
+    (payload.hook_event_name ? "claude" : payload.hookEventName ? "agy" : null) ||
+    process.env.AGENT_INBOX_HARNESS ||
+    "agy";
+
+  // In Antigravity, PreInvocation fires before every model call in a turn.
+  // Skip intermediate invocations unless --every-invocation is explicitly passed.
+  if (
+    harness === "agy" &&
+    !flags["every-invocation"] &&
+    typeof payload.invocationNum === "number" &&
+    payload.invocationNum > 1
+  ) {
+    console.log("{}");
+    return;
+  }
+
+  const dbPath = resolveDbPath();
+  if (!existsSync(dbPath)) {
+    console.log("{}");
+    return;
+  }
+
+  const targetCwd = normalizePath(
+    (typeof flags.cwd === "string" && flags.cwd) ||
+      payload.cwd ||
+      (Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]) ||
+      process.cwd()
+  );
+
+  let db;
+  try {
+    db = await openDatabase(dbPath);
+    const session = createInboxSession(db, { autoRegister: false });
+
+    let handles;
+    if (typeof flags.name === "string" && flags.name.trim()) {
+      handles = [flags.name.trim()];
+    } else {
+      const online = session.listAgents(false);
+      handles = online
+        .filter((a) => {
+          if (a.harness !== harness) return false;
+          if (!targetCwd) return true;
+          return normalizePath(a.cwd) === targetCwd;
+        })
+        .map((a) => a.name);
+    }
+
+    const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
+    const entries = [];
+    for (const handle of handles) {
+      const messages = session.fetchMessages({
+        forName: handle,
+        includeRead: false,
+        limit: 10,
+        markRead,
+      });
+      if (messages.length > 0) {
+        entries.push({ handle, messages });
+      }
+    }
+
+    if (entries.length === 0) {
+      console.log("{}");
+      return;
+    }
+
+    const notice = formatUnreadNotice(entries);
+    if (harness === "claude") {
+      console.log(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: payload.hook_event_name || "UserPromptSubmit",
+            additionalContext: notice,
+          },
+        })
+      );
+    } else {
+      console.log(
+        JSON.stringify({
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: notice,
+              },
+            },
+          ],
+        })
+      );
+    }
+  } catch {
+    // Always fail-open so a hook never blocks the host agent
+    console.log("{}");
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+}
+
 export async function runInit(argv) {
   const flags = parseFlags(argv);
   const specs = getHarnessSpecs();
@@ -267,6 +530,10 @@ export async function runInit(argv) {
     }
     spec.install();
     console.log(`[ok] ${spec.label} -> ${spec.configPath}`);
+    if (flags.hooks && typeof spec.installHook === "function") {
+      spec.installHook();
+      console.log(`[ok] ${spec.label} hook -> ${spec.hookConfigPath}`);
+    }
   }
 
   if (!flags["no-skill"] && existsSync(SKILL_SRC)) {
@@ -297,7 +564,11 @@ export async function runStatus() {
       : existsSync(spec.detectDir)
         ? "detected (not configured)"
         : "not installed";
-    console.log(`  - ${key.padEnd(10)} ${status}`);
+    const hookSuffix =
+      typeof spec.isHookConfigured === "function"
+        ? ` [hook: ${spec.isHookConfigured() ? "on" : "off"}]`
+        : "";
+    console.log(`  - ${key.padEnd(10)} ${status}${hookSuffix}`);
   }
 
   if (existsSync(dbPath)) {
@@ -322,6 +593,9 @@ export async function runUninstall(argv) {
   for (const [, spec] of Object.entries(specs)) {
     if (spec.uninstall()) {
       console.log(`[removed] ${spec.label} (${spec.configPath})`);
+    }
+    if (typeof spec.uninstallHook === "function" && spec.uninstallHook()) {
+      console.log(`[removed] ${spec.label} hook (${spec.hookConfigPath})`);
     }
   }
   if (flags.purge) {

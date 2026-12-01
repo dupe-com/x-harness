@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-inbox hook --harness claude",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

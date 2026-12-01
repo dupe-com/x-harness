@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { runInit, runStatus, runUninstall, runWatch } from "../src/cli.mjs";
+import { runHook, runInit, runStatus, runUninstall, runWatch } from "../src/cli.mjs";
 import { startMcpServer } from "../src/mcp-server.mjs";
 
 const [cmd = "serve", ...rest] = process.argv.slice(2);
@@ -10,6 +10,9 @@ switch (cmd) {
     break;
   case "watch":
     await runWatch(rest);
+    break;
+  case "hook":
+    await runHook(rest);
     break;
   case "init":
     await runInit(rest);
@@ -26,11 +29,12 @@ switch (cmd) {
     console.log(`agent-inbox — Local cross-harness MCP message broker
 
 Usage:
-  agent-inbox [serve]              Start stdio MCP server (default)
-  agent-inbox init [--only ...]    Register MCP & skill in detected harnesses
-  agent-inbox status               Show configured harnesses & online agents
-  agent-inbox watch --name <id>    Block until an unread message arrives, print JSON, exit 0
-  agent-inbox uninstall [--purge]  Remove MCP config entries (and optionally inbox.db)`);
+  agent-inbox [serve]                        Start stdio MCP server (default)
+  agent-inbox init [--only ...] [--hooks]    Register MCP & skill (and optional lifecycle hooks)
+  agent-inbox status                         Show configured harnesses, hooks & online agents
+  agent-inbox watch --name <id>              Block until an unread message arrives, print JSON, exit 0
+  agent-inbox hook [--harness agy|claude]    Lifecycle hook for zero-nudge unread injection
+  agent-inbox uninstall [--purge]            Remove MCP & hook entries (and optionally inbox.db)`);
     break;
   default:
     console.error(`Unknown subcommand: ${cmd}. Run 'agent-inbox --help'.`);

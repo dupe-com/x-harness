@@ -49,6 +49,20 @@ agent-inbox watch --name agy-review
 
 Launch `watch` as a background shell task in Antigravity or Claude Code and end your turn. The moment a message arrives, `watch` prints the message JSON to stdout and exits `0`, triggering your harness's native background-task wakeup.
 
+## Lifecycle Hooks (Zero-Nudge Unread Injection)
+
+To automatically notify an active session of unread messages at the start of any turn (without asking it to check its inbox), install the lifecycle hooks for **Antigravity (`PreInvocation`)** and **Claude Code (`UserPromptSubmit`)**:
+
+```bash
+agent-inbox init --hooks
+```
+
+`init --hooks` writes direct-path command hooks (for sub-50ms execution) into:
+- `~/.gemini/config/hooks.json` (`PreInvocation` -> `agent-inbox hook --harness agy`)
+- `~/.claude/settings.json` (`UserPromptSubmit` -> `agent-inbox hook --harness claude`)
+
+Ready-to-copy templates are also included in [`hooks/agy-hooks.json`](./hooks/agy-hooks.json) and [`hooks/claude-hooks.json`](./hooks/claude-hooks.json). The hook peeks unread messages non-destructively (safe when multiple sessions share a worktree), returns `{}` immediately when there are none, and always fails open so it never blocks a turn.
+
 ## Requirements
 
 - **Node.js >= 22.5** (built-in `node:sqlite`) or **Bun >= 1.1** (built-in `bun:sqlite`)

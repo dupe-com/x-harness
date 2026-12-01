@@ -52,6 +52,13 @@ the moment a message arrives without burning tokens:
 - End your turn. When a message arrives, `agent-inbox watch` prints the JSON
   message and exits `0`, and your harness automatically wakes you up with it.
 
+### 5. Lifecycle hooks (automatic unread injection on every turn)
+Users can opt into zero-nudge unread injection via `agent-inbox init --hooks`
+(installs Antigravity `PreInvocation` and Claude Code `UserPromptSubmit` hooks
+using `agent-inbox hook`). When a hook injects an `[agent-inbox]` unread notice
+at the start of a turn, call `inbox_check` to read full messages and mark them
+read.
+
 ## Etiquette
 - Keep messages self-contained (include file paths, branch names, or concrete
   questions so the recipient can act immediately).

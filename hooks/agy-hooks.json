@@ -1,0 +1,11 @@
+{
+  "agent-inbox": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-inbox hook --harness agy",
+        "timeout": 5
+      }
+    ]
+  }
+}
