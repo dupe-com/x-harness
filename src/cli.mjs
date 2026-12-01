@@ -43,6 +43,7 @@ import {
   runInteractiveTriage,
   tomorrowNine,
 } from "./triage.mjs";
+import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -1295,6 +1296,76 @@ export async function runTriage(argv) {
 
   // Interactive TUI owns db.close() on exit
   runInteractiveTriage(db, { workstream });
+}
+
+export async function runOrch(argv) {
+  const flags = parseFlags(argv);
+  const [sub = "check"] = flags._;
+  const db = await openDatabase(resolveDbPath());
+
+  try {
+    if (sub === "check") {
+      const res = runOrchCheck(db, {
+        dryRun: Boolean(flags["dry-run"]),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (res.should_wake && res.wake_text) {
+        console.log(res.wake_text);
+      } else {
+        console.log(
+          `[orchestrator] Quiet (${res.workstreams.length} workstreams, ${res.lanes_today}/${res.lanes_per_day_limit} lanes today).`
+        );
+      }
+      return;
+    }
+
+    if (sub === "record") {
+      const kind = typeof flags.kind === "string" ? flags.kind : "";
+      const workstream =
+        typeof flags.workstream === "string"
+          ? flags.workstream
+          : typeof flags.ws === "string"
+            ? flags.ws
+            : "";
+      const text = typeof flags.text === "string" ? flags.text : "";
+      const ids =
+        typeof flags.ids === "string"
+          ? flags.ids
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const res = recordOrchAction(db, { kind, workstream, text, ids });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(res.message);
+      }
+      if (res.is_error) process.exit(1);
+      return;
+    }
+
+    if (sub === "digest") {
+      const res = renderOrchDigest(db, {
+        markLooked: Boolean(flags["mark-looked"]),
+        digestPath: typeof flags.out === "string" ? flags.out : undefined,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(res.digest.trimEnd());
+      }
+      return;
+    }
+
+    console.error(`Unknown orch subcommand: ${sub}. Expected: check, record, digest.`);
+    process.exit(2);
+  } finally {
+    db.close();
+  }
 }
 
 export async function runUninstall(argv) {

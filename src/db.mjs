@@ -135,6 +135,37 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_human_answers_ws_item
     ON human_answers (workstream, item_id, id);
+
+  CREATE TABLE IF NOT EXISTS orch_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    workstream TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_orch_actions_day
+    ON orch_actions (day_key, kind);
+
+  CREATE INDEX IF NOT EXISTS idx_orch_actions_ws
+    ON orch_actions (workstream, created_at);
+
+  CREATE TABLE IF NOT EXISTS orch_offers (
+    offer_key TEXT PRIMARY KEY,
+    workstream TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 1,
+    first_offered_at INTEGER NOT NULL,
+    last_offered_at INTEGER NOT NULL,
+    resolved_at INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS orch_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `;
 
 const AGENT_MIGRATIONS = [

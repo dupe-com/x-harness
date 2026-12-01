@@ -15,6 +15,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installSkills, uninstallSkills } from "../src/cli.mjs";
+import { updateWorkstreamStatus } from "../src/coord.mjs";
+import { openDatabase } from "../src/db.mjs";
 import {
   claudeProjectSlug,
   evaluateMemoryBudget,
@@ -22,6 +24,16 @@ import {
   linkProjectMemory,
   MEMORY_MAX_LINES,
 } from "../src/memory.mjs";
+import {
+  DIGEST_MAX_LINES,
+  LANES_PER_DAY,
+  PUSH_AFTER_MS,
+  recordOrchAction,
+  renderOrchDigest,
+  RETRY_AFTER_MS,
+  runOrchCheck,
+  STUCK_AFTER_MS,
+} from "../src/orch-gate.mjs";
 import { guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import { inferRole, inferWorkstream, workstreamEmoji } from "../src/workstream.mjs";
 
@@ -107,9 +119,10 @@ try {
   await claude.request("initialize", { protocolVersion: "2025-03-26" });
 
   const listed = await agy1.request("tools/list");
-  assert.equal(listed.result.tools.length, 11);
+  assert.equal(listed.result.tools.length, 14);
   const toolNames = new Set(listed.result.tools.map((t) => t.name));
   assert.ok(toolNames.has("coord_status") && toolNames.has("coord_board") && toolNames.has("coord_sessions"));
+  assert.ok(toolNames.has("orch_check") && toolNames.has("orch_record") && toolNames.has("orch_digest"));
 
   // 2. Concurrent startup auto-naming: clean suffix (-2) with no truncation/crash
   const w1 = await agy1.callTool("inbox_whoami");
@@ -709,6 +722,196 @@ try {
     const cliCoord = await runCli(["coord", "status", "chat", "--json"]);
     assert.equal(cliCoord.code, 0, cliCoord.stderr);
     assert.equal(JSON.parse(cliCoord.stdout).workstream, "chat");
+
+    // 13. Zero-token Orchestrator gate: push, stuck nudge, offer/retry/drop, 3/ws + 10/day + 1-restart/day caps, denial & digest
+    const orchDbPath = join(mirrorDir, "orch-test.db");
+    const orchDb = await openDatabase(orchDbPath);
+    try {
+      const t0 = Date.UTC(2026, 6, 15, 14, 0, 0); // 10:00am EDT
+      // Insert a live coordinator (using current process.pid so isPidAlive === true)
+      orchDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, branch, pid, role, workstream, state, registered_at, last_seen_at)
+         VALUES ('c1', 'claude-frag-coord', 'claude', '/tmp/frag-coord', 'main', ?, 'coordinator', 'frag', 'idle', ?, ?)`,
+        process.pid,
+        t0,
+        t0
+      );
+      updateWorkstreamStatus(orchDb, {
+        workstream: "frag",
+        actor: "claude-frag-coord",
+        ownerAgent: "claude-frag-coord",
+        now: t0,
+        upsert: [
+          { id: "ask-1", section: "waiting", text: "Approve schema migration?" },
+          { id: "lane-1", section: "in_flight", text: "Fixing buy links" },
+        ],
+      });
+
+      // At +20m: nothing aged past 30m/60m -> zero-token quiet check!
+      const cQuiet = runOrchCheck(orchDb, { now: t0 + 20 * 60_000 });
+      assert.equal(cQuiet.should_wake, false);
+      assert.equal(cQuiet.candidates.length, 0);
+
+      // At +35m: ask-1 triggers 30m safety-net push
+      const cPush = runOrchCheck(orchDb, { now: t0 + PUSH_AFTER_MS + 5 * 60_000 });
+      assert.equal(cPush.should_wake, true);
+      assert.equal(cPush.candidates.length, 1);
+      assert.equal(cPush.candidates[0].kind, "push");
+      assert.deepEqual(cPush.candidates[0].ids, ["ask-1"]);
+
+      // Offer-once: +10m later, still unrecorded -> NOT re-offered
+      const cNoRepeat = runOrchCheck(orchDb, { now: t0 + PUSH_AFTER_MS + 15 * 60_000 });
+      assert.equal(cNoRepeat.candidates.some((c) => c.kind === "push"), false);
+
+      // Retry-once: after RETRY_AFTER_MS (60m), unrecorded push IS offered once more
+      const tRetry = t0 + PUSH_AFTER_MS + 5 * 60_000 + RETRY_AFTER_MS + 60_000;
+      const cRetry = runOrchCheck(orchDb, { now: tRetry });
+      assert.ok(cRetry.candidates.some((c) => c.key === "push:frag:ask-1"));
+      // Also by now lane-1 has exceeded STUCK_AFTER_MS (60m) -> nudge offered!
+      assert.ok(cRetry.candidates.some((c) => c.kind === "nudge" && c.ids.includes("lane-1")));
+
+      // Recording nudge without ids fails; with ids succeeds
+      const badNudge = recordOrchAction(orchDb, {
+        kind: "nudge",
+        workstream: "frag",
+        text: "Nudged lane-1",
+        now: tRetry + 1000,
+      });
+      assert.equal(badNudge.is_error, true);
+      const okNudge = recordOrchAction(orchDb, {
+        kind: "nudge",
+        workstream: "frag",
+        ids: ["lane-1"],
+        text: "Nudged lane-1 after 60m idle",
+        now: tRetry + 1000,
+      });
+      assert.equal(okNudge.ok, true);
+
+      // After another RETRY_AFTER_MS with push STILL unrecorded -> dropped with a note!
+      const tDrop = tRetry + RETRY_AFTER_MS + 60_000;
+      const cDrop = runOrchCheck(orchDb, { now: tDrop });
+      assert.equal(cDrop.dropped.some((d) => d.offer_key === "push:frag:ask-1"), true);
+      assert.equal(cDrop.candidates.some((c) => c.key === "push:frag:ask-1"), false);
+
+      // 3 lanes/workstream cap
+      updateWorkstreamStatus(orchDb, {
+        workstream: "frag",
+        actor: "claude-frag-coord",
+        now: tDrop,
+        upsert: [
+          { id: "lane-2", section: "in_flight", text: "Lane 2" },
+          { id: "lane-3", section: "in_flight", text: "Lane 3" },
+          { id: "q-1", section: "queued", text: "Queued task 4" },
+        ],
+      });
+      const cCapWs = runOrchCheck(orchDb, { now: tDrop + 1000 });
+      assert.equal(cCapWs.candidates.some((c) => c.kind === "lane"), false);
+      assert.equal(cCapWs.capped_logged.length, 1);
+      const recCapWs = recordOrchAction(orchDb, {
+        kind: "lane",
+        workstream: "frag",
+        text: "Try 4th lane",
+        now: tDrop + 2000,
+      });
+      assert.equal(recCapWs.is_error, true);
+      assert.equal(recCapWs.capped, true);
+
+      // 10 lanes/day cap across workstreams
+      updateWorkstreamStatus(orchDb, {
+        workstream: "billing",
+        actor: "coord",
+        now: tDrop,
+        upsert: [{ id: "b-q1", section: "queued", text: "Billing task" }],
+      });
+      for (let i = 0; i < LANES_PER_DAY; i++) {
+        // Use distinct workstreams so we isolate the daily cap of 10
+        const wsName = `ws${i}`;
+        const r = recordOrchAction(orchDb, {
+          kind: "lane",
+          workstream: wsName,
+          text: `Start lane ${i}`,
+          now: tDrop + 3000 + i,
+        });
+        assert.equal(r.ok, true, `Expected lane ${i} to succeed: ${r.message}`);
+      }
+      const recCapDay = recordOrchAction(orchDb, {
+        kind: "lane",
+        workstream: "billing",
+        text: "Start 11th lane today",
+        now: tDrop + 5000,
+      });
+      assert.equal(recCapDay.is_error, true);
+      assert.equal(recCapDay.capped, true);
+
+      // Dead-coordinator restart (1/day cap): flip frag coordinator to dead PID (999999)
+      orchDb.run("UPDATE agents SET pid = 999999 WHERE name = 'claude-frag-coord'");
+      const cRestart = runOrchCheck(orchDb, { now: tDrop + 10 * 60_000 });
+      assert.ok(cRestart.candidates.some((c) => c.kind === "restart" && c.workstream === "frag"));
+      const r1 = recordOrchAction(orchDb, {
+        kind: "restart",
+        workstream: "frag",
+        text: "Restarted frag coordinator",
+        now: tDrop + 10 * 60_000 + 1000,
+      });
+      assert.equal(r1.ok, true);
+      const r2 = recordOrchAction(orchDb, {
+        kind: "restart",
+        workstream: "frag",
+        text: "Second restart same day",
+        now: tDrop + 10 * 60_000 + 2000,
+      });
+      assert.equal(r2.is_error, true);
+      assert.equal(r2.capped, true);
+
+      // Denial settles all pending offers for a workstream
+      updateWorkstreamStatus(orchDb, {
+        workstream: "denyws",
+        actor: "coord",
+        now: t0,
+        upsert: [{ id: "d-1", section: "waiting", text: "Need approval?" }],
+      });
+      const cDenyOffer = runOrchCheck(orchDb, { now: tDrop + 11 * 60_000 });
+      assert.ok(cDenyOffer.candidates.some((c) => c.workstream === "denyws"));
+      const rDenied = recordOrchAction(orchDb, {
+        kind: "denied",
+        workstream: "denyws",
+        text: "Push tool denied by harness",
+        now: tDrop + 11 * 60_000 + 500,
+      });
+      assert.equal(rDenied.ok, true);
+      const unresolvedDeny = orchDb.all(
+        "SELECT * FROM orch_offers WHERE workstream = 'denyws' AND resolved_at IS NULL"
+      );
+      assert.equal(unresolvedDeny.length, 0);
+
+      // Digest <= 40 lines + markLooked + mirror file
+      const digestPath = join(mirrorDir, "digest.md");
+      const dig1 = renderOrchDigest(orchDb, { now: tDrop + 12 * 60_000, markLooked: true, digestPath });
+      assert.ok(dig1.digest.split("\n").length <= DIGEST_MAX_LINES + 1);
+      assert.equal(existsSync(digestPath), true);
+      assert.ok(dig1.counts.actions > 0);
+      const dig2 = renderOrchDigest(orchDb, { now: tDrop + 12 * 60_000 + 1000 });
+      assert.equal(dig2.counts.actions, 0);
+    } finally {
+      orchDb.close();
+    }
+
+    // MCP orch_check / orch_digest + CLI orch check / digest end-to-end
+    const mcpOrchCheck = await agy1.callTool("orch_check", { dry_run: true });
+    assert.equal(mcpOrchCheck.isError, false);
+    assert.equal(typeof mcpOrchCheck.data.should_wake, "boolean");
+
+    const mcpOrchDigest = await agy1.callTool("orch_digest");
+    assert.equal(mcpOrchDigest.isError, false);
+    assert.ok(mcpOrchDigest.data.digest.includes("# Orchestrator digest"));
+
+    const cliOrchCheck = await runCli(["orch", "check", "--dry-run", "--json"]);
+    assert.equal(cliOrchCheck.code, 0, cliOrchCheck.stderr);
+    assert.equal(typeof JSON.parse(cliOrchCheck.stdout).should_wake, "boolean");
+
+    const cliOrchDigest = await runCli(["orch", "digest"]);
+    assert.equal(cliOrchDigest.code, 0, cliOrchDigest.stderr);
+    assert.ok(cliOrchDigest.stdout.includes("# Orchestrator digest"));
   } finally {
     rmSync(mirrorDir, { recursive: true, force: true });
   }

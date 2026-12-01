@@ -10,6 +10,7 @@ import {
 import { createInboxSession } from "./core.mjs";
 import { openDatabase } from "./db.mjs";
 import { getMemoryInfo } from "./memory.mjs";
+import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
 
 const TOOLS = [
   {
@@ -329,6 +330,70 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "orch_check",
+    description:
+      "Run the deterministic Orchestrator gate across all workstreams: detects 30m unpushed asks, 60m stuck in-flight lanes, idle coordinators with queued work (under 3/ws & 10/day caps), and dead coordinators with open work (<=1 restart/day). Supports offer-once + retry-once dedup.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dry_run: {
+          type: "boolean",
+          description: "Evaluate candidates without recording offers or updating last_check_at (default false).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "orch_record",
+    description:
+      "Record an Orchestrator action BEFORE acting so hard rate caps (3 lanes/ws, 10 lanes/day, 1 restart/day) are enforced transactionally. Settles pending offers; kind='denied' settles all offers for that workstream and halts without retrying.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["lane", "nudge", "restart", "priority", "push", "denied", "note"],
+          description: "Action kind.",
+        },
+        workstream: {
+          type: "string",
+          description: "Target workstream name.",
+        },
+        text: {
+          type: "string",
+          description: "Single-line summary of the action (<= 200 chars).",
+        },
+        ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Required for kind='push' (item ids) and kind='nudge' (lane ids).",
+        },
+      },
+      required: ["kind", "workstream", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "orch_digest",
+    description:
+      "Render the <=40-line cross-workstream Orchestrator digest (Waiting, Broken, Orchestrator actions, Workstreams, Done since last look) and optionally mirror it to a file or mark last_looked_at.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mark_looked: {
+          type: "boolean",
+          description: "Update last_looked_at so subsequent digests only show newer actions/done items (default false).",
+        },
+        digest_path: {
+          type: "string",
+          description: "Optional file path to write the rendered markdown digest.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function writeResponse(payload) {
@@ -465,6 +530,25 @@ export async function startMcpServer() {
           includeOffline: Boolean(args.include_offline ?? false),
         });
       }
+      case "orch_check":
+        return runOrchCheck(db, { dryRun: Boolean(args.dry_run ?? false) });
+      case "orch_record": {
+        const res = recordOrchAction(db, {
+          kind: String(args.kind ?? ""),
+          workstream: String(args.workstream ?? ""),
+          text: String(args.text ?? ""),
+          ids: Array.isArray(args.ids) ? args.ids.map(String) : [],
+        });
+        if (res.is_error) {
+          throw new Error(res.message);
+        }
+        return res;
+      }
+      case "orch_digest":
+        return renderOrchDigest(db, {
+          markLooked: Boolean(args.mark_looked ?? false),
+          digestPath: args.digest_path !== undefined ? String(args.digest_path) : undefined,
+        });
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
@@ -484,7 +568,7 @@ export async function startMcpServer() {
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: "x-harness", version: "0.3.0" },
+            serverInfo: { name: "x-harness", version: "0.4.0" },
           },
         });
         return;
