@@ -1,3 +1,12 @@
+import {
+  appendBoardEvent,
+  getWorkstreamStatus,
+  listAllWorkstreams,
+  listBoardEvents,
+  listWorkstreamSessions,
+  renderStatusMarkdown,
+  updateWorkstreamStatus,
+} from "./coord.mjs";
 import { createInboxSession } from "./core.mjs";
 import { openDatabase } from "./db.mjs";
 import { getMemoryInfo } from "./memory.mjs";
@@ -201,6 +210,125 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "coord_status",
+    description:
+      "Read or atomically update a workstream's structured status (waiting, broken, in_flight, queued, done), view pending human triage answers, and optionally sync a one-way status-<ws>.md mirror.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workstream: {
+          type: "string",
+          description: "Workstream name (defaults to this session's workstream). Omit to list all workstreams.",
+        },
+        upsert: {
+          type: "array",
+          description: "Items to insert or update in the workstream status.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Stable item slug (1-40 chars, e.g. 'merge-pr-12' or 'chat-api')." },
+              section: { type: "string", enum: ["waiting", "broken", "in_flight", "queued", "done"] },
+              text: { type: "string", description: "Single-line summary (<= 200 chars)." },
+              progressed: {
+                type: "boolean",
+                description: "For in_flight items: set true ONLY when real progress occurred (updates progress_at for stuck detection).",
+              },
+              pushed: {
+                type: "boolean",
+                description: "For waiting/broken items: mark that the human was alerted.",
+              },
+              move_from_section: {
+                type: "string",
+                enum: ["waiting", "broken", "in_flight", "queued", "done"],
+                description: "Optional previous section to remove this id from atomically.",
+              },
+            },
+            required: ["id", "section", "text"],
+            additionalProperties: false,
+          },
+        },
+        remove: {
+          type: "array",
+          description: "Items to remove from the workstream status (also marks pending triage answers for those ids as handled).",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              section: { type: "string", enum: ["waiting", "broken", "in_flight", "queued", "done"] },
+            },
+            required: ["id"],
+            additionalProperties: false,
+          },
+        },
+        mark_handled_answers: {
+          type: "array",
+          description: "Optional list of human_answers IDs or item_ids to mark as handled without removing the item.",
+          items: { type: ["integer", "string"] },
+        },
+        status_path: {
+          type: "string",
+          description: "Optional absolute file path for a one-way status-<ws>.md markdown mirror.",
+        },
+        board_path: {
+          type: "string",
+          description: "Optional absolute file path for a one-way board.md append log mirror.",
+        },
+        include_markdown: {
+          type: "boolean",
+          description: "Include rendered markdown status in the response (default false).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coord_board",
+    description:
+      "Read recent append-only board events for a workstream, or append a new event (note, report, decision, routed, answer, handback).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workstream: {
+          type: "string",
+          description: "Workstream name (defaults to this session's workstream).",
+        },
+        append: {
+          type: "string",
+          description: "If provided, appends this body as a new board event instead of listing.",
+        },
+        kind: {
+          type: "string",
+          enum: ["note", "report", "decision", "routed", "answer", "handback"],
+          description: "Event kind when appending (default 'note') or optional filter when reading.",
+        },
+        limit: {
+          type: "integer",
+          description: "Max events to return when reading (default 50, max 200).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "coord_sessions",
+    description:
+      "List builder and coordinator sessions for a workstream (or all workstreams) with live state, PR URL, unread count, and who-owes-whom reply/nudge status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workstream: {
+          type: "string",
+          description: "Optional workstream filter (defaults to this session's workstream if set).",
+        },
+        include_offline: {
+          type: "boolean",
+          description: "Include recently seen offline sessions (default false).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 function writeResponse(payload) {
@@ -275,6 +403,68 @@ export async function startMcpServer() {
         });
       case "memory_info":
         return getMemoryInfo({ cwd: args.cwd ? String(args.cwd) : process.cwd() });
+      case "coord_status": {
+        const me = session.whoami();
+        const ws = args.workstream !== undefined ? String(args.workstream) : me.workstream;
+        const hasMutation =
+          (Array.isArray(args.upsert) && args.upsert.length > 0) ||
+          (Array.isArray(args.remove) && args.remove.length > 0) ||
+          (Array.isArray(args.mark_handled_answers) && args.mark_handled_answers.length > 0) ||
+          args.status_path !== undefined ||
+          args.board_path !== undefined;
+
+        if (!ws && !hasMutation) {
+          return { workstreams: listAllWorkstreams(db) };
+        }
+        if (!ws) {
+          throw new Error("workstream is required when updating coord_status (or set one via inbox_register).");
+        }
+
+        const status = hasMutation
+          ? updateWorkstreamStatus(db, {
+              workstream: ws,
+              actor: me.name,
+              upsert: Array.isArray(args.upsert) ? args.upsert : [],
+              remove: Array.isArray(args.remove) ? args.remove : [],
+              markHandledAnswers: Array.isArray(args.mark_handled_answers) ? args.mark_handled_answers : [],
+              statusPath: args.status_path !== undefined ? String(args.status_path) : undefined,
+              boardPath: args.board_path !== undefined ? String(args.board_path) : undefined,
+              ownerAgent: me.role === "coordinator" ? me.name : undefined,
+            })
+          : getWorkstreamStatus(db, ws);
+
+        return args.include_markdown ? { ...status, markdown: renderStatusMarkdown(status) } : status;
+      }
+      case "coord_board": {
+        const me = session.whoami();
+        const ws = args.workstream !== undefined ? String(args.workstream) : me.workstream;
+        if (args.append !== undefined) {
+          if (!ws) {
+            throw new Error("workstream is required when appending to coord_board.");
+          }
+          return appendBoardEvent(db, {
+            workstream: ws,
+            actor: me.name,
+            kind: args.kind !== undefined ? String(args.kind) : "note",
+            body: String(args.append),
+          });
+        }
+        const events = listBoardEvents(db, {
+          workstream: ws || undefined,
+          kind: args.kind !== undefined ? String(args.kind) : undefined,
+          limit: args.limit !== undefined ? Number(args.limit) : 50,
+        });
+        return { workstream: ws || null, count: events.length, events };
+      }
+      case "coord_sessions": {
+        const me = session.whoami();
+        const ws = args.workstream !== undefined ? String(args.workstream) : me.workstream;
+        return listWorkstreamSessions(db, {
+          workstream: ws || undefined,
+          viewerName: me.name,
+          includeOffline: Boolean(args.include_offline ?? false),
+        });
+      }
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
@@ -294,7 +484,7 @@ export async function startMcpServer() {
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: "x-harness", version: "0.2.0" },
+            serverInfo: { name: "x-harness", version: "0.3.0" },
           },
         });
         return;

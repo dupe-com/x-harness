@@ -18,6 +18,17 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInboxSession, sleep } from "./core.mjs";
+import {
+  appendBoardEvent,
+  getWorkstreamStatus,
+  listAllWorkstreams,
+  listBoardEvents,
+  listWorkstreamSessions,
+  renderStatusMarkdown,
+  snoozeWorkstreamItem,
+  submitHumanAnswer,
+  updateWorkstreamStatus,
+} from "./coord.mjs";
 import { openDatabase, resolveDbPath } from "./db.mjs";
 import {
   evaluateMemoryBudget,
@@ -26,6 +37,12 @@ import {
   getMemoryInfo,
   linkProjectMemory,
 } from "./memory.mjs";
+import {
+  formatPlainTriage,
+  loadTriageData,
+  runInteractiveTriage,
+  tomorrowNine,
+} from "./triage.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -1049,8 +1066,235 @@ export async function runStatus() {
         }`
       );
     }
+    if (agents.length === 0) {
+      console.log("  (none)");
+    }
+    const streams = listAllWorkstreams(db);
+    if (streams.length > 0) {
+      console.log(`\nWorkstreams (${streams.length}):`);
+      for (const s of streams) {
+        const owner = s.owner_agent ? `${s.owner_agent}${s.owner_online ? "" : " (offline)"}` : "unassigned";
+        const parts = [];
+        if (s.counts.broken) parts.push(`${s.counts.broken} broken`);
+        if (s.counts.waiting) parts.push(`${s.counts.waiting} waiting`);
+        if (s.counts.in_flight) parts.push(`${s.counts.in_flight} in_flight`);
+        if (s.counts.queued) parts.push(`${s.counts.queued} queued`);
+        if (s.counts.done) parts.push(`${s.counts.done} done`);
+        console.log(`  - ${s.emoji || "◆"} ${s.name.padEnd(12)} coord=${owner}${parts.length ? ` [${parts.join(", ")}]` : ""}`);
+      }
+    }
     db.close();
   }
+}
+
+export async function runCoord(argv) {
+  const flags = parseFlags(argv);
+  const [sub = "status", ...rest] = flags._;
+  const db = await openDatabase(resolveDbPath());
+
+  try {
+    if (sub === "status") {
+      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      if (!ws) {
+        const streams = listAllWorkstreams(db);
+        if (flags.json) {
+          console.log(JSON.stringify({ workstreams: streams }, null, 2));
+          return;
+        }
+        if (streams.length === 0) {
+          console.log("No workstreams recorded yet.");
+          return;
+        }
+        for (const s of streams) {
+          const owner = s.owner_agent ? `${s.owner_agent}${s.owner_online ? "" : " (offline)"}` : "unassigned";
+          console.log(
+            `${s.emoji || "◆"} ${s.name.padEnd(12)} coord=${owner} waiting=${s.counts.waiting} broken=${s.counts.broken} in_flight=${s.counts.in_flight} queued=${s.counts.queued} done=${s.counts.done}`
+          );
+        }
+        return;
+      }
+
+      const status = getWorkstreamStatus(db, ws);
+      if (flags.json) {
+        console.log(JSON.stringify(status, null, 2));
+        return;
+      }
+      console.log(renderStatusMarkdown(status).trimEnd());
+      return;
+    }
+
+    if (sub === "upsert") {
+      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      if (!ws) {
+        console.error("Usage: x-harness coord upsert <workstream> --id <id> --section <sec> --text <text> [--progressed] [--pushed]");
+        process.exit(2);
+      }
+      const status = updateWorkstreamStatus(db, {
+        workstream: ws,
+        actor: typeof flags.actor === "string" ? flags.actor : "cli",
+        upsert: [
+          {
+            id: flags.id,
+            section: flags.section,
+            text: flags.text,
+            progressed: Boolean(flags.progressed),
+            pushed: Boolean(flags.pushed),
+            move_from_section: typeof flags["move-from"] === "string" ? flags["move-from"] : undefined,
+          },
+        ],
+        statusPath: typeof flags["status-path"] === "string" ? flags["status-path"] : undefined,
+        boardPath: typeof flags["board-path"] === "string" ? flags["board-path"] : undefined,
+      });
+      console.log(flags.json ? JSON.stringify(status, null, 2) : renderStatusMarkdown(status).trimEnd());
+      return;
+    }
+
+    if (sub === "remove") {
+      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      const id = typeof flags.id === "string" ? flags.id : rest[1];
+      if (!ws || !id) {
+        console.error("Usage: x-harness coord remove <workstream> --id <id> [--section <sec>]");
+        process.exit(2);
+      }
+      const status = updateWorkstreamStatus(db, {
+        workstream: ws,
+        actor: typeof flags.actor === "string" ? flags.actor : "cli",
+        remove: [{ id, ...(typeof flags.section === "string" ? { section: flags.section } : {}) }],
+      });
+      console.log(flags.json ? JSON.stringify(status, null, 2) : renderStatusMarkdown(status).trimEnd());
+      return;
+    }
+
+    if (sub === "board") {
+      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      if (typeof flags.append === "string") {
+        if (!ws) {
+          console.error("Usage: x-harness coord board <workstream> --append <text> [--kind note|decision|report|routed|answer|handback]");
+          process.exit(2);
+        }
+        const ev = appendBoardEvent(db, {
+          workstream: ws,
+          actor: typeof flags.actor === "string" ? flags.actor : "cli",
+          kind: typeof flags.kind === "string" ? flags.kind : "note",
+          body: flags.append,
+        });
+        console.log(flags.json ? JSON.stringify(ev, null, 2) : `[${ev.id}] ${ev.created_iso} [${ev.kind}] ${ev.actor}: ${ev.body}`);
+        return;
+      }
+
+      const events = listBoardEvents(db, {
+        workstream: ws || undefined,
+        kind: typeof flags.kind === "string" ? flags.kind : undefined,
+        limit: flags.limit ? Number(flags.limit) : 50,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify({ workstream: ws, count: events.length, events }, null, 2));
+        return;
+      }
+      if (events.length === 0) {
+        console.log("No board events.");
+        return;
+      }
+      for (const e of events) {
+        console.log(`${e.created_iso} [${e.workstream}/${e.kind}] ${e.actor}: ${e.body}`);
+      }
+      return;
+    }
+
+    if (sub === "sessions") {
+      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      const data = listWorkstreamSessions(db, {
+        workstream: ws || undefined,
+        includeOffline: Boolean(flags.all),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      console.log(`Sessions${ws ? ` (${data.emoji || "◆"} ${ws})` : ""}: ${data.count}`);
+      for (const s of data.sessions) {
+        const wait = s.waiting && s.waiting.tone !== "none" ? ` · ${s.waiting.text}` : "";
+        const pr = s.pr_url ? ` [${s.pr_url}]` : "";
+        const note = s.state_note || s.summary;
+        console.log(
+          `  - ${s.name} (${s.harness}, role=${s.role}, state=${s.state}${s.online ? "" : ", offline"}, unread=${s.unread_count})${pr}${wait}${note ? ` — ${note}` : ""}`
+        );
+      }
+      return;
+    }
+
+    console.error(`Unknown coord subcommand: ${sub}. Expected: status, upsert, remove, board, sessions.`);
+    process.exit(2);
+  } finally {
+    db.close();
+  }
+}
+
+export async function runTriage(argv) {
+  const flags = parseFlags(argv);
+  const [sub, ...rest] = flags._;
+  const workstream = typeof flags.workstream === "string" ? flags.workstream : undefined;
+  const db = await openDatabase(resolveDbPath());
+
+  if (sub === "answer") {
+    try {
+      const [ws, itemId, answer, ...replyParts] = rest;
+      if (!ws || !itemId || !answer) {
+        console.error("Usage: x-harness triage answer <workstream> <item-id> <yes|no|done|reply> [reply text...]");
+        process.exit(2);
+      }
+      const res = submitHumanAnswer(db, {
+        workstream: ws,
+        itemId,
+        answer,
+        replyText: replyParts.length ? replyParts.join(" ") : typeof flags.text === "string" ? flags.text : undefined,
+        by: typeof flags.by === "string" ? flags.by : "triage",
+      });
+      console.log(JSON.stringify(res, null, 2));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (sub === "snooze") {
+    try {
+      const [ws, itemId] = rest;
+      if (!ws || !itemId) {
+        console.error("Usage: x-harness triage snooze <workstream> <item-id> [--clear]");
+        process.exit(2);
+      }
+      const until = flags.clear ? null : tomorrowNine(Date.now());
+      const res = snoozeWorkstreamItem(db, { workstream: ws, itemId, until });
+      console.log(JSON.stringify(res, null, 2));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (flags.json) {
+    try {
+      const data = loadTriageData(db, { workstream });
+      console.log(JSON.stringify(data, null, 2));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (flags.list || sub === "list" || !process.stdout.isTTY || !process.stdin.isTTY) {
+    try {
+      const data = loadTriageData(db, { workstream });
+      console.log(formatPlainTriage(data));
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  // Interactive TUI owns db.close() on exit
+  runInteractiveTriage(db, { workstream });
 }
 
 export async function runUninstall(argv) {

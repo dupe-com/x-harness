@@ -104,6 +104,37 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_board_events_ws
     ON board_events (workstream, id);
+
+  CREATE TABLE IF NOT EXISTS workstream_items (
+    workstream TEXT NOT NULL,
+    id TEXT NOT NULL,
+    section TEXT NOT NULL,
+    text TEXT NOT NULL,
+    since_at INTEGER NOT NULL,
+    progress_at INTEGER,
+    pushed_at INTEGER,
+    snoozed_until INTEGER,
+    updated_by TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (workstream, section, id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_workstream_items_ws
+    ON workstream_items (workstream, section, since_at);
+
+  CREATE TABLE IF NOT EXISTS human_answers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workstream TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    item_text_snapshot TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    reply_text TEXT,
+    created_at INTEGER NOT NULL,
+    handled_at INTEGER
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_human_answers_ws_item
+    ON human_answers (workstream, item_id, id);
 `;
 
 const AGENT_MIGRATIONS = [

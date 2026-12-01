@@ -22,6 +22,7 @@ import {
   linkProjectMemory,
   MEMORY_MAX_LINES,
 } from "../src/memory.mjs";
+import { guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import { inferRole, inferWorkstream, workstreamEmoji } from "../src/workstream.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -106,7 +107,9 @@ try {
   await claude.request("initialize", { protocolVersion: "2025-03-26" });
 
   const listed = await agy1.request("tools/list");
-  assert.equal(listed.result.tools.length, 8);
+  assert.equal(listed.result.tools.length, 11);
+  const toolNames = new Set(listed.result.tools.map((t) => t.name));
+  assert.ok(toolNames.has("coord_status") && toolNames.has("coord_board") && toolNames.has("coord_sessions"));
 
   // 2. Concurrent startup auto-naming: clean suffix (-2) with no truncation/crash
   const w1 = await agy1.callTool("inbox_whoami");
@@ -525,6 +528,190 @@ try {
   const memToolRes = await agy1.callTool("memory_info");
   assert.ok(memToolRes.data.repo_id);
   assert.ok(memToolRes.data.canonical_dir.includes(".agents/memory/"));
+
+  // 11. Coordinator structured status, board events, sessions & one-way markdown mirrors
+  const mirrorDir = join(tmpdir(), `x-harness-mirrors-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+  mkdirSync(mirrorDir, { recursive: true });
+  const statusMirrorPath = join(mirrorDir, "status-chat.md");
+  const boardMirrorPath = join(mirrorDir, "board.md");
+
+  try {
+    // Register agy1 as coordinator for 'chat' and drain any earlier unread messages
+    await agy1.callTool("inbox_register", {
+      name: "agy-chat-coord",
+      role: "coordinator",
+      workstream: "chat",
+      summary: "Coordinating chat workstream",
+    });
+    await agy1.callTool("inbox_check");
+
+    // Upsert items across sections + configure one-way mirrors
+    const st1 = await agy1.callTool("coord_status", {
+      workstream: "chat",
+      status_path: statusMirrorPath,
+      board_path: boardMirrorPath,
+      include_markdown: true,
+      upsert: [
+        { id: "ci-red", section: "broken", text: "Deploy pipeline failing on migration check", pushed: true },
+        { id: "merge-pr-9", section: "waiting", text: "OK to merge PR #9 to production?" },
+        { id: "chat-api", section: "in_flight", text: "claude-chat-api implementing streaming" },
+        { id: "chat-ui", section: "queued", text: "Add message reactions UI" },
+      ],
+    });
+    assert.equal(st1.isError, false);
+    assert.equal(st1.data.counts.broken, 1);
+    assert.equal(st1.data.counts.waiting, 1);
+    assert.equal(st1.data.counts.in_flight, 1);
+    assert.equal(st1.data.counts.queued, 1);
+    assert.ok(st1.data.markdown.includes("## Broken"));
+    assert.ok(st1.data.markdown.includes("[merge-pr-9]"));
+    assert.equal(existsSync(statusMirrorPath), true);
+    assert.ok(readFileSync(statusMirrorPath, "utf8").includes("[ci-red]"));
+
+    // progress_at invariant: updating in_flight text WITHOUT progressed:true preserves progress_at
+    const origProgress = st1.data.sections.in_flight[0].progress_at;
+    await new Promise((r) => setTimeout(r, 15));
+    const stNoProg = await agy1.callTool("coord_status", {
+      workstream: "chat",
+      upsert: [{ id: "chat-api", section: "in_flight", text: "claude-chat-api still working" }],
+    });
+    assert.equal(stNoProg.data.sections.in_flight[0].progress_at, origProgress);
+
+    // Updating WITH progressed:true advances progress_at
+    await new Promise((r) => setTimeout(r, 15));
+    const stProg = await agy1.callTool("coord_status", {
+      workstream: "chat",
+      upsert: [{ id: "chat-api", section: "in_flight", text: "claude-chat-api PR opened", progressed: true }],
+    });
+    assert.ok(stProg.data.sections.in_flight[0].progress_at > origProgress);
+
+    // Move queued -> in_flight atomically
+    const stMoved = await agy1.callTool("coord_status", {
+      workstream: "chat",
+      upsert: [
+        {
+          id: "chat-ui",
+          section: "in_flight",
+          move_from_section: "queued",
+          text: "Started message reactions UI",
+        },
+      ],
+    });
+    assert.equal(stMoved.data.counts.queued, 0);
+    assert.equal(stMoved.data.counts.in_flight, 2);
+
+    // Append and list board events (plus one-way board.md mirror)
+    const evRes = await agy1.callTool("coord_board", {
+      workstream: "chat",
+      kind: "decision",
+      append: "Split streaming refactor from UI polish",
+    });
+    assert.equal(evRes.isError, false);
+    assert.equal(evRes.data.kind, "decision");
+    assert.equal(existsSync(boardMirrorPath), true);
+    assert.ok(readFileSync(boardMirrorPath, "utf8").includes("Split streaming refactor"));
+
+    const boardList = await agy1.callTool("coord_board", { workstream: "chat", limit: 10 });
+    assert.ok(boardList.data.events.some((e) => e.body.includes("Split streaming refactor")));
+
+    // coord_sessions lists workstream sessions with viewer waiting status
+    const sessRes = await agy1.callTool("coord_sessions", { workstream: "chat" });
+    assert.equal(sessRes.isError, false);
+    assert.ok(sessRes.data.sessions.some((s) => s.name === "agy-chat-coord" && s.role === "coordinator"));
+
+    // 12. Human Triage Inbox helpers, CLI & instant coordinator wakeup
+    assert.equal(guessKind("OK to merge PR #9?"), "approve");
+    assert.equal(guessKind("Should we use Postgres or SQLite?"), "decide");
+    assert.equal(guessKind("Review the new onboarding copy"), "todo");
+    assert.equal(guessKind("Probably moot after PR #12"), "moot?");
+    assert.equal(needsConfirm("OK to merge PR #9 to production?"), true);
+    assert.equal(needsConfirm("Pick blue or green theme?"), false);
+    const nine = tomorrowNine(Date.UTC(2026, 5, 1, 18, 0, 0), "America/New_York");
+    assert.ok(nine > Date.UTC(2026, 5, 1, 18, 0, 0));
+
+    const runCli = (args) =>
+      new Promise((resolvePromise) => {
+        const p = spawn(RUNTIME, [BIN, ...args], {
+          env: { ...process.env, X_HARNESS_DB: DB_PATH },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        p.stdout.setEncoding("utf8");
+        p.stderr.setEncoding("utf8");
+        p.stdout.on("data", (c) => (stdout += c));
+        p.stderr.on("data", (c) => (stderr += c));
+        p.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+      });
+
+    // triage --json returns broken first, then waiting
+    const triJson = await runCli(["triage", "--json"]);
+    assert.equal(triJson.code, 0, triJson.stderr);
+    const triData = JSON.parse(triJson.stdout);
+    assert.equal(triData.open_count, 2);
+    assert.equal(triData.items[0].id, "ci-red");
+    assert.equal(triData.items[0].kind, "broken");
+    assert.equal(triData.items[1].id, "merge-pr-9");
+    assert.equal(triData.items[1].kind, "approve");
+
+    // triage --list prints readable summary
+    const triList = await runCli(["triage", "--list"]);
+    assert.equal(triList.code, 0);
+    assert.ok(triList.stdout.includes("Triage Inbox: 2 waiting"));
+    assert.ok(triList.stdout.includes("[ci-red]"));
+
+    // Snooze & unsnooze an item
+    const snoozeRes = await runCli(["triage", "snooze", "chat", "ci-red"]);
+    assert.equal(snoozeRes.code, 0);
+    const triAfterSnooze = JSON.parse((await runCli(["triage", "--json"])).stdout);
+    assert.equal(triAfterSnooze.open_count, 1);
+    assert.equal(triAfterSnooze.snoozed_count, 1);
+    const unsnoozeRes = await runCli(["triage", "snooze", "chat", "ci-red", "--clear"]);
+    assert.equal(unsnoozeRes.code, 0);
+
+    // Answer via CLI -> records human_answers, logs board_events, wakes live coordinator immediately
+    const ansRes = await runCli(["triage", "answer", "chat", "merge-pr-9", "yes"]);
+    assert.equal(ansRes.code, 0, ansRes.stderr);
+    const ansData = JSON.parse(ansRes.stdout);
+    assert.equal(ansData.skipped, false);
+    assert.equal(ansData.notified.coordinator, "agy-chat-coord");
+    assert.equal(ansData.notified.online, true);
+
+    // Coordinator receives instant DM via inbox_check
+    const coordInbox = await agy1.callTool("inbox_check");
+    assert.ok(
+      coordInbox.data.messages.some(
+        (m) => m.from_harness === "triage" && m.body.includes("[triage-answer]") && m.body.includes("merge-pr-9")
+      )
+    );
+
+    // Repeat identical answer within PICKUP_MS is safely deduplicated
+    const repeatRes = JSON.parse((await runCli(["triage", "answer", "chat", "merge-pr-9", "yes"])).stdout);
+    assert.equal(repeatRes.skipped, true);
+    assert.equal(repeatRes.reason, "repeat");
+
+    // Rewording the question invalidates the previous pending_answer (item_text_snapshot guard)
+    const reworded = await agy1.callTool("coord_status", {
+      workstream: "chat",
+      upsert: [{ id: "merge-pr-9", section: "waiting", text: "OK to merge PR #9 AND run db seed?" }],
+    });
+    assert.equal(reworded.data.sections.waiting[0].pending_answer, null);
+
+    // Removing the item marks pending human answers as handled
+    const removed = await agy1.callTool("coord_status", {
+      workstream: "chat",
+      remove: [{ id: "merge-pr-9", section: "waiting" }],
+    });
+    assert.equal(removed.data.counts.waiting, 0);
+    assert.equal(removed.data.counts.pending_answers, 0);
+
+    // CLI coord status works cleanly
+    const cliCoord = await runCli(["coord", "status", "chat", "--json"]);
+    assert.equal(cliCoord.code, 0, cliCoord.stderr);
+    assert.equal(JSON.parse(cliCoord.stdout).workstream, "chat");
+  } finally {
+    rmSync(mirrorDir, { recursive: true, force: true });
+  }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {
