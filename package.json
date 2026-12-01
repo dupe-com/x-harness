@@ -4,6 +4,7 @@
   "description": "Zero-dependency cross-harness runtime for AI coding agents — shared inbox, memory, handoffs, hooks, workstream coordinators, and orchestration across Antigravity (agy), Claude Code, Codex, OpenCode, and Cursor.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://x-harness.dev",
   "repository": {
     "type": "git",
     "url": "https://github.com/dupe-com/x-harness.git"

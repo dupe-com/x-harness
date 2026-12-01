@@ -78,6 +78,7 @@ export function createInboxSession(db, opts = {}) {
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
+  const sessionStartedAt = Date.now();
 
   function upsertWorkstreamOwner(wsName, ownerName) {
     if (!wsName) return;
@@ -153,7 +154,7 @@ export function createInboxSession(db, opts = {}) {
         nextStateNote,
         nextPrUrl,
         tmuxTarget,
-        now,
+        sessionStartedAt,
         now
       );
 
@@ -216,10 +217,12 @@ export function createInboxSession(db, opts = {}) {
         `SELECT COUNT(*) AS c FROM messages m
          WHERE m.to_name = '*'
            AND m.from_name != ?
+           AND m.created_at >= COALESCE((SELECT registered_at FROM agents WHERE name = ?), 0)
            AND NOT EXISTS (
              SELECT 1 FROM broadcast_reads br
              WHERE br.message_id = m.id AND br.agent_name = ?
            )`,
+        agentName,
         agentName,
         agentName
       )?.c ?? 0;
@@ -241,11 +244,11 @@ export function createInboxSession(db, opts = {}) {
 
     if (!includeRead) {
       clauses.push(
-        `((m.to_name = ? AND m.read_at IS NULL) OR (m.to_name = '*' AND NOT EXISTS (
+        `((m.to_name = ? AND m.read_at IS NULL) OR (m.to_name = '*' AND m.created_at >= COALESCE((SELECT registered_at FROM agents WHERE name = ?), 0) AND NOT EXISTS (
             SELECT 1 FROM broadcast_reads br WHERE br.message_id = m.id AND br.agent_name = ?
          )))`
       );
-      params.push(forName, forName);
+      params.push(forName, forName, forName);
     }
     if (threadId) {
       clauses.push("m.thread_id = ?");

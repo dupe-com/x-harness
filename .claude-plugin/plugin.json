@@ -5,6 +5,7 @@
   "author": {
     "name": "Dupe"
   },
+  "homepage": "https://x-harness.dev",
   "repository": "https://github.com/dupe-com/x-harness",
   "mcpServers": "./.mcp.json"
 }
