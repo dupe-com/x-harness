@@ -1,0 +1,10 @@
+{
+  "name": "agent-inbox",
+  "version": "0.1.0",
+  "description": "Local cross-harness MCP message broker for coordinating concurrent AI coding sessions (Claude Code, Antigravity, Codex, OpenCode, Cursor).",
+  "author": {
+    "name": "Dupe"
+  },
+  "repository": "https://github.com/dupe-com/agent-inbox",
+  "mcpServers": "./.mcp.json"
+}

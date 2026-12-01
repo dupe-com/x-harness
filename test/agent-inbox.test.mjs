@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const BIN = resolve(__dirname, "..", "bin", "agent-inbox.mjs");
+const RUNTIME = process.execPath;
+const DB_PATH = join(tmpdir(), `agent-inbox-test-${process.pid}.db`);
+
+function cleanupDb() {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    rmSync(DB_PATH + suffix, { force: true });
+  }
+}
+
+cleanupDb();
+
+class McpClient {
+  constructor(harness) {
+    this.proc = spawn(RUNTIME, [BIN, "serve"], {
+      env: { ...process.env, AGENT_INBOX_DB: DB_PATH, AGENT_INBOX_HARNESS: harness },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buf = "";
+    this.proc.stderr.on("data", (d) => {
+      const s = String(d);
+      if (!s.includes("ExperimentalWarning")) {
+        process.stderr.write(`[${harness} stderr] ${s}`);
+      }
+    });
+    this.proc.stdout.setEncoding("utf8");
+    this.proc.stdout.on("data", (chunk) => {
+      this.buf += chunk;
+      let idx;
+      while ((idx = this.buf.indexOf("\n")) !== -1) {
+        const line = this.buf.slice(0, idx).trim();
+        this.buf = this.buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const cb = this.pending.get(msg.id);
+        if (cb) {
+          this.pending.delete(msg.id);
+          cb(msg);
+        }
+      }
+    });
+  }
+
+  request(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolvePromise) => {
+      this.pending.set(id, resolvePromise);
+      this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+
+  async callTool(name, args = {}) {
+    const res = await this.request("tools/call", { name, arguments: args });
+    assert.ok(!res.error, `JSON-RPC error: ${JSON.stringify(res.error)}`);
+    const text = res.result.content[0].text;
+    return {
+      isError: Boolean(res.result.isError),
+      data: res.result.isError ? text : JSON.parse(text),
+    };
+  }
+
+  close() {
+    this.proc.stdin.end();
+  }
+}
+
+const agy1 = new McpClient("agy");
+const agy2 = new McpClient("agy");
+const claude = new McpClient("claude");
+
+try {
+  // 1. Handshake & tool listing
+  const init = await agy1.request("initialize", { protocolVersion: "2025-03-26" });
+  assert.equal(init.result.serverInfo.name, "agent-inbox");
+  await agy2.request("initialize", { protocolVersion: "2025-03-26" });
+  await claude.request("initialize", { protocolVersion: "2025-03-26" });
+
+  const listed = await agy1.request("tools/list");
+  assert.equal(listed.result.tools.length, 6);
+
+  // 2. Concurrent startup auto-naming: clean suffix (-2) with no truncation/crash
+  const w1 = await agy1.callTool("inbox_whoami");
+  const w2 = await agy2.callTool("inbox_whoami");
+  assert.notEqual(w1.data.name, w2.data.name);
+  assert.ok(w1.data.name.startsWith("agy-"));
+  assert.ok(w2.data.name.startsWith("agy-"));
+  assert.ok(
+    w1.data.name.endsWith("-2") || w2.data.name.endsWith("-2"),
+    `Expected one collision suffix -2, got: ${w1.data.name}, ${w2.data.name}`
+  );
+  agy2.close();
+
+  // 3. Explicit register + live collision guard
+  await agy1.callTool("inbox_register", { name: "agy-review", summary: "Reviewing diff" });
+  await claude.callTool("inbox_register", { name: "claude-api", summary: "Building endpoint" });
+  const dup = await claude.callTool("inbox_register", { name: "agy-review" });
+  assert.equal(dup.isError, true);
+
+  // 4. Send + wait_for_reply_seconds in a single tool call
+  const sendAndWait = agy1.callTool("inbox_send", {
+    to: "claude-api",
+    subject: "One-shot RPC",
+    body: "Ready for review?",
+    wait_for_reply_seconds: 5,
+  });
+  await new Promise((r) => setTimeout(r, 250));
+  const incoming = await claude.callTool("inbox_check");
+  assert.equal(incoming.data.count, 1);
+  assert.equal(incoming.data.messages[0].body, "Ready for review?");
+
+  await claude.callTool("inbox_send", {
+    to: "agy-review",
+    thread_id: incoming.data.messages[0].thread_id,
+    body: "Yes, ready now!",
+  });
+
+  const rpcRes = await sendAndWait;
+  assert.equal(rpcRes.data.reply.timed_out, false);
+  assert.equal(rpcRes.data.reply.messages[0].body, "Yes, ready now!");
+
+  // 5. Background `agent-inbox watch` exits 0 immediately when a message lands
+  const watchProc = spawn(RUNTIME, [BIN, "watch", "--name", "agy-review", "--timeout", "5"], {
+    env: { ...process.env, AGENT_INBOX_DB: DB_PATH },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let watchStdout = "";
+  watchProc.stdout.setEncoding("utf8");
+  watchProc.stdout.on("data", (d) => (watchStdout += d));
+  const watchDone = new Promise((resolveExit) => watchProc.on("exit", resolveExit));
+
+  await new Promise((r) => setTimeout(r, 250));
+  await claude.callTool("inbox_send", { to: "agy-review", body: "Wake up!" });
+  const watchCode = await watchDone;
+  assert.equal(watchCode, 0);
+  const watchPayload = JSON.parse(watchStdout);
+  assert.equal(watchPayload.count, 1);
+  assert.equal(watchPayload.messages[0].body, "Wake up!");
+
+  // 6. Broadcast reaches peers, not sender
+  await agy1.callTool("inbox_send", { to: "*", body: "Preview deployed" });
+  const selfCheck = await agy1.callTool("inbox_check");
+  assert.equal(selfCheck.data.count, 0);
+  const peerCheck = await claude.callTool("inbox_check");
+  assert.equal(peerCheck.data.count, 1);
+  assert.equal(peerCheck.data.messages[0].body, "Preview deployed");
+
+  console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
+} finally {
+  agy1.close();
+  agy2.close();
+  claude.close();
+  cleanupDb();
+}

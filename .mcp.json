@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-inbox": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/agent-inbox.mjs", "serve"],
+      "env": {
+        "AGENT_INBOX_HARNESS": "claude"
+      }
+    }
+  }
+}

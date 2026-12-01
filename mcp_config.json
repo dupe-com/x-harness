@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-inbox": {
+      "command": "node",
+      "args": ["./bin/agent-inbox.mjs", "serve"],
+      "env": {
+        "AGENT_INBOX_HARNESS": "agy"
+      }
+    }
+  }
+}

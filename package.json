@@ -1,0 +1,40 @@
+{
+  "name": "@dupe/agent-inbox",
+  "version": "0.1.0",
+  "description": "Zero-dependency local MCP message broker for coordinating concurrent AI coding sessions across Antigravity (agy), Claude Code, Codex, OpenCode, and Cursor.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agent-inbox": "./bin/agent-inbox.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skills",
+    "plugin.json",
+    "mcp_config.json",
+    ".claude-plugin",
+    ".mcp.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node ./bin/agent-inbox.mjs serve",
+    "test": "node ./test/agent-inbox.test.mjs",
+    "test:bun": "bun ./test/agent-inbox.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "claude-code",
+    "antigravity",
+    "codex",
+    "opencode",
+    "cursor",
+    "multi-agent",
+    "agent-messaging"
+  ]
+}
