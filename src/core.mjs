@@ -1,10 +1,20 @@
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
+import {
+  computeWaitingStatus,
+  detectGitContext,
+  detectTmuxTarget,
+  inferRole,
+  inferWorkstream,
+  workstreamEmoji,
+  worktreeRootOf,
+} from "./workstream.mjs";
 
 const MAX_HANDLE_LEN = 40;
 const DEFAULT_READ_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const DEFAULT_OFFLINE_AGENT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const VALID_ROLES = new Set(["solo", "builder", "coordinator", "orchestrator"]);
+const VALID_STATES = new Set(["working", "idle", "stuck", "needs_input", "done"]);
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -21,20 +31,7 @@ export function sanitizeSegment(input, maxLen = MAX_HANDLE_LEN) {
 }
 
 export function detectGitBranch(cwd) {
-  try {
-    const res = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-      cwd,
-      encoding: "utf8",
-      timeout: 1500,
-    });
-    if (res.status === 0) {
-      const branch = res.stdout.trim();
-      return branch || null;
-    }
-  } catch {
-    // Not a git repo or git unavailable
-  }
-  return null;
+  return detectGitContext(cwd).branch;
 }
 
 export function cleanBranchOrDirSlug(branch, cwd) {
@@ -59,11 +56,15 @@ export function isPidAlive(pid) {
 }
 
 export function createInboxSession(db, opts = {}) {
-  const harness = opts.harness || process.env.AGENT_INBOX_HARNESS || "unknown";
+  const harness =
+    opts.harness || process.env.X_HARNESS_HARNESS || process.env.AGENT_INBOX_HARNESS || "unknown";
   const cwd = opts.cwd || process.cwd();
   const pid = opts.pid ?? process.pid;
   const sessionId = opts.sessionId || randomBytes(6).toString("hex");
-  const branch = opts.branch !== undefined ? opts.branch : detectGitBranch(cwd);
+  const gitCtx = opts.branch !== undefined ? { branch: opts.branch, gitCommonDir: null } : detectGitContext(cwd);
+  const branch = gitCtx.branch;
+  const worktreeRoot = opts.worktreeRoot ?? worktreeRootOf(cwd, gitCtx.gitCommonDir);
+  const tmuxTarget = opts.tmuxTarget !== undefined ? opts.tmuxTarget : detectTmuxTarget();
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
@@ -72,12 +73,50 @@ export function createInboxSession(db, opts = {}) {
 
   let myName = baseDefault;
   let mySummary = null;
+  let myRole = opts.role && VALID_ROLES.has(opts.role) ? opts.role : inferRole(cwd);
+  let myWorkstream = opts.workstream !== undefined ? opts.workstream : inferWorkstream(cwd);
+  let myState = "idle";
+  let myStateNote = null;
+  let myPrUrl = null;
 
-  function registerSelf(name, summary) {
+  function upsertWorkstreamOwner(wsName, ownerName) {
+    if (!wsName) return;
+    const now = Date.now();
+    const existing = db.get("SELECT * FROM workstreams WHERE name = ?", wsName);
+    if (existing) {
+      db.run("UPDATE workstreams SET owner_agent = ?, updated_at = ? WHERE name = ?", ownerName, now, wsName);
+    } else {
+      db.run(
+        `INSERT INTO workstreams (name, repo_root, pattern, emoji, owner_agent, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        wsName,
+        worktreeRoot,
+        `${wsName}-*`,
+        workstreamEmoji(wsName),
+        ownerName,
+        now
+      );
+    }
+  }
+
+  function registerSelf(name, summary, meta = {}) {
     const clean = sanitizeSegment(name, MAX_HANDLE_LEN);
     if (!clean || clean === "*") {
       throw new Error("Invalid agent name. Use letters, digits, '.', '_', or '-' (not '*').");
     }
+    const nextRole =
+      meta.role !== undefined ? (VALID_ROLES.has(meta.role) ? meta.role : myRole) : myRole;
+    const nextWorkstream =
+      meta.workstream !== undefined
+        ? meta.workstream
+          ? sanitizeSegment(meta.workstream, 32)
+          : null
+        : myWorkstream;
+    const nextPrUrl = meta.prUrl !== undefined ? (meta.prUrl ? String(meta.prUrl).trim() : null) : myPrUrl;
+    const nextState =
+      meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
+    const nextStateNote = meta.stateNote !== undefined ? meta.stateNote : myStateNote;
+
     const now = Date.now();
     const prevName = myName;
 
@@ -94,8 +133,12 @@ export function createInboxSession(db, opts = {}) {
 
       db.run("DELETE FROM agents WHERE id = ?", sessionId);
       db.run(
-        `INSERT INTO agents (id, name, harness, cwd, branch, pid, summary, registered_at, last_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO agents (
+           id, name, harness, cwd, branch, pid, summary,
+           role, workstream, worktree_root, state, state_note, pr_url, tmux_target,
+           registered_at, last_seen_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         sessionId,
         clean,
         harness,
@@ -103,13 +146,29 @@ export function createInboxSession(db, opts = {}) {
         branch,
         pid,
         summary !== undefined ? summary : mySummary,
+        nextRole,
+        nextWorkstream,
+        worktreeRoot,
+        nextState,
+        nextStateNote,
+        nextPrUrl,
+        tmuxTarget,
         now,
         now
       );
+
+      if (nextRole === "coordinator" && nextWorkstream) {
+        upsertWorkstreamOwner(nextWorkstream, clean);
+      }
     });
 
     myName = clean;
     if (summary !== undefined) mySummary = summary;
+    myRole = nextRole;
+    myWorkstream = nextWorkstream;
+    myPrUrl = nextPrUrl;
+    myState = nextState;
+    myStateNote = nextStateNote;
     return { name: myName, previous_name: prevName };
   }
 
@@ -132,13 +191,9 @@ export function createInboxSession(db, opts = {}) {
     const readCutoff = now - DEFAULT_READ_TTL_MS;
     const agentCutoff = now - DEFAULT_OFFLINE_AGENT_TTL_MS;
 
-    // Prune old direct read messages & old broadcasts
     db.run("DELETE FROM messages WHERE read_at IS NOT NULL AND read_at < ?", readCutoff);
-    db.run(
-      "DELETE FROM broadcast_reads WHERE message_id NOT IN (SELECT id FROM messages)"
-    );
+    db.run("DELETE FROM broadcast_reads WHERE message_id NOT IN (SELECT id FROM messages)");
 
-    // Prune dead agent rows older than 24h
     const staleAgents = db.all("SELECT id, pid FROM agents WHERE last_seen_at < ?", agentCutoff);
     for (const a of staleAgents) {
       if (!isPidAlive(a.pid)) {
@@ -153,10 +208,8 @@ export function createInboxSession(db, opts = {}) {
 
   function countUnread(agentName = myName) {
     const direct =
-      db.get(
-        "SELECT COUNT(*) AS c FROM messages WHERE to_name = ? AND read_at IS NULL",
-        agentName
-      )?.c ?? 0;
+      db.get("SELECT COUNT(*) AS c FROM messages WHERE to_name = ? AND read_at IS NULL", agentName)
+        ?.c ?? 0;
 
     const broadcasts =
       db.get(
@@ -322,31 +375,128 @@ export function createInboxSession(db, opts = {}) {
     return result;
   }
 
-  function listAgents(includeOffline = false) {
+  async function reportStatus({ state, note, prUrl, workstream } = {}) {
+    if (!VALID_STATES.has(state)) {
+      throw new Error(`Invalid state "${state}". Expected one of: ${[...VALID_STATES].join(", ")}.`);
+    }
+    const cleanNote = note !== undefined && note !== null ? String(note).trim() : null;
+    const cleanPr = prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : myPrUrl;
+    const ws = workstream ? sanitizeSegment(workstream, 32) : myWorkstream;
+    const now = Date.now();
+
+    db.transaction(() => {
+      db.run(
+        `UPDATE agents
+         SET state = ?, state_note = ?, pr_url = ?, workstream = ?, last_seen_at = ?
+         WHERE id = ?`,
+        state,
+        cleanNote,
+        cleanPr,
+        ws,
+        now,
+        sessionId
+      );
+      if (ws) {
+        const line = [state, cleanPr, cleanNote].filter(Boolean).join(" — ");
+        db.run(
+          `INSERT INTO board_events (workstream, actor, kind, body, created_at)
+           VALUES (?, ?, 'report', ?, ?)`,
+          ws,
+          myName,
+          line,
+          now
+        );
+      }
+    });
+
+    myState = state;
+    myStateNote = cleanNote;
+    myPrUrl = cleanPr;
+    if (ws) myWorkstream = ws;
+
+    // Notify live coordinator for this workstream (if any and not self)
+    let notified = null;
+    if (ws) {
+      const coord = db.get(
+        `SELECT name, pid FROM agents
+         WHERE role = 'coordinator' AND workstream = ? AND name != ?
+         ORDER BY last_seen_at DESC LIMIT 1`,
+        ws,
+        myName
+      );
+      if (coord && isPidAlive(coord.pid)) {
+        const body = `[report] ${myName}: ${state}${cleanPr ? ` ${cleanPr}` : ""}${cleanNote ? ` — ${cleanNote}` : ""}`;
+        const priority = state === "stuck" || state === "needs_input" ? "urgent" : "normal";
+        const sent = await sendMessage({
+          to: coord.name,
+          subject: `Report: ${myName} (${state})`,
+          body,
+          priority,
+        });
+        notified = { coordinator: coord.name, message_id: sent.message_id, thread_id: sent.thread_id };
+      }
+    }
+
+    return {
+      name: myName,
+      workstream: myWorkstream,
+      state: myState,
+      state_note: myStateNote,
+      pr_url: myPrUrl,
+      notified,
+    };
+  }
+
+  function listAgents(includeOffline = false, { workstream, includeWaiting = false } = {}) {
     const rows = db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
+    const now = Date.now();
     return rows
-      .map((r) => ({
-        name: r.name,
-        is_self: r.id === sessionId,
-        online: isPidAlive(r.pid),
-        pid: r.pid,
-        harness: r.harness,
-        branch: r.branch,
-        cwd: r.cwd,
-        summary: r.summary,
-        unread_count: countUnread(r.name),
-        last_seen_iso: new Date(r.last_seen_at).toISOString(),
-      }))
-      .filter((a) => includeOffline || a.online);
+      .map((r) => {
+        const online = isPidAlive(r.pid);
+        const isSelf = r.id === sessionId;
+        const item = {
+          name: r.name,
+          is_self: isSelf,
+          online,
+          pid: r.pid,
+          harness: r.harness,
+          role: r.role || "solo",
+          workstream: r.workstream || null,
+          workstream_emoji: r.workstream ? workstreamEmoji(r.workstream) : null,
+          branch: r.branch,
+          cwd: r.cwd,
+          worktree_root: r.worktree_root || null,
+          summary: r.summary,
+          state: r.state || "idle",
+          state_note: r.state_note || null,
+          pr_url: r.pr_url || null,
+          tmux_target: r.tmux_target || null,
+          unread_count: countUnread(r.name),
+          last_seen_iso: new Date(r.last_seen_at).toISOString(),
+        };
+        if (includeWaiting && !isSelf) {
+          item.waiting = computeWaitingStatus(db, myName, r.name, r.last_seen_at, item.state, now);
+        }
+        return item;
+      })
+      .filter((a) => (includeOffline || a.online) && (!workstream || a.workstream === workstream));
   }
 
   function whoami() {
     return {
       name: myName,
       harness,
+      role: myRole,
+      workstream: myWorkstream,
+      workstream_emoji: myWorkstream ? workstreamEmoji(myWorkstream) : null,
       cwd,
+      worktree_root: worktreeRoot,
       branch,
       summary: mySummary,
+      state: myState,
+      state_note: myStateNote,
+      pr_url: myPrUrl,
+      tmux_target: tmuxTarget,
       unread_count: countUnread(myName),
       db_path: db.path,
     };
@@ -372,6 +522,7 @@ export function createInboxSession(db, opts = {}) {
     fetchMessages,
     waitForMessages,
     sendMessage,
+    reportStatus,
     listAgents,
     pruneStale,
   };

@@ -19,14 +19,22 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInboxSession, sleep } from "./core.mjs";
 import { openDatabase, resolveDbPath } from "./db.mjs";
+import {
+  evaluateMemoryBudget,
+  findHandoffForCwd,
+  formatMemorySessionContext,
+  getMemoryInfo,
+  linkProjectMemory,
+} from "./memory.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
-const BIN_PATH = resolve(PKG_ROOT, "bin", "agent-inbox.mjs");
+const BIN_PATH = resolve(PKG_ROOT, "bin", "x-harness.mjs");
 const SKILLS_ROOT = resolve(PKG_ROOT, "skills");
 
 function parseFlags(argv) {
   const flags = {};
+  const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (tok.startsWith("--")) {
@@ -38,8 +46,11 @@ function parseFlags(argv) {
       } else {
         flags[key] = true;
       }
+    } else {
+      positional.push(tok);
     }
   }
+  flags._ = positional;
   return flags;
 }
 
@@ -57,6 +68,10 @@ function shellQuote(arg) {
 function getHookCommand(harness, event) {
   const base = `${shellQuote(process.execPath)} ${shellQuote(BIN_PATH)} hook --harness ${harness}`;
   return event ? `${base} --event ${event}` : base;
+}
+
+function isManagedHookCommand(cmd) {
+  return typeof cmd === "string" && (cmd.includes("x-harness") || cmd.includes("agent-inbox"));
 }
 
 function normalizePath(p) {
@@ -124,27 +139,32 @@ function getHarnessSpecs(home = homedir()) {
       install() {
         const data = readJsonSafe(this.configPath);
         data.mcpServers = data.mcpServers || {};
-        data.mcpServers["agent-inbox"] = {
+        delete data.mcpServers["agent-inbox"];
+        data.mcpServers["x-harness"] = {
           command,
           args,
-          env: { AGENT_INBOX_HARNESS: "agy" },
+          env: { X_HARNESS_HARNESS: "agy" },
         };
         writeJsonSafe(this.configPath, data, 0o600);
       },
       uninstall() {
         if (!existsSync(this.configPath)) return false;
         const data = readJsonSafe(this.configPath);
-        if (!data.mcpServers?.["agent-inbox"]) return false;
+        const had = Boolean(data.mcpServers?.["x-harness"] || data.mcpServers?.["agent-inbox"]);
+        if (!had) return false;
+        delete data.mcpServers["x-harness"];
         delete data.mcpServers["agent-inbox"];
         writeJsonSafe(this.configPath, data, 0o600);
         return true;
       },
       isConfigured() {
-        return Boolean(readJsonSafe(this.configPath).mcpServers?.["agent-inbox"]);
+        const s = readJsonSafe(this.configPath).mcpServers;
+        return Boolean(s?.["x-harness"] || s?.["agent-inbox"]);
       },
       installHook() {
         const data = readJsonSafe(this.hookConfigPath);
-        data["agent-inbox"] = {
+        delete data["agent-inbox"];
+        data["x-harness"] = {
           SessionStart: [
             {
               type: "command",
@@ -157,6 +177,18 @@ function getHarnessSpecs(home = homedir()) {
               type: "command",
               command: getHookCommand("agy", "PreInvocation"),
               timeout: 5,
+            },
+          ],
+          PreToolUse: [
+            {
+              matcher: "write_file|edit_file",
+              hooks: [
+                {
+                  type: "command",
+                  command: getHookCommand("agy", "PreToolUse"),
+                  timeout: 5,
+                },
+              ],
             },
           ],
           Stop: [
@@ -172,13 +204,16 @@ function getHarnessSpecs(home = homedir()) {
       uninstallHook() {
         if (!existsSync(this.hookConfigPath)) return false;
         const data = readJsonSafe(this.hookConfigPath);
-        if (!data["agent-inbox"]) return false;
+        const had = Boolean(data["x-harness"] || data["agent-inbox"]);
+        if (!had) return false;
+        delete data["x-harness"];
         delete data["agent-inbox"];
         writeJsonSafe(this.hookConfigPath, data, 0o600);
         return true;
       },
       isHookConfigured() {
-        const entry = readJsonSafe(this.hookConfigPath)["agent-inbox"];
+        const data = readJsonSafe(this.hookConfigPath);
+        const entry = data["x-harness"] || data["agent-inbox"];
         return Boolean(entry?.PreInvocation?.length && entry?.SessionStart?.length && entry?.Stop?.length);
       },
     },
@@ -190,35 +225,44 @@ function getHarnessSpecs(home = homedir()) {
       install() {
         const data = readJsonSafe(this.configPath);
         data.mcpServers = data.mcpServers || {};
-        data.mcpServers["agent-inbox"] = {
+        delete data.mcpServers["agent-inbox"];
+        data.mcpServers["x-harness"] = {
           command,
           args,
-          env: { AGENT_INBOX_HARNESS: "claude" },
+          env: { X_HARNESS_HARNESS: "claude" },
         };
         writeJsonSafe(this.configPath, data);
       },
       uninstall() {
         if (!existsSync(this.configPath)) return false;
         const data = readJsonSafe(this.configPath);
-        if (!data.mcpServers?.["agent-inbox"]) return false;
+        const had = Boolean(data.mcpServers?.["x-harness"] || data.mcpServers?.["agent-inbox"]);
+        if (!had) return false;
+        delete data.mcpServers["x-harness"];
         delete data.mcpServers["agent-inbox"];
         writeJsonSafe(this.configPath, data);
         return true;
       },
       isConfigured() {
-        return Boolean(readJsonSafe(this.configPath).mcpServers?.["agent-inbox"]);
+        const s = readJsonSafe(this.configPath).mcpServers;
+        return Boolean(s?.["x-harness"] || s?.["agent-inbox"]);
       },
       installHook() {
         const data = readJsonSafe(this.hookConfigPath);
         data.hooks = data.hooks || {};
-        const isInboxEntry = (entry) =>
-          Array.isArray(entry?.hooks) &&
-          entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"));
-        for (const event of ["SessionStart", "UserPromptSubmit", "Stop"]) {
+        const isManagedEntry = (entry) =>
+          Array.isArray(entry?.hooks) && entry.hooks.some((h) => isManagedHookCommand(h?.command));
+        const hookSpecs = [
+          { event: "SessionStart", matcher: "" },
+          { event: "UserPromptSubmit", matcher: "" },
+          { event: "PreToolUse", matcher: "Write|Edit" },
+          { event: "Stop", matcher: "" },
+        ];
+        for (const { event, matcher } of hookSpecs) {
           const existing = Array.isArray(data.hooks[event]) ? data.hooks[event] : [];
-          const filtered = existing.filter((entry) => !isInboxEntry(entry));
+          const filtered = existing.filter((entry) => !isManagedEntry(entry));
           filtered.push({
-            matcher: "",
+            matcher,
             hooks: [
               {
                 type: "command",
@@ -235,14 +279,13 @@ function getHarnessSpecs(home = homedir()) {
         if (!existsSync(this.hookConfigPath)) return false;
         const data = readJsonSafe(this.hookConfigPath);
         if (!data.hooks || typeof data.hooks !== "object") return false;
-        const isInboxEntry = (entry) =>
-          Array.isArray(entry?.hooks) &&
-          entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"));
+        const isManagedEntry = (entry) =>
+          Array.isArray(entry?.hooks) && entry.hooks.some((h) => isManagedHookCommand(h?.command));
         let removed = false;
-        for (const event of ["SessionStart", "UserPromptSubmit", "Stop"]) {
+        for (const event of ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"]) {
           const existing = data.hooks[event];
           if (!Array.isArray(existing)) continue;
-          const filtered = existing.filter((entry) => !isInboxEntry(entry));
+          const filtered = existing.filter((entry) => !isManagedEntry(entry));
           if (filtered.length !== existing.length) {
             removed = true;
             if (filtered.length === 0) {
@@ -262,9 +305,7 @@ function getHarnessSpecs(home = homedir()) {
         const hasEvent = (event) =>
           Array.isArray(hooks?.[event]) &&
           hooks[event].some(
-            (entry) =>
-              Array.isArray(entry?.hooks) &&
-              entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"))
+            (entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => isManagedHookCommand(h?.command))
           );
         return hasEvent("SessionStart") && hasEvent("UserPromptSubmit") && hasEvent("Stop");
       },
@@ -277,14 +318,15 @@ function getHarnessSpecs(home = homedir()) {
       install() {
         mkdirSync(dirname(this.configPath), { recursive: true });
         const existing = existsSync(this.configPath) ? readFileSync(this.configPath, "utf8") : "";
-        const sectionRe = /\n?\[mcp_servers\.agent-inbox\][\s\S]*?(?=\n\[|\s*$)/;
-        const cleaned = existing.replace(sectionRe, "").trimEnd();
+        const legacyRe = /\n?\[mcp_servers\.agent-inbox\][\s\S]*?(?=\n\[|\s*$)/g;
+        const sectionRe = /\n?\[mcp_servers\.x-harness\][\s\S]*?(?=\n\[|\s*$)/g;
+        const cleaned = existing.replace(legacyRe, "").replace(sectionRe, "").trimEnd();
         const argsToml = args.map((a) => JSON.stringify(a)).join(", ");
         const block = [
-          "[mcp_servers.agent-inbox]",
+          "[mcp_servers.x-harness]",
           `command = ${JSON.stringify(command)}`,
           `args = [${argsToml}]`,
-          'env = { AGENT_INBOX_HARNESS = "codex" }',
+          'env = { X_HARNESS_HARNESS = "codex" }',
           "startup_timeout_sec = 15",
           "tool_timeout_sec = 120",
         ].join("\n");
@@ -293,21 +335,19 @@ function getHarnessSpecs(home = homedir()) {
       uninstall() {
         if (!existsSync(this.configPath)) return false;
         const existing = readFileSync(this.configPath, "utf8");
-        const sectionRe = /\n?\[mcp_servers\.agent-inbox\][\s\S]*?(?=\n\[|\s*$)/;
-        if (!sectionRe.test(existing)) return false;
-        writeFileSync(this.configPath, `${existing.replace(sectionRe, "").trimEnd()}\n`, "utf8");
+        const re = /\n?\[mcp_servers\.(?:x-harness|agent-inbox)\][\s\S]*?(?=\n\[|\s*$)/g;
+        if (!re.test(existing)) return false;
+        writeFileSync(this.configPath, `${existing.replace(re, "").trimEnd()}\n`, "utf8");
         return true;
       },
       isConfigured() {
         if (!existsSync(this.configPath)) return false;
-        return /\[mcp_servers\.agent-inbox\]/.test(readFileSync(this.configPath, "utf8"));
+        return /\[mcp_servers\.(?:x-harness|agent-inbox)\]/.test(readFileSync(this.configPath, "utf8"));
       },
       installHook() {
         const data = readJsonSafe(this.hookConfigPath);
         const existing = Array.isArray(data.session_start) ? data.session_start : [];
-        const filtered = existing.filter(
-          (entry) => !(typeof entry?.command === "string" && entry.command.includes("agent-inbox"))
-        );
+        const filtered = existing.filter((entry) => !isManagedHookCommand(entry?.command));
         filtered.push({
           type: "command",
           command: getHookCommand("codex", "session_start"),
@@ -321,9 +361,7 @@ function getHarnessSpecs(home = homedir()) {
         const data = readJsonSafe(this.hookConfigPath);
         const existing = data.session_start;
         if (!Array.isArray(existing)) return false;
-        const filtered = existing.filter(
-          (entry) => !(typeof entry?.command === "string" && entry.command.includes("agent-inbox"))
-        );
+        const filtered = existing.filter((entry) => !isManagedHookCommand(entry?.command));
         if (filtered.length === existing.length) return false;
         if (filtered.length === 0) {
           delete data.session_start;
@@ -335,10 +373,7 @@ function getHarnessSpecs(home = homedir()) {
       },
       isHookConfigured() {
         const existing = readJsonSafe(this.hookConfigPath).session_start;
-        return (
-          Array.isArray(existing) &&
-          existing.some((entry) => typeof entry?.command === "string" && entry.command.includes("agent-inbox"))
-        );
+        return Array.isArray(existing) && existing.some((entry) => isManagedHookCommand(entry?.command));
       },
     },
     opencode: {
@@ -348,10 +383,11 @@ function getHarnessSpecs(home = homedir()) {
       install() {
         const data = readJsonSafe(this.configPath);
         data.mcp = data.mcp || {};
-        data.mcp["agent-inbox"] = {
+        delete data.mcp["agent-inbox"];
+        data.mcp["x-harness"] = {
           type: "local",
           command: [command, ...args],
-          environment: { AGENT_INBOX_HARNESS: "opencode" },
+          environment: { X_HARNESS_HARNESS: "opencode" },
           enabled: true,
         };
         writeJsonSafe(this.configPath, data);
@@ -359,13 +395,16 @@ function getHarnessSpecs(home = homedir()) {
       uninstall() {
         if (!existsSync(this.configPath)) return false;
         const data = readJsonSafe(this.configPath);
-        if (!data.mcp?.["agent-inbox"]) return false;
+        const had = Boolean(data.mcp?.["x-harness"] || data.mcp?.["agent-inbox"]);
+        if (!had) return false;
+        delete data.mcp["x-harness"];
         delete data.mcp["agent-inbox"];
         writeJsonSafe(this.configPath, data);
         return true;
       },
       isConfigured() {
-        return Boolean(readJsonSafe(this.configPath).mcp?.["agent-inbox"]);
+        const m = readJsonSafe(this.configPath).mcp;
+        return Boolean(m?.["x-harness"] || m?.["agent-inbox"]);
       },
     },
     cursor: {
@@ -375,23 +414,27 @@ function getHarnessSpecs(home = homedir()) {
       install() {
         const data = readJsonSafe(this.configPath);
         data.mcpServers = data.mcpServers || {};
-        data.mcpServers["agent-inbox"] = {
+        delete data.mcpServers["agent-inbox"];
+        data.mcpServers["x-harness"] = {
           command,
           args,
-          env: { AGENT_INBOX_HARNESS: "cursor" },
+          env: { X_HARNESS_HARNESS: "cursor" },
         };
         writeJsonSafe(this.configPath, data);
       },
       uninstall() {
         if (!existsSync(this.configPath)) return false;
         const data = readJsonSafe(this.configPath);
-        if (!data.mcpServers?.["agent-inbox"]) return false;
+        const had = Boolean(data.mcpServers?.["x-harness"] || data.mcpServers?.["agent-inbox"]);
+        if (!had) return false;
+        delete data.mcpServers["x-harness"];
         delete data.mcpServers["agent-inbox"];
         writeJsonSafe(this.configPath, data);
         return true;
       },
       isConfigured() {
-        return Boolean(readJsonSafe(this.configPath).mcpServers?.["agent-inbox"]);
+        const s = readJsonSafe(this.configPath).mcpServers;
+        return Boolean(s?.["x-harness"] || s?.["agent-inbox"]);
       },
     },
   };
@@ -401,7 +444,7 @@ export async function runWatch(argv) {
   const flags = parseFlags(argv);
   const name = flags.name || flags.handle;
   if (!name || name === true) {
-    console.error("Usage: agent-inbox watch --name <handle> [--timeout 3600] [--thread <id>] [--from <sender>] [--peek]");
+    console.error("Usage: x-harness watch --name <handle> [--timeout 3600] [--thread <id>] [--from <sender>] [--peek]");
     process.exit(2);
   }
   const timeoutSec = Math.max(1, Number(flags.timeout ?? 3600));
@@ -498,7 +541,7 @@ function formatUnreadNotice(entries) {
   const sections = [];
   for (const { handle, messages } of entries) {
     const plural = messages.length === 1 ? "message" : "messages";
-    const lines = [`[agent-inbox] ${messages.length} unread ${plural} for ${handle}:`];
+    const lines = [`[x-harness] ${messages.length} unread ${plural} for ${handle}:`];
     for (const m of messages) {
       const tag = m.to_name === "*" ? "broadcast" : m.priority === "urgent" ? "URGENT" : "dm";
       const subj = m.subject ? ` | ${m.subject}` : "";
@@ -527,6 +570,7 @@ export async function runHook(argv) {
   const harness =
     (typeof flags.harness === "string" && flags.harness) ||
     (payload.hook_event_name ? "claude" : payload.hookEventName ? "agy" : null) ||
+    process.env.X_HARNESS_HARNESS ||
     process.env.AGENT_INBOX_HARNESS ||
     "agy";
 
@@ -536,22 +580,38 @@ export async function runHook(argv) {
     payload.hook_event_name ||
     (harness === "claude" ? "UserPromptSubmit" : harness === "codex" ? "session_start" : "PreInvocation");
 
+  // PreToolUse: dual Claude/Agy MEMORY.md index budget guard (no DB needed)
+  if (event === "PreToolUse") {
+    try {
+      const check = evaluateMemoryBudget({ harness, payload });
+      if (!check.allowed) {
+        if (harness === "claude") {
+          process.stderr.write(`${check.reason}\n`);
+          process.exit(2);
+        }
+        console.log(JSON.stringify({ decision: "deny", reason: check.reason }));
+        return;
+      }
+    } catch {
+      // Fail-open
+    }
+    console.log(harness === "claude" ? "{}" : JSON.stringify({ decision: "allow" }));
+    return;
+  }
+
   const emptyResponse = () => {
     if (harness !== "codex") console.log("{}");
   };
 
   // Loop guards:
-  // - Antigravity Stop: never continue again if continuationActive is already true
   if (harness === "agy" && event === "Stop" && payload.continuationActive === true) {
     emptyResponse();
     return;
   }
-  // - Claude Code Stop: never block again if stop_hook_active is already true
   if (harness === "claude" && event === "Stop" && payload.stop_hook_active === true) {
     emptyResponse();
     return;
   }
-  // - Antigravity PreInvocation: fires before every model call in a turn; skip intermediate steps unless requested
   if (
     harness === "agy" &&
     event === "PreInvocation" &&
@@ -563,12 +623,6 @@ export async function runHook(argv) {
     return;
   }
 
-  const dbPath = resolveDbPath();
-  if (!existsSync(dbPath)) {
-    emptyResponse();
-    return;
-  }
-
   const targetCwd = normalizePath(
     (typeof flags.cwd === "string" && flags.cwd) ||
       payload.cwd ||
@@ -576,84 +630,172 @@ export async function runHook(argv) {
       process.cwd()
   );
 
-  let db;
-  try {
-    db = await openDatabase(dbPath);
-    const session = createInboxSession(db, { autoRegister: false });
+  const notices = [];
 
-    let handles;
-    if (typeof flags.name === "string" && flags.name.trim()) {
-      handles = [flags.name.trim()];
-    } else {
-      const online = session.listAgents(false);
-      const candidates = online.filter((a) => {
-        if (a.harness !== harness) return false;
-        if (!targetCwd) return true;
-        return normalizePath(a.cwd) === targetCwd;
-      });
-      handles = resolveHookHandles(candidates);
+  // 1. SessionStart cross-harness memory injection (for agy & codex; Claude loads native MEMORY.md)
+  if ((event === "SessionStart" || event === "session_start") && harness !== "claude" && !flags["no-memory"]) {
+    try {
+      const memCtx = formatMemorySessionContext({ cwd: targetCwd });
+      if (memCtx) notices.push(memCtx);
+    } catch {
+      // Fail-open
     }
+  }
 
-    const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
-    const entries = [];
-    for (const handle of handles) {
-      const messages = session.fetchMessages({
-        forName: handle,
-        includeRead: false,
-        limit: 10,
-        markRead,
-      });
-      if (messages.length > 0) {
-        entries.push({ handle, messages });
-      }
-    }
+  // 2. Unread inbox messages
+  const dbPath = resolveDbPath();
+  if (existsSync(dbPath)) {
+    let db;
+    try {
+      db = await openDatabase(dbPath);
+      const session = createInboxSession(db, { autoRegister: false });
 
-    if (entries.length === 0) {
-      emptyResponse();
-      return;
-    }
-
-    const notice = formatUnreadNotice(entries);
-    if (harness === "codex") {
-      console.log(notice);
-    } else if (harness === "claude") {
-      if (event === "Stop") {
-        console.log(JSON.stringify({ decision: "block", reason: notice }));
+      let handles;
+      if (typeof flags.name === "string" && flags.name.trim()) {
+        handles = [flags.name.trim()];
       } else {
-        console.log(
-          JSON.stringify({
-            hookSpecificOutput: {
-              hookEventName: event,
-              additionalContext: notice,
-            },
-          })
-        );
+        const online = session.listAgents(false);
+        const candidates = online.filter((a) => {
+          if (a.harness !== harness) return false;
+          if (!targetCwd) return true;
+          return normalizePath(a.cwd) === targetCwd;
+        });
+        handles = resolveHookHandles(candidates);
       }
-    } else if (event === "Stop") {
-      console.log(JSON.stringify({ decision: "continue", reason: notice }));
+
+      const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
+      const entries = [];
+      for (const handle of handles) {
+        const messages = session.fetchMessages({
+          forName: handle,
+          includeRead: false,
+          limit: 10,
+          markRead,
+        });
+        if (messages.length > 0) {
+          entries.push({ handle, messages });
+        }
+      }
+
+      if (entries.length > 0) {
+        notices.push(formatUnreadNotice(entries));
+      }
+    } catch {
+      // Fail-open
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+
+  if (notices.length === 0) {
+    emptyResponse();
+    return;
+  }
+
+  const combined = notices.join("\n\n---\n\n");
+  if (harness === "codex") {
+    console.log(combined);
+  } else if (harness === "claude") {
+    if (event === "Stop") {
+      console.log(JSON.stringify({ decision: "block", reason: combined }));
     } else {
       console.log(
         JSON.stringify({
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: notice,
-              },
-            },
-          ],
+          hookSpecificOutput: {
+            hookEventName: event,
+            additionalContext: combined,
+          },
         })
       );
     }
-  } catch {
-    // Always fail-open so a hook never blocks the host agent
-    emptyResponse();
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // Ignore close errors
+  } else if (event === "Stop") {
+    console.log(JSON.stringify({ decision: "continue", reason: combined }));
+  } else {
+    console.log(
+      JSON.stringify({
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: combined,
+            },
+          },
+        ],
+      })
+    );
+  }
+}
+
+export async function runMemory(argv) {
+  const flags = parseFlags(argv);
+  const action = flags._[0] || "status";
+  const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+
+  switch (action) {
+    case "path": {
+      const info = getMemoryInfo({ cwd });
+      console.log(info.active_dir);
+      break;
+    }
+    case "link": {
+      const res = linkProjectMemory({ cwd });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`[ok] repo: ${res.repo_id}`);
+        console.log(`[ok] canonical: ${res.canonical_dir}`);
+        console.log(`[ok] claude symlink (${res.status}): ${res.claude_memory_path} -> ${res.target ?? res.canonical_dir}`);
+        if (res.migrated.length > 0) {
+          console.log(`[ok] migrated ${res.migrated.length} file(s):`);
+          for (const m of res.migrated) {
+            console.log(`  - ${m.from} -> ${m.to}${m.collision ? " (preserved collision)" : ""}`);
+          }
+        }
+      }
+      break;
+    }
+    case "status":
+    default: {
+      const info = getMemoryInfo({ cwd });
+      if (flags.json) {
+        const { index_content: _omit, ...summary } = info;
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        console.log(`Repo ID:    ${info.repo_id}`);
+        console.log(`Canonical:  ${info.canonical_dir}`);
+        console.log(`Active dir: ${info.active_dir} (source: ${info.source})`);
+        console.log(`MEMORY.md:  ${info.index_path ? `${info.index_lines} lines / ${info.index_bytes} bytes` : "not found"}`);
+        console.log(`Topics:     ${info.topic_files.length ? info.topic_files.join(", ") : "none"}`);
+        console.log(`Claude dir: ${info.claude_memory_path} [${info.claude_link_status}]`);
+      }
+      break;
     }
   }
+}
+
+export async function runHandoff(argv) {
+  const flags = parseFlags(argv);
+  const action = flags._[0] || "status";
+  const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+  const found = findHandoffForCwd({ cwd });
+
+  if (action === "path") {
+    if (found) console.log(found.path);
+    return;
+  }
+  if (flags.json) {
+    console.log(JSON.stringify(found ?? { found: false }, null, 2));
+    return;
+  }
+  if (!found) {
+    console.log(`No handoff note found for ${cwd} (checked ~/.agents/handoffs and ~/.claude/handoffs).`);
+    return;
+  }
+  const ageMin = Math.round(found.age_ms / 60_000);
+  console.log(`Handoff: ${found.path} (${found.fresh ? "fresh" : "stale"}, ${ageMin}m ago)`);
 }
 
 export function listBundledSkills(skillsRoot = SKILLS_ROOT) {
@@ -690,7 +832,6 @@ function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsD
   mkdirSync(harnessSkillsDir, { recursive: true });
   const dest = join(harnessSkillsDir, skillName);
 
-  // Check if destination already exists (including broken symlinks via lstatSync)
   let stat = null;
   try {
     stat = lstatSync(dest);
@@ -717,8 +858,6 @@ function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsD
   const homeReal = normalizePath(home);
   const harnessParentReal = normalizePath(harnessSkillsDir);
   const expectedUnderHomeReal = resolve(homeReal, relative(resolve(home), resolve(harnessSkillsDir)));
-  // If harnessSkillsDir itself resolves through a dotfiles symlink (e.g. ~/.claude/skills -> ~/dotfiles/claude/skills),
-  // compute relative target against realpaths so the symlink resolves cleanly from its physical directory.
   const target =
     harnessParentReal !== expectedUnderHomeReal
       ? relative(harnessParentReal, canonicalReal)
@@ -782,7 +921,6 @@ export function uninstallSkills({ home = homedir(), skillsRoot = SKILLS_ROOT } =
         try {
           pointsToCanonical = canonicalReal !== null && realpathSync(dest) === canonicalReal;
         } catch {
-          // Broken symlink pointing at our skill name
           pointsToCanonical = readlinkSync(dest).includes(`skills/${skill.name}`);
         }
         if (pointsToCanonical) {
@@ -841,7 +979,7 @@ export async function runInit(argv) {
     }
   }
 
-  console.log("\nDone! Restart or open fresh agent sessions to connect to agent-inbox.");
+  console.log("\nDone! Restart or open fresh agent sessions to connect to x-harness.");
 }
 
 export async function runStatus() {
@@ -885,15 +1023,29 @@ export async function runStatus() {
     }
   }
 
+  try {
+    const mem = getMemoryInfo({ cwd: process.cwd(), home });
+    console.log(
+      `\nMemory (${mem.repo_id}): ${mem.index_path ? `${mem.index_lines}L / ${mem.topic_files.length} topics (${mem.source})` : "none"} [claude: ${mem.claude_link_status}]`
+    );
+  } catch {
+    // Non-fatal
+  }
+
   if (existsSync(dbPath)) {
     const db = await openDatabase(dbPath);
     const session = createInboxSession(db, { autoRegister: false });
     const agents = session.listAgents(false);
     console.log(`\nOnline agents (${agents.length}):`);
     for (const a of agents) {
+      const wsBadge = a.workstream ? `${a.workstream_emoji ?? "◆"} ${a.workstream} ` : "";
+      const roleTag = a.role && a.role !== "solo" ? `, role=${a.role}` : "";
+      const stateTag = a.state && a.state !== "idle" ? `, state=${a.state}` : "";
+      const prTag = a.pr_url ? ` [${a.pr_url}]` : "";
+      const note = a.state_note || a.summary;
       console.log(
-        `  - ${a.name} (${a.harness}, branch=${a.branch ?? "-"}, unread=${a.unread_count})${
-          a.summary ? ` — ${a.summary}` : ""
+        `  - ${wsBadge}${a.name} (${a.harness}${roleTag}${stateTag}, branch=${a.branch ?? "-"}, unread=${a.unread_count})${prTag}${
+          note ? ` — ${note}` : ""
         }`
       );
     }

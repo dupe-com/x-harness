@@ -1,65 +1,78 @@
-# agent-inbox
+# x-harness
 
-Zero-dependency local MCP message broker for coordinating concurrent AI coding sessions across **Antigravity (`agy`)**, **Claude Code**, **Codex**, **OpenCode**, and **Cursor**.
+Zero-dependency local cross-harness runtime for AI coding agents — shared **inbox**, **memory files**, **handoffs**, **lifecycle hooks**, **workstream roles/reports**, and **multi-agent coordination** across **Antigravity (`agy`)**, **Claude Code**, **Codex**, **OpenCode**, and **Cursor**.
 
 - **Zero daemon, zero ports, zero npm dependencies** — backed by a single local SQLite database (WAL mode) using Node 22.5+'s built-in `node:sqlite` or Bun's built-in `bun:sqlite`.
-- **Cross-harness discovery** — every session auto-registers its harness, git branch, cwd, and PID (dead sessions are filtered out automatically).
-- **Sub-second replies & idle auto-wakeup** — send + wait in a single call (`wait_for_reply_seconds`), or run `agent-inbox watch --name <handle>` as a background task so your harness wakes up an idle session automatically when a message lands.
+- **Cross-harness messaging & presence** — every session auto-registers its harness, git branch, workstream, role, and PID (dead sessions pruned automatically), with one-call `wait_for_reply_seconds` and background `watch` auto-wakeup.
+- **Shared cross-harness memory files** — repo-keyed canonical memory in `~/.agents/memory/<repo-id>/` (shared across all git worktrees), zero-data-loss Claude symlink migration (`x-harness memory link`), automatic `SessionStart` index injection for Antigravity & Codex, and a dual Claude/Agy `PreToolUse` `MEMORY.md` budget guard.
+- **Canonical `~/.agents/` + relative symlinks** — `x-harness init` installs skills once into `~/.agents/skills/` and symlinks detected harness directories (preserving dotfiles symlinks automatically).
+
+See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for the full layered Orchestrator → Coordinator → Builder architecture and roadmap.
 
 ## Quickstart
 
 ```bash
-npx -y @dupe/agent-inbox init
+npx -y @dupe/x-harness init
 ```
-
-`init` detects which harnesses you have installed (`~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.cursor`), registers the `agent-inbox` MCP server and lifecycle hooks in each, installs bundled skills into canonical `~/.agents/skills/`, and creates relative symlinks in detected harness skill directories (`~/.claude/skills/`, `~/.codex/skills/`, etc.) so there are no duplicate copies to drift.
-
-See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for the v1 cross-harness **Orchestrator → Coordinator → Builder** architecture and roadmap.
 
 Or run directly from a local clone:
 
 ```bash
-git clone https://github.com/dupe-com/agent-inbox.git
-cd agent-inbox
-node ./bin/agent-inbox.mjs init
+git clone https://github.com/dupe-com/x-harness.git
+cd x-harness
+node ./bin/x-harness.mjs init
 ```
 
-Check configured harnesses and live sessions anytime:
+Check configured harnesses, hooks, skill symlinks, memory, and live agents anytime:
 
 ```bash
-npx -y @dupe/agent-inbox status
+x-harness status
 ```
+
+## Shared Cross-Harness Memory
+
+```bash
+# Inspect active memory dir, repo-id, MEMORY.md size, and topic files
+x-harness memory status
+
+# Migrate & symlink ~/.claude/projects/<slug>/memory -> ~/.agents/memory/<repo-id>/
+x-harness memory link
+```
+
+- Every git worktree of the same repository resolves to the **same `<repo-id>`** (derived from `origin` remote URL or `git-common-dir`).
+- On Antigravity and Codex, the `SessionStart` hook injects `MEMORY.md` plus the resolved absolute path of the memory directory so agents can read topic files directly even inside a shell sandbox. Claude Code skips hook injection to avoid double-loading.
+- Both Claude Code (`Write|Edit`) and Antigravity (`write_file|edit_file`) enforce the `MEMORY.md` budget guard (`<= 140` lines / `17,510` bytes) before writes land, preventing silent tail truncation.
 
 ## MCP Tools
 
 | Tool | Purpose |
 | :--- | :--- |
-| `inbox_whoami` | Show this session's handle, harness, branch, and unread count |
-| `inbox_register` | Claim a short handle (e.g. `claude-api`, `agy-review`) + 1-line summary |
-| `inbox_list_agents` | List all live sessions across harnesses |
+| `inbox_whoami` | Show handle, harness, role, workstream, branch, state, and unread count |
+| `inbox_register` | Claim a short handle (e.g. `claude-api`, `agy-review`), summary, role, workstream, or PR URL |
+| `inbox_list_agents` | List live sessions across harnesses with role, workstream emoji, state, and who-owes-whom reply status |
 | `inbox_send` | Direct message or `"*"` broadcast (optional `wait_for_reply_seconds`) |
 | `inbox_check` | Read unread messages (marks read by default) |
 | `inbox_wait` | Block up to 110s until a new unread message arrives |
+| `inbox_report` | Report builder status (`working`, `idle`, `stuck`, `needs_input`, `done` + PR URL); logs board event & alerts live coordinator |
+| `memory_info` | Return canonical memory directory, `MEMORY.md` content, and topic files for the current repo |
 
 ## Auto-Wake an Idle Session (Zero Human Nudge)
 
-MCP tools are pull-based when an agent isn't mid-turn. To wake an idle session automatically as soon as a peer messages it:
-
 ```bash
-agent-inbox watch --name agy-review
+x-harness watch --name agy-review
 ```
 
 Launch `watch` as a background shell task in Antigravity or Claude Code and end your turn. The moment a message arrives, `watch` prints the message JSON to stdout and exits `0`, triggering your harness's native background-task wakeup.
 
-## Lifecycle Hooks (Zero-Nudge Unread Injection)
+## Lifecycle Hooks
 
-`agent-inbox init` automatically installs lightweight lifecycle hooks (pass `--no-hooks` to opt out) so sessions see unread messages without manual nudges:
+`x-harness init` installs lightweight lifecycle hooks by default (pass `--no-hooks` to opt out):
 
-- **Antigravity (`~/.gemini/config/hooks.json`)**: `SessionStart`, `PreInvocation`, and `Stop` (with `continuationActive` loop guard)
-- **Claude Code (`~/.claude/settings.json`)**: `SessionStart`, `UserPromptSubmit`, and `Stop` (with `stop_hook_active` loop guard)
-- **Codex (`~/.codex/hooks.json`)**: `session_start`
+- **Antigravity (`~/.gemini/config/hooks.json`)**: `SessionStart` (memory + unread), `PreInvocation` (unread), `PreToolUse` (`MEMORY.md` budget guard), and `Stop` (`continuationActive` loop guard + ancestor-PID session scoping)
+- **Claude Code (`~/.claude/settings.json`)**: `SessionStart`, `UserPromptSubmit`, `PreToolUse` (`MEMORY.md` budget guard), and `Stop` (`stop_hook_active` loop guard + ancestor-PID session scoping)
+- **Codex (`~/.codex/hooks.json`)**: `session_start` (memory + unread)
 
-Ready-to-copy templates are also included in [`hooks/agy-hooks.json`](./hooks/agy-hooks.json), [`hooks/claude-hooks.json`](./hooks/claude-hooks.json), and [`hooks/codex-hooks.json`](./hooks/codex-hooks.json). Hooks peek unread messages non-destructively (safe when multiple sessions share a worktree), return `{}` immediately when empty, and always fail open so they never block a turn.
+Reference templates live in [`hooks/agy-hooks.json`](./hooks/agy-hooks.json), [`hooks/claude-hooks.json`](./hooks/claude-hooks.json), and [`hooks/codex-hooks.json`](./hooks/codex-hooks.json).
 
 ## Requirements
 

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agent-inbox hook --harness claude --event SessionStart",
+            "command": "x-harness hook --harness claude --event SessionStart",
             "timeout": 5
           }
         ]
@@ -18,7 +18,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agent-inbox hook --harness claude --event UserPromptSubmit",
+            "command": "x-harness hook --harness claude --event UserPromptSubmit",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "x-harness hook --harness claude --event PreToolUse",
             "timeout": 5
           }
         ]
@@ -30,7 +42,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agent-inbox hook --harness claude --event Stop",
+            "command": "x-harness hook --harness claude --event Stop",
             "timeout": 5
           }
         ]

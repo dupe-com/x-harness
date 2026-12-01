@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "agent-inbox": {
+    "x-harness": {
       "command": "node",
-      "args": ["./bin/agent-inbox.mjs", "serve"],
+      "args": ["./bin/x-harness.mjs", "serve"],
       "env": {
-        "AGENT_INBOX_HARNESS": "agy"
+        "X_HARNESS_HARNESS": "agy"
       }
     }
   }

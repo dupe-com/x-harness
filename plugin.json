@@ -1,10 +1,10 @@
 {
-  "name": "agent-inbox",
-  "version": "0.1.0",
-  "description": "Local cross-harness MCP message broker for coordinating concurrent AI coding sessions (Antigravity, Claude Code, Codex, OpenCode, Cursor).",
+  "name": "x-harness",
+  "version": "0.2.0",
+  "description": "Local cross-harness runtime for coordinating concurrent AI coding sessions (Antigravity, Claude Code, Codex, OpenCode, Cursor) with shared inbox, memory, handoffs, and workstreams.",
   "author": {
     "name": "Dupe",
     "url": "https://github.com/dupe-com"
   },
-  "repository": "https://github.com/dupe-com/agent-inbox"
+  "repository": "https://github.com/dupe-com/x-harness"
 }

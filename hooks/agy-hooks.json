@@ -1,23 +1,35 @@
 {
-  "agent-inbox": {
+  "x-harness": {
     "SessionStart": [
       {
         "type": "command",
-        "command": "agent-inbox hook --harness agy --event SessionStart",
+        "command": "x-harness hook --harness agy --event SessionStart",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "agent-inbox hook --harness agy --event PreInvocation",
+        "command": "x-harness hook --harness agy --event PreInvocation",
         "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "x-harness hook --harness agy --event PreToolUse",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "agent-inbox hook --harness agy --event Stop",
+        "command": "x-harness hook --harness agy --event Stop",
         "timeout": 5
       }
     ]

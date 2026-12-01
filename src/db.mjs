@@ -3,21 +3,31 @@
  * (DatabaseSync) under Node >= 22.5 — zero external or native dependencies.
  */
 
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 
-export function resolveDataDir() {
-  if (process.env.AGENT_INBOX_DIR) return process.env.AGENT_INBOX_DIR;
+function resolveBaseDataRoot() {
   if (platform() === "win32") {
-    return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "agent-inbox");
+    return process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
   }
-  const xdg = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
-  return join(xdg, "agent-inbox");
+  return process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+}
+
+export function resolveDataDir() {
+  if (process.env.X_HARNESS_DIR) return process.env.X_HARNESS_DIR;
+  if (process.env.AGENT_INBOX_DIR) return process.env.AGENT_INBOX_DIR;
+  return join(resolveBaseDataRoot(), "x-harness");
 }
 
 export function resolveDbPath() {
-  return process.env.AGENT_INBOX_DB || join(resolveDataDir(), "inbox.db");
+  if (process.env.X_HARNESS_DB) return process.env.X_HARNESS_DB;
+  if (process.env.AGENT_INBOX_DB) return process.env.AGENT_INBOX_DB;
+  const primary = join(resolveDataDir(), "state.db");
+  const legacy = join(resolveBaseDataRoot(), "agent-inbox", "inbox.db");
+  // Preserve seamless zero-downtime sharing with already-running legacy agent-inbox sessions.
+  if (!existsSync(primary) && existsSync(legacy)) return legacy;
+  return primary;
 }
 
 const SCHEMA_SQL = `
@@ -33,6 +43,13 @@ const SCHEMA_SQL = `
     branch TEXT,
     pid INTEGER NOT NULL,
     summary TEXT,
+    role TEXT NOT NULL DEFAULT 'solo',
+    workstream TEXT,
+    worktree_root TEXT,
+    state TEXT NOT NULL DEFAULT 'idle',
+    state_note TEXT,
+    pr_url TEXT,
+    tmux_target TEXT,
     registered_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
   );
@@ -62,19 +79,62 @@ const SCHEMA_SQL = `
     read_at INTEGER NOT NULL,
     PRIMARY KEY (message_id, agent_name)
   );
+
+  CREATE TABLE IF NOT EXISTS workstreams (
+    name TEXT PRIMARY KEY,
+    repo_root TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    emoji TEXT,
+    owner_agent TEXT,
+    board_path TEXT,
+    status_path TEXT,
+    members_json TEXT NOT NULL DEFAULT '[]',
+    dropped_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS board_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workstream TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_board_events_ws
+    ON board_events (workstream, id);
 `;
+
+const AGENT_MIGRATIONS = [
+  ["role", "TEXT NOT NULL DEFAULT 'solo'"],
+  ["workstream", "TEXT"],
+  ["worktree_root", "TEXT"],
+  ["state", "TEXT NOT NULL DEFAULT 'idle'"],
+  ["state_note", "TEXT"],
+  ["pr_url", "TEXT"],
+  ["tmux_target", "TEXT"],
+];
+
+function applyAdditiveMigrations(raw) {
+  const cols = new Set(raw.prepare("PRAGMA table_info(agents)").all().map((c) => c.name));
+  for (const [col, def] of AGENT_MIGRATIONS) {
+    if (!cols.has(col)) {
+      raw.exec(`ALTER TABLE agents ADD COLUMN ${col} ${def};`);
+    }
+  }
+}
 
 export async function openDatabase(dbPath = resolveDbPath()) {
   mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
 
   let raw;
-  let isBun = typeof globalThis.Bun !== "undefined";
+  const isBun = typeof globalThis.Bun !== "undefined";
 
   if (isBun) {
     const { Database } = await import("bun:sqlite");
     raw = new Database(dbPath, { create: true });
   } else {
-    // Suppress experimental SQLite warning in Node 22 when writing to stdio MCP
     const { DatabaseSync } = await import("node:sqlite");
     raw = new DatabaseSync(dbPath);
   }
@@ -89,6 +149,7 @@ export async function openDatabase(dbPath = resolveDbPath()) {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       raw.exec(SCHEMA_SQL);
+      applyAdditiveMigrations(raw);
       break;
     } catch (err) {
       const msg = String(err?.message || err);

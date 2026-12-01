@@ -1,11 +1,12 @@
 import { createInboxSession } from "./core.mjs";
 import { openDatabase } from "./db.mjs";
+import { getMemoryInfo } from "./memory.mjs";
 
 const TOOLS = [
   {
     name: "inbox_whoami",
     description:
-      "Show this session's current agent-inbox handle, harness (agy/claude/codex/opencode/cursor), repo branch, and unread message count.",
+      "Show this session's current x-harness handle, harness (agy/claude/codex/opencode/cursor), role, workstream, repo branch, state, and unread message count.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -15,7 +16,7 @@ const TOOLS = [
   {
     name: "inbox_register",
     description:
-      "Claim or rename this session's handle in the shared cross-harness agent inbox (e.g. 'agy-review', 'claude-api', 'codex-tests') and optionally set a 1-line summary of what you are working on.",
+      "Claim or rename this session's handle (e.g. 'agy-review', 'claude-api', 'codex-tests') and optionally set summary, role (solo/builder/coordinator/orchestrator), workstream, or pr_url.",
     inputSchema: {
       type: "object",
       properties: {
@@ -27,6 +28,19 @@ const TOOLS = [
           type: "string",
           description: "Optional 1-line summary of what this session is working on.",
         },
+        role: {
+          type: "string",
+          enum: ["solo", "builder", "coordinator", "orchestrator"],
+          description: "Optional role for this session.",
+        },
+        workstream: {
+          type: "string",
+          description: "Optional workstream name (e.g. 'chat', 'frag').",
+        },
+        pr_url: {
+          type: "string",
+          description: "Optional pull request URL associated with this session.",
+        },
       },
       required: ["name"],
       additionalProperties: false,
@@ -35,13 +49,17 @@ const TOOLS = [
   {
     name: "inbox_list_agents",
     description:
-      "List active agent sessions across all harnesses (Antigravity, Claude Code, Codex, OpenCode, Cursor) connected to the local agent inbox.",
+      "List active agent sessions across all harnesses (Antigravity, Claude Code, Codex, OpenCode, Cursor), including role, workstream, status, and who-owes-whom reply state.",
     inputSchema: {
       type: "object",
       properties: {
         include_offline: {
           type: "boolean",
           description: "Include recently seen offline sessions (default false).",
+        },
+        workstream: {
+          type: "string",
+          description: "Optional filter by workstream name.",
         },
       },
       additionalProperties: false,
@@ -119,7 +137,7 @@ const TOOLS = [
   {
     name: "inbox_wait",
     description:
-      "Wait until a new unread message arrives for this session (polls SQLite every 200ms up to timeout_seconds). For idle-session auto-wakeup without blocking a turn, run `agent-inbox watch --name <handle>` as a background shell task instead.",
+      "Wait until a new unread message arrives for this session (polls SQLite every 200ms up to timeout_seconds). For idle-session auto-wakeup without blocking a turn, run `x-harness watch --name <handle>` as a background shell task instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -134,6 +152,50 @@ const TOOLS = [
         from: {
           type: "string",
           description: "Optional sender handle to wait on.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "inbox_report",
+    description:
+      "Report this session's structured status (working, idle, stuck, needs_input, done) with an optional note and pr_url. Logs a board event and immediately notifies the workstream's live coordinator if present.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        state: {
+          type: "string",
+          enum: ["working", "idle", "stuck", "needs_input", "done"],
+          description: "Current builder/session state.",
+        },
+        note: {
+          type: "string",
+          description: "Short 1-line note explaining progress, blocker, or what input is needed.",
+        },
+        pr_url: {
+          type: "string",
+          description: "Optional pull request URL (recommended when state is 'done').",
+        },
+        workstream: {
+          type: "string",
+          description: "Optional workstream override.",
+        },
+      },
+      required: ["state"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_info",
+    description:
+      "Show the canonical cross-harness memory directory (~/.agents/memory/<repo-id>/), MEMORY.md index content, and available topic files for the current repository.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: {
+          type: "string",
+          description: "Optional directory inside a git repo (defaults to this session's cwd).",
         },
       },
       additionalProperties: false,
@@ -157,7 +219,12 @@ export async function startMcpServer() {
       case "inbox_register": {
         const res = session.registerSelf(
           String(args.name ?? ""),
-          args.summary !== undefined ? String(args.summary) : undefined
+          args.summary !== undefined ? String(args.summary) : undefined,
+          {
+            role: args.role !== undefined ? String(args.role) : undefined,
+            workstream: args.workstream !== undefined ? String(args.workstream) : undefined,
+            prUrl: args.pr_url !== undefined ? String(args.pr_url) : undefined,
+          }
         );
         return {
           ...res,
@@ -165,7 +232,10 @@ export async function startMcpServer() {
         };
       }
       case "inbox_list_agents": {
-        const agents = session.listAgents(Boolean(args.include_offline ?? false));
+        const agents = session.listAgents(Boolean(args.include_offline ?? false), {
+          workstream: args.workstream !== undefined ? String(args.workstream) : undefined,
+          includeWaiting: true,
+        });
         return { self: session.name, count: agents.length, agents };
       }
       case "inbox_send":
@@ -196,6 +266,15 @@ export async function startMcpServer() {
           threadId: args.thread_id !== undefined ? String(args.thread_id) : undefined,
           from: args.from !== undefined ? String(args.from) : undefined,
         });
+      case "inbox_report":
+        return await session.reportStatus({
+          state: String(args.state ?? ""),
+          note: args.note !== undefined ? String(args.note) : undefined,
+          prUrl: args.pr_url !== undefined ? String(args.pr_url) : undefined,
+          workstream: args.workstream !== undefined ? String(args.workstream) : undefined,
+        });
+      case "memory_info":
+        return getMemoryInfo({ cwd: args.cwd ? String(args.cwd) : process.cwd() });
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
@@ -215,7 +294,7 @@ export async function startMcpServer() {
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: "agent-inbox", version: "0.1.0" },
+            serverInfo: { name: "x-harness", version: "0.2.0" },
           },
         });
         return;
