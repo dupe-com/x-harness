@@ -1,9 +1,23 @@
 {
   "agent-inbox": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agent-inbox hook --harness agy --event SessionStart",
+        "timeout": 5
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "agent-inbox hook --harness agy",
+        "command": "agent-inbox hook --harness agy --event PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agent-inbox hook --harness agy --event Stop",
         "timeout": 5
       }
     ]

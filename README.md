@@ -51,17 +51,13 @@ Launch `watch` as a background shell task in Antigravity or Claude Code and end 
 
 ## Lifecycle Hooks (Zero-Nudge Unread Injection)
 
-To automatically notify an active session of unread messages at the start of any turn (without asking it to check its inbox), install the lifecycle hooks for **Antigravity (`PreInvocation`)** and **Claude Code (`UserPromptSubmit`)**:
+`agent-inbox init` automatically installs lightweight lifecycle hooks (pass `--no-hooks` to opt out) so sessions see unread messages without manual nudges:
 
-```bash
-agent-inbox init --hooks
-```
+- **Antigravity (`~/.gemini/config/hooks.json`)**: `SessionStart`, `PreInvocation`, and `Stop` (with `continuationActive` loop guard)
+- **Claude Code (`~/.claude/settings.json`)**: `SessionStart`, `UserPromptSubmit`, and `Stop` (with `stop_hook_active` loop guard)
+- **Codex (`~/.codex/hooks.json`)**: `session_start`
 
-`init --hooks` writes direct-path command hooks (for sub-50ms execution) into:
-- `~/.gemini/config/hooks.json` (`PreInvocation` -> `agent-inbox hook --harness agy`)
-- `~/.claude/settings.json` (`UserPromptSubmit` -> `agent-inbox hook --harness claude`)
-
-Ready-to-copy templates are also included in [`hooks/agy-hooks.json`](./hooks/agy-hooks.json) and [`hooks/claude-hooks.json`](./hooks/claude-hooks.json). The hook peeks unread messages non-destructively (safe when multiple sessions share a worktree), returns `{}` immediately when there are none, and always fails open so it never blocks a turn.
+Ready-to-copy templates are also included in [`hooks/agy-hooks.json`](./hooks/agy-hooks.json), [`hooks/claude-hooks.json`](./hooks/claude-hooks.json), and [`hooks/codex-hooks.json`](./hooks/codex-hooks.json). Hooks peek unread messages non-destructively (safe when multiple sessions share a worktree), return `{}` immediately when empty, and always fail open so they never block a turn.
 
 ## Requirements
 

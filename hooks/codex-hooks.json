@@ -1,0 +1,9 @@
+{
+  "session_start": [
+    {
+      "type": "command",
+      "command": "agent-inbox hook --harness codex --event session_start",
+      "timeout": 5
+    }
+  ]
+}

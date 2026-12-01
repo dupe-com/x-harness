@@ -48,8 +48,9 @@ function shellQuote(arg) {
   return /[^a-zA-Z0-9_./:-]/.test(arg) ? JSON.stringify(arg) : arg;
 }
 
-function getHookCommand(harness) {
-  return `${shellQuote(process.execPath)} ${shellQuote(BIN_PATH)} hook --harness ${harness}`;
+function getHookCommand(harness, event) {
+  const base = `${shellQuote(process.execPath)} ${shellQuote(BIN_PATH)} hook --harness ${harness}`;
+  return event ? `${base} --event ${event}` : base;
 }
 
 function normalizePath(p) {
@@ -138,10 +139,24 @@ function getHarnessSpecs(home = homedir()) {
       installHook() {
         const data = readJsonSafe(this.hookConfigPath);
         data["agent-inbox"] = {
+          SessionStart: [
+            {
+              type: "command",
+              command: getHookCommand("agy", "SessionStart"),
+              timeout: 5,
+            },
+          ],
           PreInvocation: [
             {
               type: "command",
-              command: getHookCommand("agy"),
+              command: getHookCommand("agy", "PreInvocation"),
+              timeout: 5,
+            },
+          ],
+          Stop: [
+            {
+              type: "command",
+              command: getHookCommand("agy", "Stop"),
               timeout: 5,
             },
           ],
@@ -157,7 +172,8 @@ function getHarnessSpecs(home = homedir()) {
         return true;
       },
       isHookConfigured() {
-        return Boolean(readJsonSafe(this.hookConfigPath)["agent-inbox"]?.PreInvocation?.length);
+        const entry = readJsonSafe(this.hookConfigPath)["agent-inbox"];
+        return Boolean(entry?.PreInvocation?.length && entry?.SessionStart?.length && entry?.Stop?.length);
       },
     },
     claude: {
@@ -189,58 +205,69 @@ function getHarnessSpecs(home = homedir()) {
       installHook() {
         const data = readJsonSafe(this.hookConfigPath);
         data.hooks = data.hooks || {};
-        const existing = Array.isArray(data.hooks.UserPromptSubmit) ? data.hooks.UserPromptSubmit : [];
         const isInboxEntry = (entry) =>
           Array.isArray(entry?.hooks) &&
           entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"));
-        const filtered = existing.filter((entry) => !isInboxEntry(entry));
-        filtered.push({
-          matcher: "",
-          hooks: [
-            {
-              type: "command",
-              command: getHookCommand("claude"),
-              timeout: 5,
-            },
-          ],
-        });
-        data.hooks.UserPromptSubmit = filtered;
+        for (const event of ["SessionStart", "UserPromptSubmit", "Stop"]) {
+          const existing = Array.isArray(data.hooks[event]) ? data.hooks[event] : [];
+          const filtered = existing.filter((entry) => !isInboxEntry(entry));
+          filtered.push({
+            matcher: "",
+            hooks: [
+              {
+                type: "command",
+                command: getHookCommand("claude", event),
+                timeout: 5,
+              },
+            ],
+          });
+          data.hooks[event] = filtered;
+        }
         writeJsonSafe(this.hookConfigPath, data, 0o600);
       },
       uninstallHook() {
         if (!existsSync(this.hookConfigPath)) return false;
         const data = readJsonSafe(this.hookConfigPath);
-        const existing = data.hooks?.UserPromptSubmit;
-        if (!Array.isArray(existing)) return false;
+        if (!data.hooks || typeof data.hooks !== "object") return false;
         const isInboxEntry = (entry) =>
           Array.isArray(entry?.hooks) &&
           entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"));
-        const filtered = existing.filter((entry) => !isInboxEntry(entry));
-        if (filtered.length === existing.length) return false;
-        if (filtered.length === 0) {
-          delete data.hooks.UserPromptSubmit;
-        } else {
-          data.hooks.UserPromptSubmit = filtered;
+        let removed = false;
+        for (const event of ["SessionStart", "UserPromptSubmit", "Stop"]) {
+          const existing = data.hooks[event];
+          if (!Array.isArray(existing)) continue;
+          const filtered = existing.filter((entry) => !isInboxEntry(entry));
+          if (filtered.length !== existing.length) {
+            removed = true;
+            if (filtered.length === 0) {
+              delete data.hooks[event];
+            } else {
+              data.hooks[event] = filtered;
+            }
+          }
         }
-        writeJsonSafe(this.hookConfigPath, data, 0o600);
-        return true;
+        if (removed) {
+          writeJsonSafe(this.hookConfigPath, data, 0o600);
+        }
+        return removed;
       },
       isHookConfigured() {
-        const existing = readJsonSafe(this.hookConfigPath).hooks?.UserPromptSubmit;
-        return (
-          Array.isArray(existing) &&
-          existing.some(
+        const hooks = readJsonSafe(this.hookConfigPath).hooks;
+        const hasEvent = (event) =>
+          Array.isArray(hooks?.[event]) &&
+          hooks[event].some(
             (entry) =>
               Array.isArray(entry?.hooks) &&
               entry.hooks.some((h) => typeof h?.command === "string" && h.command.includes("agent-inbox"))
-          )
-        );
+          );
+        return hasEvent("SessionStart") && hasEvent("UserPromptSubmit") && hasEvent("Stop");
       },
     },
     codex: {
       label: "Codex",
       detectDir: join(home, ".codex"),
       configPath: join(home, ".codex", "config.toml"),
+      hookConfigPath: join(home, ".codex", "hooks.json"),
       install() {
         mkdirSync(dirname(this.configPath), { recursive: true });
         const existing = existsSync(this.configPath) ? readFileSync(this.configPath, "utf8") : "";
@@ -268,6 +295,44 @@ function getHarnessSpecs(home = homedir()) {
       isConfigured() {
         if (!existsSync(this.configPath)) return false;
         return /\[mcp_servers\.agent-inbox\]/.test(readFileSync(this.configPath, "utf8"));
+      },
+      installHook() {
+        const data = readJsonSafe(this.hookConfigPath);
+        const existing = Array.isArray(data.session_start) ? data.session_start : [];
+        const filtered = existing.filter(
+          (entry) => !(typeof entry?.command === "string" && entry.command.includes("agent-inbox"))
+        );
+        filtered.push({
+          type: "command",
+          command: getHookCommand("codex", "session_start"),
+          timeout: 5,
+        });
+        data.session_start = filtered;
+        writeJsonSafe(this.hookConfigPath, data, 0o600);
+      },
+      uninstallHook() {
+        if (!existsSync(this.hookConfigPath)) return false;
+        const data = readJsonSafe(this.hookConfigPath);
+        const existing = data.session_start;
+        if (!Array.isArray(existing)) return false;
+        const filtered = existing.filter(
+          (entry) => !(typeof entry?.command === "string" && entry.command.includes("agent-inbox"))
+        );
+        if (filtered.length === existing.length) return false;
+        if (filtered.length === 0) {
+          delete data.session_start;
+        } else {
+          data.session_start = filtered;
+        }
+        writeJsonSafe(this.hookConfigPath, data, 0o600);
+        return true;
+      },
+      isHookConfigured() {
+        const existing = readJsonSafe(this.hookConfigPath).session_start;
+        return (
+          Array.isArray(existing) &&
+          existing.some((entry) => typeof entry?.command === "string" && entry.command.includes("agent-inbox"))
+        );
       },
     },
     opencode: {
@@ -410,21 +475,42 @@ export async function runHook(argv) {
     process.env.AGENT_INBOX_HARNESS ||
     "agy";
 
-  // In Antigravity, PreInvocation fires before every model call in a turn.
-  // Skip intermediate invocations unless --every-invocation is explicitly passed.
+  const event =
+    (typeof flags.event === "string" && flags.event) ||
+    payload.hookEventName ||
+    payload.hook_event_name ||
+    (harness === "claude" ? "UserPromptSubmit" : harness === "codex" ? "session_start" : "PreInvocation");
+
+  const emptyResponse = () => {
+    if (harness !== "codex") console.log("{}");
+  };
+
+  // Loop guards:
+  // - Antigravity Stop: never continue again if continuationActive is already true
+  if (harness === "agy" && event === "Stop" && payload.continuationActive === true) {
+    emptyResponse();
+    return;
+  }
+  // - Claude Code Stop: never block again if stop_hook_active is already true
+  if (harness === "claude" && event === "Stop" && payload.stop_hook_active === true) {
+    emptyResponse();
+    return;
+  }
+  // - Antigravity PreInvocation: fires before every model call in a turn; skip intermediate steps unless requested
   if (
     harness === "agy" &&
+    event === "PreInvocation" &&
     !flags["every-invocation"] &&
     typeof payload.invocationNum === "number" &&
     payload.invocationNum > 1
   ) {
-    console.log("{}");
+    emptyResponse();
     return;
   }
 
   const dbPath = resolveDbPath();
   if (!existsSync(dbPath)) {
-    console.log("{}");
+    emptyResponse();
     return;
   }
 
@@ -469,20 +555,28 @@ export async function runHook(argv) {
     }
 
     if (entries.length === 0) {
-      console.log("{}");
+      emptyResponse();
       return;
     }
 
     const notice = formatUnreadNotice(entries);
-    if (harness === "claude") {
-      console.log(
-        JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: payload.hook_event_name || "UserPromptSubmit",
-            additionalContext: notice,
-          },
-        })
-      );
+    if (harness === "codex") {
+      console.log(notice);
+    } else if (harness === "claude") {
+      if (event === "Stop") {
+        console.log(JSON.stringify({ decision: "block", reason: notice }));
+      } else {
+        console.log(
+          JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: event,
+              additionalContext: notice,
+            },
+          })
+        );
+      }
+    } else if (event === "Stop") {
+      console.log(JSON.stringify({ decision: "continue", reason: notice }));
     } else {
       console.log(
         JSON.stringify({
@@ -498,7 +592,7 @@ export async function runHook(argv) {
     }
   } catch {
     // Always fail-open so a hook never blocks the host agent
-    console.log("{}");
+    emptyResponse();
   } finally {
     try {
       db?.close();
@@ -530,9 +624,9 @@ export async function runInit(argv) {
     }
     spec.install();
     console.log(`[ok] ${spec.label} -> ${spec.configPath}`);
-    if (flags.hooks && typeof spec.installHook === "function") {
+    if (!flags["no-hooks"] && typeof spec.installHook === "function") {
       spec.installHook();
-      console.log(`[ok] ${spec.label} hook -> ${spec.hookConfigPath}`);
+      console.log(`[ok] ${spec.label} hooks -> ${spec.hookConfigPath}`);
     }
   }
 

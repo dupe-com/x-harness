@@ -203,23 +203,59 @@ try {
   assert.equal(agyHook2.code, 0);
   assert.deepEqual(agyHook2.data, {});
 
+  // Peek must be non-destructive: Stop hook still sees the unread message and requests continuation
+  const agyStop = await runHookCmd(["--harness", "agy", "--event", "Stop"], {
+    hookEventName: "Stop",
+    continuationActive: false,
+    cwd: process.cwd(),
+  });
+  assert.equal(agyStop.code, 0);
+  assert.equal(agyStop.data.decision, "continue");
+  assert.ok(agyStop.data.reason.includes("Please check src/api.mjs"));
+
+  // Loop guard: Stop with continuationActive=true returns {}
+  const agyStopLoop = await runHookCmd(["--harness", "agy", "--event", "Stop"], {
+    hookEventName: "Stop",
+    continuationActive: true,
+    cwd: process.cwd(),
+  });
+  assert.equal(agyStopLoop.code, 0);
+  assert.deepEqual(agyStopLoop.data, {});
+
   // Peek must be non-destructive: inbox_check still returns the unread message
   const agyAfterHook = await agy1.callTool("inbox_check");
   assert.equal(agyAfterHook.data.count, 1);
 
-  // 7c. Unread message for claude -> injects hookSpecificOutput.additionalContext
+  // 7c. Unread message for claude -> UserPromptSubmit injects additionalContext, Stop blocks once
   await agy1.callTool("inbox_send", {
     to: "claude-api",
     subject: "Claude hook",
     body: "CI is green",
   });
-  const claudeHook = await runHookCmd(["--harness", "claude"], {
+  const claudeHook = await runHookCmd(["--harness", "claude", "--event", "UserPromptSubmit"], {
     hook_event_name: "UserPromptSubmit",
     cwd: process.cwd(),
   });
   assert.equal(claudeHook.code, 0);
   assert.equal(claudeHook.data.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
   assert.ok(claudeHook.data.hookSpecificOutput?.additionalContext?.includes("CI is green"));
+
+  const claudeStop = await runHookCmd(["--harness", "claude", "--event", "Stop"], {
+    hook_event_name: "Stop",
+    stop_hook_active: false,
+    cwd: process.cwd(),
+  });
+  assert.equal(claudeStop.code, 0);
+  assert.equal(claudeStop.data.decision, "block");
+  assert.ok(claudeStop.data.reason.includes("CI is green"));
+
+  const claudeStopLoop = await runHookCmd(["--harness", "claude", "--event", "Stop"], {
+    hook_event_name: "Stop",
+    stop_hook_active: true,
+    cwd: process.cwd(),
+  });
+  assert.equal(claudeStopLoop.code, 0);
+  assert.deepEqual(claudeStopLoop.data, {});
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {

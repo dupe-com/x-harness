@@ -29,12 +29,12 @@ switch (cmd) {
     console.log(`agent-inbox — Local cross-harness MCP message broker
 
 Usage:
-  agent-inbox [serve]                        Start stdio MCP server (default)
-  agent-inbox init [--only ...] [--hooks]    Register MCP & skill (and optional lifecycle hooks)
-  agent-inbox status                         Show configured harnesses, hooks & online agents
-  agent-inbox watch --name <id>              Block until an unread message arrives, print JSON, exit 0
-  agent-inbox hook [--harness agy|claude]    Lifecycle hook for zero-nudge unread injection
-  agent-inbox uninstall [--purge]            Remove MCP & hook entries (and optionally inbox.db)`);
+  agent-inbox [serve]                             Start stdio MCP server (default)
+  agent-inbox init [--only ...] [--no-hooks]      Register MCP, lifecycle hooks & skill
+  agent-inbox status                              Show configured harnesses, hooks & online agents
+  agent-inbox watch --name <id>                   Block until an unread message arrives, print JSON, exit 0
+  agent-inbox hook --harness <h> --event <e>      Lifecycle hook for zero-nudge unread injection
+  agent-inbox uninstall [--purge]                 Remove MCP & hook entries (and optionally inbox.db)`);
     break;
   default:
     console.error(`Unknown subcommand: ${cmd}. Run 'agent-inbox --help'.`);
