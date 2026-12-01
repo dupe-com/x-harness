@@ -12,7 +12,9 @@ Zero-dependency local MCP message broker for coordinating concurrent AI coding s
 npx -y @dupe/agent-inbox init
 ```
 
-`init` detects which harnesses you have installed (`~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.cursor`), registers the `agent-inbox` MCP server in each, and installs the shared `agent-inbox` skill.
+`init` detects which harnesses you have installed (`~/.gemini`, `~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.cursor`), registers the `agent-inbox` MCP server and lifecycle hooks in each, installs bundled skills into canonical `~/.agents/skills/`, and creates relative symlinks in detected harness skill directories (`~/.claude/skills/`, `~/.codex/skills/`, etc.) so there are no duplicate copies to drift.
+
+See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for the v1 cross-harness **Orchestrator → Coordinator → Builder** architecture and roadmap.
 
 Or run directly from a local clone:
 

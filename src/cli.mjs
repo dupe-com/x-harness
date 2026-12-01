@@ -1,16 +1,21 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
-  copyFileSync,
+  cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInboxSession, sleep } from "./core.mjs";
 import { openDatabase, resolveDbPath } from "./db.mjs";
@@ -18,7 +23,7 @@ import { openDatabase, resolveDbPath } from "./db.mjs";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
 const BIN_PATH = resolve(PKG_ROOT, "bin", "agent-inbox.mjs");
-const SKILL_SRC = resolve(PKG_ROOT, "skills", "agent-inbox", "SKILL.md");
+const SKILLS_ROOT = resolve(PKG_ROOT, "skills");
 
 function parseFlags(argv) {
   const flags = {};
@@ -651,6 +656,150 @@ export async function runHook(argv) {
   }
 }
 
+export function listBundledSkills(skillsRoot = SKILLS_ROOT) {
+  if (!existsSync(skillsRoot)) return [];
+  return readdirSync(skillsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(skillsRoot, entry.name, "SKILL.md")))
+    .map((entry) => ({
+      name: entry.name,
+      srcDir: join(skillsRoot, entry.name),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function getHarnessSkillDirs(home, selectedHarnesses) {
+  const sel = selectedHarnesses ? new Set(selectedHarnesses) : null;
+  const candidates = [
+    { key: "claude", root: join(home, ".claude"), dir: join(home, ".claude", "skills"), alwaysWhenDetected: true },
+    { key: "codex", root: join(home, ".codex"), dir: join(home, ".codex", "skills"), alwaysWhenDetected: true },
+    { key: "cursor", root: join(home, ".cursor"), dir: join(home, ".cursor", "skills"), alwaysWhenDetected: false },
+    {
+      key: "opencode",
+      root: join(home, ".config", "opencode"),
+      dir: join(home, ".config", "opencode", "skills"),
+      alwaysWhenDetected: false,
+    },
+  ];
+  return candidates.filter((c) => {
+    if (sel && !sel.has(c.key)) return false;
+    return c.alwaysWhenDetected ? existsSync(c.root) : existsSync(c.dir);
+  });
+}
+
+function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsDir, skillName) {
+  mkdirSync(harnessSkillsDir, { recursive: true });
+  const dest = join(harnessSkillsDir, skillName);
+
+  // Check if destination already exists (including broken symlinks via lstatSync)
+  let stat = null;
+  try {
+    stat = lstatSync(dest);
+  } catch {
+    stat = null;
+  }
+
+  if (stat) {
+    try {
+      if (realpathSync(dest) === canonicalReal) {
+        const target = stat.isSymbolicLink() ? readlinkSync(dest) : null;
+        return { mode: stat.isSymbolicLink() ? "linked" : "canonical", dest, target };
+      }
+    } catch {
+      // Broken symlink — fall through and recreate
+    }
+    if (stat.isSymbolicLink()) {
+      unlinkSync(dest);
+    } else {
+      rmSync(dest, { recursive: true, force: true });
+    }
+  }
+
+  const homeReal = normalizePath(home);
+  const harnessParentReal = normalizePath(harnessSkillsDir);
+  const expectedUnderHomeReal = resolve(homeReal, relative(resolve(home), resolve(harnessSkillsDir)));
+  // If harnessSkillsDir itself resolves through a dotfiles symlink (e.g. ~/.claude/skills -> ~/dotfiles/claude/skills),
+  // compute relative target against realpaths so the symlink resolves cleanly from its physical directory.
+  const target =
+    harnessParentReal !== expectedUnderHomeReal
+      ? relative(harnessParentReal, canonicalReal)
+      : relative(resolve(harnessSkillsDir), resolve(canonicalDir));
+
+  try {
+    symlinkSync(target, dest, "dir");
+    return { mode: "linked", dest, target };
+  } catch {
+    cpSync(canonicalDir, dest, { recursive: true, force: true });
+    return { mode: "copied", dest, target: null };
+  }
+}
+
+export function installSkills({ home = homedir(), selectedHarnesses, skillsRoot = SKILLS_ROOT } = {}) {
+  const skills = listBundledSkills(skillsRoot);
+  const harnessDirs = getHarnessSkillDirs(home, selectedHarnesses);
+  const results = [];
+
+  for (const skill of skills) {
+    const canonicalDir = join(home, ".agents", "skills", skill.name);
+    mkdirSync(canonicalDir, { recursive: true });
+    cpSync(skill.srcDir, canonicalDir, { recursive: true, force: true });
+    const canonicalReal = normalizePath(canonicalDir);
+    results.push({ skill: skill.name, mode: "canonical", dest: canonicalDir, target: null });
+
+    for (const h of harnessDirs) {
+      const res = linkSkillToHarnessDir(home, canonicalDir, canonicalReal, h.dir, skill.name);
+      results.push({ skill: skill.name, harness: h.key, ...res });
+    }
+  }
+  return results;
+}
+
+export function uninstallSkills({ home = homedir(), skillsRoot = SKILLS_ROOT } = {}) {
+  const skills = listBundledSkills(skillsRoot);
+  const removed = [];
+  const allHarnessSkillDirs = [
+    join(home, ".claude", "skills"),
+    join(home, ".codex", "skills"),
+    join(home, ".cursor", "skills"),
+    join(home, ".config", "opencode", "skills"),
+  ];
+
+  for (const skill of skills) {
+    const canonicalDir = join(home, ".agents", "skills", skill.name);
+    const canonicalReal = existsSync(canonicalDir) ? normalizePath(canonicalDir) : null;
+
+    for (const dir of allHarnessSkillDirs) {
+      const dest = join(dir, skill.name);
+      let stat = null;
+      try {
+        stat = lstatSync(dest);
+      } catch {
+        stat = null;
+      }
+      if (!stat) continue;
+
+      if (stat.isSymbolicLink()) {
+        let pointsToCanonical = false;
+        try {
+          pointsToCanonical = canonicalReal !== null && realpathSync(dest) === canonicalReal;
+        } catch {
+          // Broken symlink pointing at our skill name
+          pointsToCanonical = readlinkSync(dest).includes(`skills/${skill.name}`);
+        }
+        if (pointsToCanonical) {
+          unlinkSync(dest);
+          removed.push({ skill: skill.name, dest, kind: "symlink" });
+        }
+      }
+    }
+
+    if (existsSync(canonicalDir)) {
+      rmSync(canonicalDir, { recursive: true, force: true });
+      removed.push({ skill: skill.name, dest: canonicalDir, kind: "canonical" });
+    }
+  }
+  return removed;
+}
+
 export async function runInit(argv) {
   const flags = parseFlags(argv);
   const specs = getHarnessSpecs();
@@ -679,17 +828,16 @@ export async function runInit(argv) {
     }
   }
 
-  if (!flags["no-skill"] && existsSync(SKILL_SRC)) {
-    const targets = [
-      join(homedir(), ".agents", "skills", "agent-inbox", "SKILL.md"),
-      ...(existsSync(join(homedir(), ".claude"))
-        ? [join(homedir(), ".claude", "skills", "agent-inbox", "SKILL.md")]
-        : []),
-    ];
-    for (const dest of targets) {
-      mkdirSync(dirname(dest), { recursive: true });
-      copyFileSync(SKILL_SRC, dest);
-      console.log(`[ok] skill -> ${dest}`);
+  if (!flags["no-skill"]) {
+    const skillResults = installSkills({ selectedHarnesses: selected });
+    for (const r of skillResults) {
+      if (r.mode === "canonical") {
+        console.log(`[ok] skill (${r.skill}) -> ${r.dest}`);
+      } else if (r.mode === "linked") {
+        console.log(`[ok] skill symlink (${r.harness}) -> ${r.dest} -> ${r.target}`);
+      } else {
+        console.log(`[ok] skill copy (${r.harness}) -> ${r.dest}`);
+      }
     }
   }
 
@@ -697,7 +845,8 @@ export async function runInit(argv) {
 }
 
 export async function runStatus() {
-  const specs = getHarnessSpecs();
+  const home = homedir();
+  const specs = getHarnessSpecs(home);
   const dbPath = resolveDbPath();
   console.log(`Database: ${dbPath}`);
   console.log("\nHarnesses:");
@@ -712,6 +861,28 @@ export async function runStatus() {
         ? ` [hook: ${spec.isHookConfigured() ? "on" : "off"}]`
         : "";
     console.log(`  - ${key.padEnd(10)} ${status}${hookSuffix}`);
+  }
+
+  const skills = listBundledSkills();
+  if (skills.length > 0) {
+    console.log("\nSkills (canonical ~/.agents/skills):");
+    for (const s of skills) {
+      const canonical = join(home, ".agents", "skills", s.name, "SKILL.md");
+      const linked = ["claude", "codex", "cursor", "opencode"]
+        .map((k) => {
+          const base = k === "opencode" ? join(home, ".config", "opencode", "skills") : join(home, `.${k}`, "skills");
+          const p = join(base, s.name);
+          try {
+            const st = lstatSync(p);
+            return st.isSymbolicLink() ? `${k}:symlink` : `${k}:dir`;
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+      const state = existsSync(canonical) ? `installed${linked.length ? ` (${linked.join(", ")})` : ""}` : "not installed";
+      console.log(`  - ${s.name.padEnd(14)} ${state}`);
+    }
   }
 
   if (existsSync(dbPath)) {
@@ -739,6 +910,11 @@ export async function runUninstall(argv) {
     }
     if (typeof spec.uninstallHook === "function" && spec.uninstallHook()) {
       console.log(`[removed] ${spec.label} hook (${spec.hookConfigPath})`);
+    }
+  }
+  if (!flags["keep-skill"]) {
+    for (const r of uninstallSkills()) {
+      console.log(`[removed] skill ${r.kind} (${r.dest})`);
     }
   }
   if (flags.purge) {

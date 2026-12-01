@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { installSkills, uninstallSkills } from "../src/cli.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIN = resolve(__dirname, "..", "bin", "agent-inbox.mjs");
@@ -315,6 +316,64 @@ try {
     assert.deepEqual(agyStopNoLeak.data, {});
   } finally {
     siblingWrapper.kill();
+  }
+
+  // 8. Canonical ~/.agents/skills + harness symlink installer (standard & dotfiles-symlinked home)
+  const testHomeStd = join(tmpdir(), `agent-inbox-home-std-${process.pid}`);
+  const testHomeDot = join(tmpdir(), `agent-inbox-home-dot-${process.pid}`);
+  try {
+    // 8a. Standard home: replaces legacy copied dir with relative symlink, idempotent, cleans up on uninstall
+    mkdirSync(join(testHomeStd, ".claude", "skills", "agent-inbox"), { recursive: true });
+    writeFileSync(join(testHomeStd, ".claude", "skills", "agent-inbox", "SKILL.md"), "old copy");
+    mkdirSync(join(testHomeStd, ".codex"), { recursive: true });
+
+    const r1 = installSkills({ home: testHomeStd, selectedHarnesses: ["claude", "codex"] });
+    assert.ok(r1.some((x) => x.mode === "canonical"));
+    const claudeLink = join(testHomeStd, ".claude", "skills", "agent-inbox");
+    const codexLink = join(testHomeStd, ".codex", "skills", "agent-inbox");
+    const canonicalSkill = join(testHomeStd, ".agents", "skills", "agent-inbox");
+    assert.equal(lstatSync(claudeLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(claudeLink), "../../.agents/skills/agent-inbox");
+    assert.equal(realpathSync(claudeLink), realpathSync(canonicalSkill));
+    assert.equal(lstatSync(codexLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(codexLink), "../../.agents/skills/agent-inbox");
+    assert.equal(realpathSync(codexLink), realpathSync(canonicalSkill));
+
+    // Idempotent re-run preserves symlinks
+    installSkills({ home: testHomeStd, selectedHarnesses: ["claude", "codex"] });
+    assert.equal(readlinkSync(claudeLink), "../../.agents/skills/agent-inbox");
+
+    // Uninstall removes symlinks and canonical skill
+    const removed = uninstallSkills({ home: testHomeStd });
+    assert.ok(removed.length >= 3);
+    assert.equal(existsSync(claudeLink), false);
+    assert.equal(existsSync(codexLink), false);
+    assert.equal(existsSync(canonicalSkill), false);
+
+    // 8b. Dotfiles-symlinked home (~/.agents/skills -> dotfiles/dot-agents/skills, ~/.claude/skills -> dotfiles/claude/skills)
+    const dotAgents = join(testHomeDot, "dotfiles", "dot-agents", "skills");
+    const dotClaude = join(testHomeDot, "dotfiles", "claude", "skills");
+    mkdirSync(dotAgents, { recursive: true });
+    mkdirSync(dotClaude, { recursive: true });
+    mkdirSync(join(testHomeDot, ".agents"), { recursive: true });
+    mkdirSync(join(testHomeDot, ".claude"), { recursive: true });
+    mkdirSync(join(testHomeDot, ".codex"), { recursive: true });
+    symlinkSync(dotAgents, join(testHomeDot, ".agents", "skills"), "dir");
+    symlinkSync(dotClaude, join(testHomeDot, ".claude", "skills"), "dir");
+
+    installSkills({ home: testHomeDot, selectedHarnesses: ["claude", "codex"] });
+    const dotClaudeLink = join(testHomeDot, ".claude", "skills", "agent-inbox");
+    const dotCodexLink = join(testHomeDot, ".codex", "skills", "agent-inbox");
+    const dotCanonical = join(testHomeDot, ".agents", "skills", "agent-inbox");
+    assert.equal(lstatSync(dotClaudeLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(dotClaudeLink), "../../dot-agents/skills/agent-inbox");
+    assert.equal(realpathSync(dotClaudeLink), realpathSync(dotCanonical));
+    assert.equal(lstatSync(dotCodexLink).isSymbolicLink(), true);
+    assert.equal(readlinkSync(dotCodexLink), "../../.agents/skills/agent-inbox");
+    assert.equal(realpathSync(dotCodexLink), realpathSync(dotCanonical));
+  } finally {
+    rmSync(testHomeStd, { recursive: true, force: true });
+    rmSync(testHomeDot, { recursive: true, force: true });
   }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
