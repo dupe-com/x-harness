@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { installSkills, uninstallSkills } from "../src/cli.mjs";
 import { updateWorkstreamStatus } from "../src/coord.mjs";
 import { openDatabase } from "../src/db.mjs";
+import { buildLaunchPlan, buildWindowTitle } from "../src/launcher.mjs";
 import {
   claudeProjectSlug,
   evaluateMemoryBudget,
@@ -34,6 +35,7 @@ import {
   runOrchCheck,
   STUCK_AFTER_MS,
 } from "../src/orch-gate.mjs";
+import { diffPrSnapshot, normalizePrSnapshot, pollTrackedPrs } from "../src/pr-watch.mjs";
 import { guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import { inferRole, inferWorkstream, workstreamEmoji } from "../src/workstream.mjs";
 
@@ -912,6 +914,126 @@ try {
     const cliOrchDigest = await runCli(["orch", "digest"]);
     assert.equal(cliOrchDigest.code, 0, cliOrchDigest.stderr);
     assert.ok(cliOrchDigest.stdout.includes("# Orchestrator digest"));
+
+    // 14. Cross-harness launcher plan & dry-run CLI
+    const launchPlan = buildLaunchPlan({
+      harness: "codex",
+      role: "coordinator",
+      workstream: "chat",
+      cwd: "/tmp/repo/branches/chat-coord",
+      tmuxSession: "dev",
+    });
+    assert.equal(launchPlan.harness, "codex");
+    assert.equal(launchPlan.role, "coordinator");
+    assert.equal(launchPlan.workstream, "chat");
+    assert.ok(launchPlan.window_title.includes("chat Coordinator"));
+    assert.ok(launchPlan.shell_command.includes("X_HARNESS_HARNESS=codex"));
+    assert.ok(launchPlan.shell_command.includes("X_HARNESS_ROLE=coordinator"));
+    assert.equal(launchPlan.tmux_args?.[0], "new-window");
+    assert.equal(buildWindowTitle({ role: "orchestrator" }), "Orchestrator");
+
+    const cliLaunchDry = await runCli([
+      "launch",
+      "--harness",
+      "agy",
+      "--role",
+      "builder",
+      "--workstream",
+      "frag",
+      "--dry-run",
+      "--json",
+    ]);
+    assert.equal(cliLaunchDry.code, 0, cliLaunchDry.stderr);
+    const cliLaunchData = JSON.parse(cliLaunchDry.stdout);
+    assert.equal(cliLaunchData.dry_run, true);
+    assert.equal(cliLaunchData.plan.harness, "agy");
+    assert.equal(cliLaunchData.plan.workstream, "frag");
+
+    // 15. PR feedback router: diffing, builder/coordinator routing, board_events & dedup
+    const prDbPath = join(mirrorDir, "pr-watch-test.db");
+    const prDb = await openDatabase(prDbPath);
+    try {
+      const nowPr = Date.now();
+      const prUrl = "https://github.com/dupe-com/x-harness/pull/42";
+      prDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, branch, pid, role, workstream, pr_url, state, registered_at, last_seen_at)
+         VALUES ('b1', 'codex-chat-pr', 'codex', '/tmp/chat-pr', 'feat/pr', ?, 'builder', 'chat', ?, 'working', ?, ?)`,
+        process.pid,
+        prUrl,
+        nowPr,
+        nowPr
+      );
+      prDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, branch, pid, role, workstream, state, registered_at, last_seen_at)
+         VALUES ('c2', 'agy-chat-coord', 'agy', '/tmp/chat-coord', 'main', ?, 'coordinator', 'chat', 'idle', ?, ?)`,
+        process.pid,
+        nowPr,
+        nowPr
+      );
+
+      // Pure diff unit check
+      const snapClean = normalizePrSnapshot({
+        url: prUrl,
+        number: 42,
+        title: "Add streaming",
+        state: "OPEN",
+        mergeable: "MERGEABLE",
+        reviewDecision: "REVIEW_REQUIRED",
+        statusCheckRollup: [{ name: "ci/test", conclusion: "SUCCESS" }],
+        reviews: [],
+      });
+      const snapBroken = normalizePrSnapshot({
+        url: prUrl,
+        number: 42,
+        title: "Add streaming",
+        state: "OPEN",
+        mergeable: "CONFLICTING",
+        reviewDecision: "CHANGES_REQUESTED",
+        statusCheckRollup: [{ name: "ci/test", conclusion: "FAILURE" }],
+        reviews: [{ author: { login: "alice" }, state: "CHANGES_REQUESTED" }],
+      });
+      const diffEvs = diffPrSnapshot(snapClean, snapBroken);
+      assert.deepEqual(
+        diffEvs.map((e) => e.kind),
+        ["merge_conflict", "ci_failed", "changes_requested"]
+      );
+
+      // Poll 1: clean baseline -> 0 events
+      const p1 = pollTrackedPrs(prDb, { fetcher: () => snapClean, now: nowPr });
+      assert.equal(p1.checked, 1);
+      assert.equal(p1.events_count, 0);
+
+      // Poll 2: CI failure + conflict + changes_requested -> routes urgent DM to builder + board_events
+      const p2 = pollTrackedPrs(prDb, { fetcher: () => snapBroken, now: nowPr + 1000 });
+      assert.equal(p2.events_count, 3);
+      assert.deepEqual(p2.results[0].routed_to, ["codex-chat-pr"]);
+      const builderMsgs = prDb.all("SELECT * FROM messages WHERE to_name = 'codex-chat-pr'");
+      assert.equal(builderMsgs.length, 1);
+      assert.equal(builderMsgs[0].priority, "urgent");
+      assert.ok(builderMsgs[0].body.includes("[pr-watch]"));
+
+      // Poll 3: unchanged broken state -> 0 new events (no spam!)
+      const p3 = pollTrackedPrs(prDb, { fetcher: () => snapBroken, now: nowPr + 2000 });
+      assert.equal(p3.events_count, 0);
+
+      // Poll 4: PR merged -> notifies BOTH builder and workstream coordinator
+      const snapMerged = normalizePrSnapshot({
+        url: prUrl,
+        number: 42,
+        title: "Add streaming",
+        state: "MERGED",
+        mergeable: "UNKNOWN",
+        reviewDecision: "APPROVED",
+        statusCheckRollup: [],
+        reviews: [],
+      });
+      const p4 = pollTrackedPrs(prDb, { fetcher: () => snapMerged, now: nowPr + 3000 });
+      assert.equal(p4.events_count, 1);
+      assert.ok(p4.results[0].routed_to.includes("codex-chat-pr"));
+      assert.ok(p4.results[0].routed_to.includes("agy-chat-coord"));
+    } finally {
+      prDb.close();
+    }
   } finally {
     rmSync(mirrorDir, { recursive: true, force: true });
   }

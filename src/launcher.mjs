@@ -1,0 +1,213 @@
+/**
+ * Cross-harness session launcher (`x-harness launch`):
+ * Builds and optionally spawns an agent session for any supported harness
+ * (`claude`, `agy`, `codex`, `opencode`, `cursor`) with consistent role/workstream
+ * env vars, deterministic emoji tmux window titles, and starter prompts.
+ */
+
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+import { sanitizeSegment } from "./core.mjs";
+import { inferRole, inferWorkstream, workstreamEmoji } from "./workstream.mjs";
+
+export const VALID_HARNESSES = ["claude", "agy", "codex", "opencode", "cursor"];
+export const VALID_ROLES = ["solo", "builder", "coordinator", "orchestrator"];
+
+function shellQuote(arg) {
+  return /[^a-zA-Z0-9_./:@=-]/.test(arg) ? JSON.stringify(arg) : arg;
+}
+
+export function buildWindowTitle({ name, role, workstream }) {
+  if (role === "orchestrator") return "Orchestrator";
+  const emoji = workstream ? workstreamEmoji(workstream) : "";
+  if (role === "coordinator" && workstream) {
+    return `${emoji} ${workstream} Coordinator`.trim();
+  }
+  if (workstream) {
+    return `${emoji} ${name || workstream}`.trim();
+  }
+  return name || "x-harness";
+}
+
+export function buildStarterPrompt({ name, role, workstream, customPrompt }) {
+  if (customPrompt) return String(customPrompt).trim();
+  const handle = name || `${role}${workstream ? `-${workstream}` : ""}`;
+  if (role === "coordinator") {
+    const ws = workstream || "<workstream>";
+    return `Register via inbox_register(name: "${handle}", role: "coordinator", workstream: "${ws}"), then run coord_status(workstream: "${ws}"), coord_sessions(workstream: "${ws}"), and inbox_check().`;
+  }
+  if (role === "orchestrator") {
+    return `Register via inbox_register(name: "${handle}", role: "orchestrator"), then run orch_digest() and orch_check().`;
+  }
+  if (role === "builder" && workstream) {
+    return `Register via inbox_register(name: "${handle}", role: "builder", workstream: "${workstream}") and check inbox_check() for any instructions.`;
+  }
+  return null;
+}
+
+/**
+ * Resolve the harness binary and CLI arguments for launching an interactive session.
+ */
+export function buildHarnessCommand({ harness, prompt, extraArgs = [] }) {
+  const h = String(harness || "claude").toLowerCase();
+  if (!VALID_HARNESSES.includes(h)) {
+    throw new Error(`Unsupported harness "${harness}". Expected one of: ${VALID_HARNESSES.join(", ")}.`);
+  }
+
+  switch (h) {
+    case "claude":
+      return {
+        binary: process.env.X_HARNESS_CLAUDE_BIN || "claude",
+        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+      };
+    case "agy":
+      return {
+        binary: process.env.X_HARNESS_AGY_BIN || "agy",
+        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+      };
+    case "codex":
+      return {
+        binary: process.env.X_HARNESS_CODEX_BIN || "codex",
+        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+      };
+    case "opencode":
+      return {
+        binary: process.env.X_HARNESS_OPENCODE_BIN || "opencode",
+        args: [...extraArgs, ...(prompt ? ["--prompt", prompt] : [])],
+      };
+    case "cursor":
+      return {
+        binary: process.env.X_HARNESS_CURSOR_BIN || "cursor-agent",
+        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+      };
+    default:
+      throw new Error(`Unsupported harness "${harness}".`);
+  }
+}
+
+export function buildLaunchPlan({
+  name,
+  harness = "claude",
+  role,
+  workstream,
+  cwd = process.cwd(),
+  prompt,
+  tmuxSession,
+  extraArgs = [],
+} = {}) {
+  const absCwd = resolve(cwd);
+  const resolvedRole =
+    role && VALID_ROLES.includes(role) ? role : inferRole(absCwd);
+  const resolvedWs =
+    workstream !== undefined && workstream !== null
+      ? sanitizeSegment(workstream, 32) || null
+      : inferWorkstream(absCwd);
+  const resolvedName =
+    sanitizeSegment(
+      name ||
+        `${harness}-${resolvedWs || resolvedRole}${resolvedRole === "coordinator" ? "-coord" : ""}`,
+      40
+    ) || `${harness}-session`;
+
+  const starterPrompt = buildStarterPrompt({
+    name: resolvedName,
+    role: resolvedRole,
+    workstream: resolvedWs,
+    customPrompt: prompt,
+  });
+
+  const cmd = buildHarnessCommand({
+    harness,
+    prompt: starterPrompt,
+    extraArgs,
+  });
+
+  const env = {
+    X_HARNESS_HARNESS: harness,
+    X_HARNESS_ROLE: resolvedRole,
+    ...(resolvedWs ? { X_HARNESS_WORKSTREAM: resolvedWs } : {}),
+  };
+
+  const envPrefix = Object.entries(env)
+    .map(([k, v]) => `${k}=${shellQuote(v)}`)
+    .join(" ");
+  const shellCommand = `${envPrefix} ${shellQuote(cmd.binary)}${
+    cmd.args.length ? ` ${cmd.args.map(shellQuote).join(" ")}` : ""
+  }`;
+
+  const windowTitle = buildWindowTitle({
+    name: resolvedName,
+    role: resolvedRole,
+    workstream: resolvedWs,
+  });
+
+  const targetSession = tmuxSession || process.env.X_HARNESS_TMUX_SESSION || process.env.INBOX_SESSION || null;
+  const tmuxArgs = targetSession
+    ? ["new-window", "-t", targetSession, "-n", windowTitle, "-c", absCwd, shellCommand]
+    : null;
+
+  return {
+    name: resolvedName,
+    harness,
+    role: resolvedRole,
+    workstream: resolvedWs,
+    emoji: resolvedWs ? workstreamEmoji(resolvedWs) : null,
+    cwd: absCwd,
+    window_title: windowTitle,
+    env,
+    binary: cmd.binary,
+    args: cmd.args,
+    shell_command: shellCommand,
+    tmux_session: targetSession,
+    tmux_args: tmuxArgs,
+  };
+}
+
+export function executeLaunch(plan, { dryRun = false, useTmux = Boolean(plan.tmux_session) } = {}) {
+  if (dryRun) {
+    return { ok: true, dry_run: true, launched: false, plan };
+  }
+
+  if (useTmux && plan.tmux_args) {
+    const check = spawnSync("tmux", ["has-session", "-t", plan.tmux_session], { encoding: "utf8" });
+    if (check.status !== 0) {
+      return {
+        ok: false,
+        launched: false,
+        error: `tmux session "${plan.tmux_session}" does not exist.`,
+        plan,
+      };
+    }
+    const res = spawnSync("tmux", plan.tmux_args, { encoding: "utf8" });
+    if (res.status !== 0) {
+      return {
+        ok: false,
+        launched: false,
+        error: (res.stderr || `tmux exited with status ${res.status}`).trim(),
+        plan,
+      };
+    }
+    spawnSync("tmux", [
+      "set-window-option",
+      "-t",
+      `${plan.tmux_session}:${plan.window_title}`,
+      "automatic-rename",
+      "off",
+    ]);
+    return { ok: true, dry_run: false, launched: true, mode: "tmux", plan };
+  }
+
+  const res = spawnSync(plan.binary, plan.args, {
+    cwd: plan.cwd,
+    env: { ...process.env, ...plan.env },
+    stdio: "inherit",
+  });
+  return {
+    ok: res.status === 0,
+    dry_run: false,
+    launched: true,
+    mode: "direct",
+    exit_code: res.status ?? 1,
+    plan,
+  };
+}

@@ -44,6 +44,8 @@ import {
   tomorrowNine,
 } from "./triage.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
+import { buildLaunchPlan, executeLaunch } from "./launcher.mjs";
+import { pollTrackedPrs } from "./pr-watch.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -1363,6 +1365,87 @@ export async function runOrch(argv) {
 
     console.error(`Unknown orch subcommand: ${sub}. Expected: check, record, digest.`);
     process.exit(2);
+  } finally {
+    db.close();
+  }
+}
+
+export async function runLaunch(argv) {
+  const flags = parseFlags(argv);
+  const [nameArg] = flags._;
+  const plan = buildLaunchPlan({
+    name: typeof flags.name === "string" ? flags.name : nameArg,
+    harness: typeof flags.harness === "string" ? flags.harness : "claude",
+    role: typeof flags.role === "string" ? flags.role : undefined,
+    workstream:
+      typeof flags.workstream === "string"
+        ? flags.workstream
+        : typeof flags.ws === "string"
+          ? flags.ws
+          : undefined,
+    cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
+    prompt: typeof flags.prompt === "string" ? flags.prompt : undefined,
+    tmuxSession: typeof flags["tmux-session"] === "string" ? flags["tmux-session"] : undefined,
+  });
+
+  const result = executeLaunch(plan, {
+    dryRun: Boolean(flags["dry-run"] || flags["print-cmd"]),
+    useTmux: flags["no-tmux"] ? false : Boolean(plan.tmux_session),
+  });
+
+  if (flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else if (flags["print-cmd"]) {
+    console.log(plan.shell_command);
+  } else if (result.dry_run) {
+    console.log(`Window:  ${plan.window_title}`);
+    console.log(`CWD:     ${plan.cwd}`);
+    console.log(`Command: ${plan.shell_command}`);
+    if (plan.tmux_args) {
+      console.log(`tmux:    tmux ${plan.tmux_args.join(" ")}`);
+    }
+  } else if (!result.ok) {
+    console.error(result.error || `Launch failed (exit ${result.exit_code ?? 1}).`);
+    process.exit(1);
+  } else if (result.mode === "tmux") {
+    console.log(`[launched] ${plan.window_title} in tmux session "${plan.tmux_session}"`);
+  }
+}
+
+export async function runPrWatch(argv) {
+  const flags = parseFlags(argv);
+  const workstream =
+    typeof flags.workstream === "string"
+      ? flags.workstream
+      : typeof flags.ws === "string"
+        ? flags.ws
+        : undefined;
+  const prUrl = typeof flags.pr === "string" ? flags.pr : undefined;
+  const targetAgent = typeof flags.agent === "string" ? flags.agent : undefined;
+  const dryRun = Boolean(flags["dry-run"]);
+  const intervalSec = flags.interval ? Math.max(15, Number(flags.interval) || 120) : 0;
+
+  const db = await openDatabase(resolveDbPath());
+  try {
+    do {
+      const res = pollTrackedPrs(db, { workstream, prUrl, targetAgent, dryRun });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`[pr-watch] checked ${res.checked} PR(s), ${res.events_count} new event(s)`);
+        for (const r of res.results) {
+          if (r.error) {
+            console.error(`  ! ${r.pr_url}: ${r.error}`);
+            continue;
+          }
+          for (const e of r.events) {
+            console.log(`  - [${e.kind}] ${e.summary}${r.routed_to?.length ? ` -> ${r.routed_to.join(", ")}` : ""}`);
+          }
+        }
+      }
+      if (!intervalSec || flags.once) break;
+      await sleep(intervalSec * 1000);
+    } while (true);
   } finally {
     db.close();
   }

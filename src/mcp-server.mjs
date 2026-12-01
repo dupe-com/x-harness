@@ -568,7 +568,7 @@ export async function startMcpServer() {
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: "x-harness", version: "0.4.0" },
+            serverInfo: { name: "x-harness", version: "0.5.0" },
           },
         });
         return;

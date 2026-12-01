@@ -43,7 +43,7 @@ x-harness memory link
 - On Antigravity and Codex, the `SessionStart` hook injects `MEMORY.md` plus the resolved absolute path of the memory directory so agents can read topic files directly even inside a shell sandbox. Claude Code skips hook injection to avoid double-loading.
 - Both Claude Code (`Write|Edit`) and Antigravity (`write_file|edit_file`) enforce the `MEMORY.md` budget guard (`<= 140` lines / `17,510` bytes) before writes land, preventing silent tail truncation.
 
-## MCP Tools
+## MCP Tools (14)
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -55,6 +55,34 @@ x-harness memory link
 | `inbox_wait` | Block up to 110s until a new unread message arrives |
 | `inbox_report` | Report builder status (`working`, `idle`, `stuck`, `needs_input`, `done` + PR URL); logs board event & alerts live coordinator |
 | `memory_info` | Return canonical memory directory, `MEMORY.md` content, and topic files for the current repo |
+| `coord_status` | Read or atomically update workstream status (`waiting`, `broken`, `in_flight`, `queued`, `done`), view pending triage answers, and sync optional `status-<ws>.md` mirror |
+| `coord_board` | Read or append to the workstream's append-only board log (`note`, `report`, `decision`, `routed`, `answer`, `handback`) |
+| `coord_sessions` | List live builder/coordinator sessions in a workstream with state, PR URL, and who-owes-whom status |
+| `orch_check` | Zero-token Orchestrator gate across all workstreams (30m push safety net, 60m stuck lane nudge, queued lane start under caps, dead-coordinator restart) |
+| `orch_record` | Transactionally record an Orchestrator action BEFORE acting (`<= 3` lanes/ws, `<= 10` lanes/day, `<= 1` restart/day; `denied` halts without retrying) |
+| `orch_digest` | Render a concise `<= 40`-line cross-workstream rollup digest |
+
+## Coordination, Triage, Orchestration & PR Routing CLI
+
+```bash
+# Workstream Coordinator status, board log & live sessions
+x-harness coord status [workstream] [--json]
+x-harness coord board <workstream> [--append "Decision..." --kind decision]
+x-harness coord sessions [workstream]
+
+# Human Triage Inbox (interactive TUI or scriptable CLI)
+x-harness triage                                    # Interactive TUI (y/n/r/d/s/o)
+x-harness triage --list                             # Plain-text summary
+x-harness triage answer <ws> <id> yes               # Instant coordinator wakeup
+
+# Zero-token Orchestrator gate & digest
+x-harness orch check --json                         # 0 LLM tokens when should_wake=false
+x-harness orch digest [--mark-looked]
+
+# Cross-harness launcher (tmux or direct) & PR feedback router
+x-harness launch --harness codex --role builder --workstream chat --tmux-session dev
+x-harness pr-watch --once                           # Route new CI/review/conflict events via gh
+```
 
 ## Auto-Wake an Idle Session (Zero Human Nudge)
 

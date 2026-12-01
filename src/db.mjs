@@ -166,6 +166,14 @@ const SCHEMA_SQL = `
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS pr_watch_state (
+    pr_url TEXT PRIMARY KEY,
+    agent_name TEXT,
+    workstream TEXT,
+    snapshot_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `;
 
 const AGENT_MIGRATIONS = [
