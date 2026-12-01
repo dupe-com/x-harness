@@ -131,6 +131,8 @@ export function getMemoryInfo({ cwd = process.cwd(), home = homedir() } = {}) {
   const claudeMemCwd = join(home, ".claude", "projects", claudeSlugCwd, "memory");
   const claudeSlugRoot = claudeProjectSlug(wtRoot);
   const claudeMemRoot = join(home, ".claude", "projects", claudeSlugRoot, "memory");
+  const claudeSlugMain = claudeProjectSlug(join(wtRoot, "branches", "main"));
+  const claudeMemMain = join(home, ".claude", "projects", claudeSlugMain, "memory");
 
   let activeDir = canonicalDir;
   let source = "canonical";
@@ -139,6 +141,9 @@ export function getMemoryInfo({ cwd = process.cwd(), home = homedir() } = {}) {
     if (existsSync(join(claudeMemCwd, "MEMORY.md"))) {
       activeDir = claudeMemCwd;
       source = "claude-cwd";
+    } else if (existsSync(join(claudeMemMain, "MEMORY.md"))) {
+      activeDir = claudeMemMain;
+      source = "claude-main";
     } else if (existsSync(join(claudeMemRoot, "MEMORY.md"))) {
       activeDir = claudeMemRoot;
       source = "claude-root";
@@ -285,9 +290,13 @@ export function formatMemorySessionContext({ cwd = process.cwd(), home = homedir
     `[x-harness memory] Repo: ${info.repo_id}`,
     `Memory directory: ${info.active_dir}`,
   ];
-  if (info.topic_files.length > 0) {
+  if (info.topic_files.length > 0 && info.topic_files.length <= 25) {
     lines.push(
       `Topic files (${info.topic_files.length}): ${info.topic_files.join(", ")} (read via ${info.active_dir}/<file>)`
+    );
+  } else if (info.topic_files.length > 25) {
+    lines.push(
+      `Topic files: ${info.topic_files.length} markdown files in ${info.active_dir} (indexed below — read via ${info.active_dir}/<file>)`
     );
   }
   lines.push("", info.index_content.trim());
