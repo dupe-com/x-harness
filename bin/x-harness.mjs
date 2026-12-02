@@ -9,6 +9,7 @@ import {
   runOrch,
   runPrWatch,
   runStatus,
+  runStatusLine,
   runTriage,
   runUninstall,
   runWatch,
@@ -32,6 +33,9 @@ switch (cmd) {
     break;
   case "status":
     await runStatus();
+    break;
+  case "statusline":
+    await runStatusLine(rest);
     break;
   case "memory":
     await runMemory(rest);
@@ -65,6 +69,8 @@ switch (cmd) {
 Everyday commands:
   x-harness init [--only ...] [--no-hooks]         Set up MCP, hooks & skills for detected harnesses
   x-harness status                                 Show configured harnesses, memory & online sessions
+  x-harness statusline [install [--only agy,claude]]
+                                                   Render or wire the built-in 2-line terminal status line
   x-harness memory [status|link|path] [--cwd <d>]  Inspect or link shared repo memory (~/.agents/memory)
   x-harness handoff [status|path --rotate]         Inspect or rotate a cross-harness handoff note
   x-harness watch --name <id>                      Block until a message arrives, print JSON, exit 0

@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { installCliShim, installSkills, uninstallCliShim, uninstallSkills } from "../src/cli.mjs";
+import { installCliShim, installSkills, installStatusLine, uninstallCliShim, uninstallSkills } from "../src/cli.mjs";
 import { updateWorkstreamStatus } from "../src/coord.mjs";
 import { openDatabase } from "../src/db.mjs";
 import { buildLaunchPlan, buildWindowTitle } from "../src/launcher.mjs";
@@ -43,6 +43,7 @@ import {
   STUCK_AFTER_MS,
 } from "../src/orch-gate.mjs";
 import { diffPrSnapshot, normalizePrSnapshot, pollTrackedPrs } from "../src/pr-watch.mjs";
+import { formatStatusLine } from "../src/statusline.mjs";
 import { guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import {
   extractTmuxPaneId,
@@ -1322,6 +1323,58 @@ try {
   });
   assert.equal(copyModeSkip.nudged, false);
   assert.equal(copyModeSkip.reason, "pane_in_mode");
+
+  // 18. Built-in cross-harness terminal status line (`x-harness statusline`)
+  const slOut = formatStatusLine(
+    {
+      cwd: "/Users/dev/Work/my-app",
+      model: { display_name: "Gemini 4 Neon (Medium)", effort: "medium" },
+      context_window: { used_percentage: 14.4, total_input_tokens: 44200 },
+      session_id: "4a49ae7d-50ca-480b-98fa-31dc9ca0d579",
+      subagents: [{ status: "running" }, { status: "running" }, { status: "done" }],
+    },
+    {
+      home: "/Users/dev",
+      gitInfo: { branch: "feature/oauth", repoRoot: "/Users/dev/Work/my-app" },
+      prBadge: "PR #42 ✓",
+      pinnedNote: "Ship after QA",
+      unreadCount: 2,
+    }
+  );
+  const slLines = slOut.split("\n");
+  assert.equal(slLines.length, 3);
+  assert.ok(slLines[0].includes("CTX 14% · 44.2K"));
+  assert.ok(slLines[0].includes("Gemini 4 Neon (Medium)"));
+  assert.equal(slLines[0].includes("· medium"), false); // effort already in model display_name
+  assert.ok(slLines[0].includes("⚡2 subagents"));
+  assert.ok(slLines[0].includes("#4a49ae7d"));
+  assert.ok(slLines[0].includes("💬 2 unread"));
+  assert.ok(slLines[1].includes("⎇ feature/oauth"));
+  assert.ok(slLines[1].includes("PR #42 ✓"));
+  assert.ok(slLines[1].includes("~/Work/my-app"));
+  assert.ok(slLines[2].includes("📌 Ship after QA"));
+
+  const testSlHome = join(tmpdir(), `x-harness-sl-${process.pid}`);
+  try {
+    const agyCliDir = join(testSlHome, ".gemini", "antigravity-cli");
+    mkdirSync(agyCliDir, { recursive: true });
+    const res1 = installStatusLine({ home: testSlHome, selectedHarnesses: ["agy"] });
+    assert.equal(res1[0].status, "installed");
+    const cfg1 = JSON.parse(readFileSync(join(agyCliDir, "settings.json"), "utf8"));
+    assert.ok(cfg1.statusLine.command.includes("statusline"));
+
+    // Preserves custom statusLine unless force: true
+    writeFileSync(
+      join(agyCliDir, "settings.json"),
+      JSON.stringify({ statusLine: { type: "command", command: "/custom/sl.sh" } })
+    );
+    const resKeep = installStatusLine({ home: testSlHome, selectedHarnesses: ["agy"], force: false });
+    assert.equal(resKeep[0].status, "preserved_existing");
+    const resForce = installStatusLine({ home: testSlHome, selectedHarnesses: ["agy"], force: true });
+    assert.equal(resForce[0].status, "installed");
+  } finally {
+    rmSync(testSlHome, { recursive: true, force: true });
+  }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {

@@ -48,6 +48,7 @@ import {
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
 import { buildLaunchPlan, executeLaunch } from "./launcher.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
+import { formatStatusLine } from "./statusline.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -1097,6 +1098,103 @@ export function uninstallCliShim({ home = homedir(), binPath = BIN_PATH } = {}) 
   return { dest };
 }
 
+export function installStatusLine({ home = homedir(), selectedHarnesses = ["agy"], force = false } = {}) {
+  const cmd = `${shellQuote(process.execPath)} ${shellQuote(BIN_PATH)} statusline`;
+  const targets = {
+    agy: {
+      detectDir: join(home, ".gemini", "antigravity-cli"),
+      settingsPath: join(home, ".gemini", "antigravity-cli", "settings.json"),
+    },
+    claude: {
+      detectDir: join(home, ".claude"),
+      settingsPath: join(home, ".claude", "settings.json"),
+    },
+  };
+
+  const results = [];
+  for (const key of selectedHarnesses) {
+    const t = targets[key];
+    if (!t) continue;
+    if (!existsSync(t.detectDir) && !existsSync(t.settingsPath)) continue;
+    const data = readJsonSafe(t.settingsPath);
+    const existingCmd = data.statusLine?.command;
+    const isManaged = typeof existingCmd === "string" && existingCmd.includes("x-harness") && existingCmd.includes("statusline");
+    if (existingCmd && !isManaged && !force) {
+      results.push({ harness: key, status: "preserved_existing", path: t.settingsPath, command: existingCmd });
+      continue;
+    }
+    data.statusLine = {
+      type: "command",
+      command: cmd,
+    };
+    writeJsonSafe(t.settingsPath, data, 0o600);
+    results.push({ harness: key, status: isManaged ? "updated" : "installed", path: t.settingsPath, command: cmd });
+  }
+  return results;
+}
+
+export async function runStatusLine(argv) {
+  const flags = parseFlags(argv);
+  const sub = flags._[0];
+  if (sub === "install") {
+    const selected =
+      typeof flags.only === "string"
+        ? flags.only.split(",").map((s) => s.trim()).filter(Boolean)
+        : ["agy"];
+    const results = installStatusLine({ selectedHarnesses: selected, force: Boolean(flags.force) });
+    if (results.length === 0) {
+      console.log("No supported harness settings directory found (~/.gemini/antigravity-cli or ~/.claude).");
+      return;
+    }
+    for (const r of results) {
+      if (r.status === "preserved_existing") {
+        console.log(`[kept] ${r.harness} statusLine already set (${r.command}); pass --force to replace.`);
+      } else {
+        console.log(`[ok] ${r.harness} statusLine (${r.status}) -> ${r.path}`);
+      }
+    }
+    return;
+  }
+
+  let payload = {};
+  try {
+    const raw = (await readStdinText()).trim();
+    if (raw) payload = JSON.parse(raw);
+  } catch {
+    // Fail-open
+  }
+
+  let unreadCount = 0;
+  try {
+    const dbPath = resolveDbPath();
+    const targetCwd = normalizePath(
+      payload.cwd ||
+        payload.workspace?.current_dir ||
+        (Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]) ||
+        ""
+    );
+    if (targetCwd && existsSync(dbPath)) {
+      const db = await openDatabase(dbPath);
+      try {
+        const session = createInboxSession(db, { autoRegister: false });
+        const online = session.listAgents(false).filter((a) => normalizePath(a.cwd) === targetCwd);
+        const handles = resolveHookHandles(online);
+        if (handles.length === 1) {
+          const match = online.find((a) => a.name === handles[0]);
+          unreadCount = Number(match?.unread_count || 0);
+        }
+      } finally {
+        db.close();
+      }
+    }
+  } catch {
+    // Fail-open
+  }
+
+  const out = formatStatusLine(payload, { unreadCount });
+  if (out) process.stdout.write(out);
+}
+
 export async function runInit(argv) {
   const flags = parseFlags(argv);
   const specs = getHarnessSpecs();
@@ -1142,6 +1240,18 @@ export async function runInit(argv) {
     const shim = installCliShim();
     if (shim.status === "linked" || shim.status === "already_linked") {
       console.log(`[ok] cli -> ${shim.dest} -> ${shim.target}`);
+    }
+  }
+
+  if (!flags["no-statusline"] && selected.includes("agy")) {
+    const slResults = installStatusLine({
+      selectedHarnesses: ["agy"],
+      force: Boolean(flags["force-statusline"]),
+    });
+    for (const r of slResults) {
+      if (r.status === "installed" || r.status === "updated") {
+        console.log(`[ok] ${r.harness} statusLine -> ${r.path}`);
+      }
     }
   }
 
