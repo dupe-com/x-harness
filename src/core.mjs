@@ -313,15 +313,33 @@ export function createInboxSession(db, opts = {}) {
     const cappedSec = Math.max(1, Math.min(Number(timeoutSeconds) || 30, 110));
     const deadline = Date.now() + cappedSec * 1000;
 
-    while (true) {
-      const msgs = fetchMessages({ forName, includeRead: false, threadId, from, markRead });
-      if (msgs.length > 0) {
-        return { self: forName, timed_out: false, count: msgs.length, messages: msgs };
+    try {
+      db.run("UPDATE agents SET watcher_pid = ? WHERE name = ?", process.pid, forName);
+    } catch {
+      // Best-effort
+    }
+
+    try {
+      while (true) {
+        const msgs = fetchMessages({ forName, includeRead: false, threadId, from, markRead });
+        if (msgs.length > 0) {
+          return { self: forName, timed_out: false, count: msgs.length, messages: msgs };
+        }
+        if (Date.now() >= deadline) {
+          return { self: forName, timed_out: true, count: 0, messages: [] };
+        }
+        await sleep(pollMs);
       }
-      if (Date.now() >= deadline) {
-        return { self: forName, timed_out: true, count: 0, messages: [] };
+    } finally {
+      try {
+        db.run(
+          "UPDATE agents SET watcher_pid = NULL WHERE name = ? AND watcher_pid = ?",
+          forName,
+          process.pid
+        );
+      } catch {
+        // Best-effort
       }
-      await sleep(pollMs);
     }
   }
 

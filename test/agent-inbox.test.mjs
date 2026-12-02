@@ -187,11 +187,13 @@ try {
   assert.equal(incoming.data.count, 1);
   assert.equal(incoming.data.messages[0].body, "Ready for review?");
 
-  await claude.callTool("inbox_send", {
+  const replyRes = await claude.callTool("inbox_send", {
     to: "agy-review",
     thread_id: incoming.data.messages[0].thread_id,
     body: "Yes, ready now!",
   });
+  // Sender is actively blocked in wait_for_reply_seconds -> detected as watcher, no redundant tmux nudge
+  assert.equal(replyRes.data.wake, "watcher");
 
   const rpcRes = await sendAndWait;
   assert.equal(rpcRes.data.reply.timed_out, false);
