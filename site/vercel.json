@@ -1,0 +1,37 @@
+{
+  "redirects": [
+    {
+      "source": "/(.*)",
+      "has": [
+        {
+          "type": "host",
+          "value": "xharness.dev"
+        }
+      ],
+      "destination": "https://x-harness.dev/$1",
+      "statusCode": 301
+    },
+    {
+      "source": "/(.*)",
+      "has": [
+        {
+          "type": "host",
+          "value": "www.xharness.dev"
+        }
+      ],
+      "destination": "https://x-harness.dev/$1",
+      "statusCode": 301
+    },
+    {
+      "source": "/(.*)",
+      "has": [
+        {
+          "type": "host",
+          "value": "www.x-harness.dev"
+        }
+      ],
+      "destination": "https://x-harness.dev/$1",
+      "statusCode": 301
+    }
+  ]
+}

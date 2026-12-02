@@ -1,0 +1,152 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-paper: #F7EFE0;
+  --color-paper-raised: #FBF6EC;
+  --color-paper-deep: #EDE0C8;
+  --color-ink: #141413;
+  --color-ink-muted: #524D45;
+  --color-ink-subtle: #787166;
+  --color-vermilion: #E64827;
+  --color-vermilion-bright: #EE5230;
+  --color-vermilion-deep: #C43619;
+  --color-gold: #F4BC4E;
+  --color-gold-deep: #9E680D;
+  --color-crt: #141413;
+  --color-crt-panel: #1C1B19;
+  --color-crt-border: #2F2D29;
+  --color-crt-ink: #F6E8CC;
+  --color-crt-muted: #A9A091;
+  --color-sage: #2F855A;
+
+  --font-display: var(--font-bricolage), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: #F7EFE0;
+  color: #141413;
+}
+
+body {
+  background-color: #F7EFE0;
+  color: #141413;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+}
+
+/* Subtle mid-century paper grain texture */
+.paper-grain {
+  background-image: radial-gradient(rgba(20, 20, 19, 0.055) 1px, transparent 0);
+  background-size: 20px 20px;
+}
+
+/* Crisp screenprint offset shadows */
+.print-card {
+  background-color: #FBF6EC;
+  border: 1.5px solid #141413;
+  box-shadow: 4px 4px 0 #141413;
+}
+
+.print-card-sm {
+  background-color: #FBF6EC;
+  border: 1.5px solid #141413;
+  box-shadow: 2.5px 2.5px 0 #141413;
+}
+
+.crt-frame {
+  background-color: #141413;
+  color: #F6E8CC;
+  border: 1.5px solid #141413;
+  box-shadow: 5px 5px 0 rgba(20, 20, 19, 0.22);
+}
+
+/* Tactile press feedback per Emil Kowalski's design engineering principles */
+.btn-press {
+  transition:
+    transform 160ms var(--ease-out),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    box-shadow 160ms var(--ease-out),
+    color 160ms ease;
+}
+
+.btn-press:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hover-lift {
+    transition:
+      transform 180ms var(--ease-out),
+      box-shadow 180ms var(--ease-out);
+  }
+  .hover-lift:hover {
+    transform: translate(-1px, -2px);
+    box-shadow: 5px 6px 0 #141413;
+  }
+}
+
+/* Subtle stagger entry for hero / demo rows */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-enter {
+  animation: fadeSlideUp 260ms var(--ease-out) both;
+}
+
+/* Subtle phosphor pulse for active agent dot */
+@keyframes pulseDot {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.dot-live {
+  animation: pulseDot 2.2s ease-in-out infinite;
+}
+
+/* Copy confirmation blur-fade swap */
+.copy-swap {
+  transition: opacity 160ms ease, filter 160ms ease, transform 160ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-enter {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+  .dot-live {
+    animation: none;
+  }
+  .hover-lift:hover {
+    transform: none;
+  }
+  .btn-press:active {
+    transform: none;
+  }
+}
