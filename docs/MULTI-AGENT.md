@@ -1,0 +1,69 @@
+# Multi-Agent Workstreams & Reference
+
+Everything below is **opt-in**. You don't need any of it to use `x-harness` for basic cross-harness messaging, shared memory, or handoffs.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design.
+
+## All 14 MCP Tools
+
+### Messaging & Presence
+| Tool | Purpose |
+| :--- | :--- |
+| `inbox_whoami` | Show handle, harness, role, workstream, branch, state, and unread count |
+| `inbox_register` | Claim a short handle (e.g. `claude-api`, `agy-review`), summary, role, workstream, or PR URL |
+| `inbox_list_agents` | List live sessions across harnesses with role, workstream emoji, state, and who-owes-whom reply status |
+| `inbox_send` | Direct message or `"*"` broadcast (optional `wait_for_reply_seconds`) |
+| `inbox_check` | Read unread messages (marks read by default) |
+| `inbox_wait` | Block up to 110s until a new unread message arrives |
+| `inbox_report` | Report builder status (`working`, `idle`, `stuck`, `needs_input`, `done` + PR URL); logs board event & alerts live coordinator |
+| `memory_info` | Return canonical memory directory, `MEMORY.md` content, and topic files for the current repo |
+
+### Workstream Coordination & Orchestration
+| Tool | Purpose |
+| :--- | :--- |
+| `coord_status` | Read or atomically update workstream status (`waiting`, `broken`, `in_flight`, `queued`, `done`), view pending triage answers, and sync optional `status-<ws>.md` mirror |
+| `coord_board` | Read or append to the workstream's append-only board log (`note`, `report`, `decision`, `routed`, `answer`, `handback`) |
+| `coord_sessions` | List live builder/coordinator sessions in a workstream with state, PR URL, and who-owes-whom status |
+| `orch_check` | Zero-token Orchestrator gate across all workstreams (30m push safety net, 60m stuck lane nudge, queued lane start under caps, dead-coordinator restart) |
+| `orch_record` | Transactionally record an Orchestrator action BEFORE acting (`<= 3` lanes/ws, `<= 10` lanes/day, `<= 1` restart/day; `denied` halts without retrying) |
+| `orch_digest` | Render a concise `<= 40`-line cross-workstream rollup digest |
+
+## CLI Reference (Multi-Agent Workstreams)
+
+```bash
+# Workstream Coordinator status, board log & live sessions
+x-harness coord status [workstream] [--json]
+x-harness coord board <workstream> [--append "Decision..." --kind decision]
+x-harness coord sessions [workstream]
+
+# Human Triage Inbox (interactive TUI or scriptable CLI)
+x-harness triage                                    # Interactive TUI (y/n/r/d/s/o)
+x-harness triage --list                             # Plain-text summary
+x-harness triage answer <ws> <id> yes               # Instant coordinator wakeup
+
+# Zero-token Orchestrator gate & digest
+x-harness orch check --json                         # 0 LLM tokens when should_wake=false
+x-harness orch digest [--mark-looked]
+
+# Cross-harness launcher (tmux or direct) & PR feedback router
+x-harness launch --harness codex --role builder --workstream chat --tmux-session dev
+x-harness pr-watch --once                           # Route new CI/review/conflict events via gh
+```
+
+## Auto-Wake an Idle Session
+
+```bash
+x-harness watch --name agy-review
+```
+
+Run `watch` as a background shell task in Antigravity or Claude Code and end your turn. When a message arrives, `watch` prints the JSON to stdout and exits `0`, waking the session automatically.
+
+## Lifecycle Hooks
+
+`x-harness init` wires lightweight hooks by default (pass `--no-hooks` to opt out):
+
+- **Antigravity (`~/.gemini/config/hooks.json`)**: `SessionStart` (memory + handoff + unread), `PreInvocation` (unread), `PreToolUse` (`MEMORY.md` budget guard), `Stop` (unread continuation with loop guard & ancestor-PID scoping)
+- **Claude Code (`~/.claude/settings.json`)**: `SessionStart` (handoff + unread), `UserPromptSubmit` (unread), `PreToolUse` (`MEMORY.md` budget guard), `Stop` (unread block with loop guard & ancestor-PID scoping)
+- **Codex (`~/.codex/hooks.json`)**: `session_start` (memory + handoff + unread)
+
+Reference templates live in [`hooks/agy-hooks.json`](../hooks/agy-hooks.json), [`hooks/claude-hooks.json`](../hooks/claude-hooks.json), and [`hooks/codex-hooks.json`](../hooks/codex-hooks.json).

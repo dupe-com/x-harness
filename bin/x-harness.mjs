@@ -60,24 +60,26 @@ switch (cmd) {
   case "-h":
   case "--help":
   case "help":
-    console.log(`x-harness — Local cross-harness runtime for AI coding agents
+    console.log(`x-harness — Cross-harness messaging, memory & handoffs for AI coding agents
 
-Usage:
-  x-harness [serve]                                Start stdio MCP server (default)
-  x-harness init [--only ...] [--no-hooks]         Register MCP, hooks, canonical ~/.agents skills & symlinks
-  x-harness status                                 Show harnesses, hooks, skills, workstreams & online agents
-  x-harness watch --name <id>                      Block until an unread message arrives, print JSON, exit 0
-  x-harness hook --harness <h> --event <e>         Lifecycle hook (unread injection, memory/handoff load, budget guard)
+Everyday commands:
+  x-harness init [--only ...] [--no-hooks]         Set up MCP, hooks & skills for detected harnesses
+  x-harness status                                 Show configured harnesses, memory & online sessions
+  x-harness memory [status|link|path] [--cwd <d>]  Inspect or link shared repo memory (~/.agents/memory)
+  x-harness handoff [status|path --rotate]         Inspect or rotate a cross-harness handoff note
+  x-harness watch --name <id>                      Block until a message arrives, print JSON, exit 0
+  x-harness uninstall [--purge] [--keep-skill]     Remove MCP, hook & skill entries
+
+Multi-agent workstreams (optional):
   x-harness coord <status|upsert|remove|board|sessions> [ws]
-                                                   Manage workstream status items, board log & live sessions
-  x-harness triage [--list|--json|answer|snooze]   Human triage inbox across all workstreams (interactive TUI or CLI)
-  x-harness orch <check|record|digest>             Zero-token Orchestrator gate, capped action log & <=40L digest
-  x-harness launch [name] --harness <h> --role <r> Launch a builder/coordinator/orchestrator session (tmux or direct)
-  x-harness pr-watch [--once|--interval <s>]       Route new GitHub PR CI/review/conflict feedback to owning builders
-  x-harness memory [status|link|path] [--cwd <d>]  Manage repo-keyed cross-harness memory & Claude symlinks
-  x-harness handoff [status|path [--rotate]] [--cwd <d>] [--name <n>]
-                                                   Inspect or rotate canonical cross-harness handoffs
-  x-harness uninstall [--purge] [--keep-skill]     Remove MCP, hook & skill entries (and optionally state DB)`);
+  x-harness triage [--list|--json|answer|snooze]   Interactive human triage inbox across workstreams
+  x-harness orch <check|record|digest>             Zero-token Orchestrator gate & <=40L rollup digest
+  x-harness launch [name] --harness <h> --role <r> Launch a session in tmux or directly
+  x-harness pr-watch [--once|--interval <s>]       Route GitHub PR CI/review/conflict updates to builders
+
+Internal (wired automatically by init):
+  x-harness [serve]                                Start stdio MCP server
+  x-harness hook --harness <h> --event <e>         Lifecycle hook handler`);
     break;
   default:
     console.error(`Unknown subcommand: ${cmd}. Run 'x-harness --help'.`);
