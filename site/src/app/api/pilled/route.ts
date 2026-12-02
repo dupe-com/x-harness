@@ -1,9 +1,39 @@
-import { put } from "@vercel/blob";
+import { del, list as listBlobs, put } from "@vercel/blob";
+import { createHmac } from "node:crypto";
 import { NextResponse } from "next/server";
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_TEXT = 4000;
 const MAX_LIST = 30;
+const LIMIT_PER_DAY = 5;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MIN_FILL_MS = 3000;
+
+// One-way key per visitor so raw IPs are never stored. Keyed with a server-only secret so the
+// hash can't be reversed by trying every IPv4 address.
+function visitorKey(req: Request): string {
+  const ip =
+    req.headers.get("x-real-ip") ||
+    (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() ||
+    "unknown";
+  return createHmac("sha256", process.env.BLOB_READ_WRITE_TOKEN ?? "pilled-local")
+    .update(ip)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+async function overLimit(key: string): Promise<boolean> {
+  try {
+    const { blobs } = await listBlobs({ prefix: `ratelimit/${key}/`, limit: 100 });
+    const since = Date.now() - DAY_MS;
+    const stale = blobs.filter((b) => b.uploadedAt.getTime() <= since).map((b) => b.pathname);
+    if (stale.length) await del(stale).catch(() => {});
+    return blobs.length - stale.length >= LIMIT_PER_DAY;
+  } catch (err) {
+    console.error("pilled: rate-limit check failed, allowing", err);
+    return false;
+  }
+}
 
 function text(v: unknown, max = MAX_TEXT): string {
   return typeof v === "string" ? v.trim().slice(0, max) : "";
@@ -26,7 +56,17 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid request." }, { status: 400 });
   }
 
-  if (text(body.website)) return NextResponse.json({ ok: true });
+  // Bots: a filled honeypot or a form sent seconds after loading gets a fake success.
+  const elapsed = typeof body.elapsedMs === "number" ? body.elapsedMs : 0;
+  if (text(body.website) || elapsed < MIN_FILL_MS) return NextResponse.json({ ok: true });
+
+  const key = visitorKey(req);
+  if (await overLimit(key)) {
+    return NextResponse.json(
+      { error: "Thanks, we already have a few answers from you today. Please try again tomorrow." },
+      { status: 429 },
+    );
+  }
 
   const name = text(body.name, 200);
   const email = text(body.email, 320);
@@ -66,6 +106,12 @@ export async function POST(req: Request) {
     console.error("pilled: blob write failed", err);
     return NextResponse.json({ error: "Couldn't save that. Please try again in a minute." }, { status: 500 });
   }
+
+  await put(`ratelimit/${key}/${Date.now()}.txt`, "1", {
+    access: "private",
+    contentType: "text/plain",
+    addRandomSuffix: true,
+  }).catch((err) => console.error("pilled: rate-limit marker failed", err));
 
   return NextResponse.json({ ok: true });
 }

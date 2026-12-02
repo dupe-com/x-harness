@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 
 const HARNESSES = ["Claude Code", "Codex", "Antigravity (agy)", "Cursor", "OpenCode", "Gemini CLI", "Aider", "GitHub Copilot"];
 const WHERE = [
@@ -76,6 +76,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 export function PilledForm() {
   const [state, setState] = useState<State>({ status: "idle" });
+  const loadedAt = useRef(Date.now());
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -88,6 +89,7 @@ export function PilledForm() {
       email: one("email"),
       xHandle: one("xHandle"),
       website: one("website"),
+      elapsedMs: Date.now() - loadedAt.current,
       harnesses: fd.getAll("harnesses").map(String),
       harnessOther: one("harnessOther"),
       whereAgentsRun: fd.getAll("whereAgentsRun").map(String),
@@ -146,7 +148,12 @@ export function PilledForm() {
         <Field label="X handle" hint="Optional">
           <input id="xHandle" name="xHandle" placeholder="@yourhandle" className={input} />
         </Field>
-        <input name="website" tabIndex={-1} autoComplete="off" className="hidden" aria-hidden="true" />
+        <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", width: 1, height: 1, overflow: "hidden" }}>
+          <label>
+            Company website
+            <input name="website" type="text" tabIndex={-1} autoComplete="off" />
+          </label>
+        </div>
       </Section>
 
       <Section title="How you work today">
