@@ -32,8 +32,7 @@
     </linearGradient>
   </defs>
 
-  <!-- Pure black matte background (matches agent-mac-ops family) -->
-  <rect width="1024" height="1024" fill="#000000"/>
+  <!-- Transparent background (matches agent-mac-ops on both light and dark GitHub themes) -->
 
   <!-- Mid-century organic vermilion backdrop blob -->
   <path
@@ -47,15 +46,15 @@
     filter="url(#grain)"
   />
 
-  <!-- Delicate atomic 4-point starburst (upper right) -->
-  <g transform="translate(814, 198)" opacity="0.94">
-    <path d="M 0 -74 Q 4 -8 60 0 Q 4 8 0 74 Q -4 8 -60 0 Q -4 -8 0 -74 Z" fill="#F2DFBA"/>
-    <circle cx="0" cy="0" r="6" fill="#E64827"/>
+  <!-- Delicate atomic 4-point starburst (upper right — high contrast on light & dark backgrounds) -->
+  <g transform="translate(814, 198)">
+    <path d="M 0 -74 Q 4 -8 60 0 Q 4 8 0 74 Q -4 8 -60 0 Q -4 -8 0 -74 Z" fill="#141413" stroke="#F6E8CC" stroke-width="5" stroke-linejoin="round"/>
+    <circle cx="0" cy="0" r="8" fill="#E64827"/>
   </g>
 
   <!-- Tiny secondary atomic sparkle (lower left) -->
-  <g transform="translate(174, 728)" opacity="0.85">
-    <path d="M 0 -28 Q 2 -4 24 0 Q 2 4 0 28 Q -2 4 -24 0 Q -2 -4 0 -28 Z" fill="#F4BC4E"/>
+  <g transform="translate(174, 728)">
+    <path d="M 0 -28 Q 2 -4 24 0 Q 2 4 0 28 Q -2 4 -24 0 Q -2 -4 0 -28 Z" fill="#F4BC4E" stroke="#141413" stroke-width="4" stroke-linejoin="round"/>
   </g>
 
   <!-- Graceful braided patch cables connecting Left CRT <-> Central X Hub <-> Right CRT -->
@@ -138,6 +137,6 @@
   </g>
 
   <!-- Grounded mid-century baseline rule -->
-  <line x1="210" y1="838" x2="814" y2="838" stroke="#2A2622" stroke-width="5" stroke-linecap="round"/>
-  <line x1="340" y1="858" x2="684" y2="858" stroke="#221E1B" stroke-width="4" stroke-linecap="round"/>
+  <line x1="210" y1="838" x2="814" y2="838" stroke="#1C1917" stroke-width="5" stroke-linecap="round" opacity="0.45"/>
+  <line x1="340" y1="858" x2="684" y2="858" stroke="#1C1917" stroke-width="4" stroke-linecap="round" opacity="0.32"/>
 </svg>
