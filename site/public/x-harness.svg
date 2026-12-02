@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Subtle mid-century screenprint paper grain -->
+    <filter id="grain" x="-5%" y="-5%" width="110%" height="110%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="3" seed="7" result="noise"/>
+      <feColorMatrix type="matrix" values="
+        0 0 0 0 0.08
+        0 0 0 0 0.05
+        0 0 0 0 0.03
+        0 0 0 0.14 0" in="noise" result="coloredNoise"/>
+      <feComposite in="coloredNoise" in2="SourceGraphic" operator="atop"/>
+    </filter>
+
+    <linearGradient id="vermilion" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EE5230"/>
+      <stop offset="100%" stop-color="#D43A1C"/>
+    </linearGradient>
+
+    <linearGradient id="creamFace" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F7E8C9"/>
+      <stop offset="100%" stop-color="#EAD2A5"/>
+    </linearGradient>
+
+    <linearGradient id="creamSide" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D7BC8D"/>
+      <stop offset="100%" stop-color="#BFA06D"/>
+    </linearGradient>
+
+    <linearGradient id="goldCable" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F4BC4E"/>
+      <stop offset="100%" stop-color="#DE9528"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Transparent background (matches agent-mac-ops on both light and dark GitHub themes) -->
+
+  <!-- Mid-century organic vermilion backdrop blob -->
+  <path
+    d="M 272 178
+       C 395 104, 654 128, 748 252
+       C 828 358, 814 568, 708 700
+       C 608 824, 418 852, 302 768
+       C 184 680, 158 494, 194 340
+       C 210 272, 228 208, 272 178 Z"
+    fill="url(#vermilion)"
+    filter="url(#grain)"
+  />
+
+  <!-- Delicate atomic 4-point starburst (upper right — high contrast on light & dark backgrounds) -->
+  <g transform="translate(814, 198)">
+    <path d="M 0 -74 Q 4 -8 60 0 Q 4 8 0 74 Q -4 8 -60 0 Q -4 -8 0 -74 Z" fill="#141413" stroke="#F6E8CC" stroke-width="5" stroke-linejoin="round"/>
+    <circle cx="0" cy="0" r="8" fill="#E64827"/>
+  </g>
+
+  <!-- Tiny secondary atomic sparkle (lower left) -->
+  <g transform="translate(174, 728)">
+    <path d="M 0 -28 Q 2 -4 24 0 Q 2 4 0 28 Q -2 4 -24 0 Q -2 -4 0 -28 Z" fill="#F4BC4E" stroke="#141413" stroke-width="4" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Graceful braided patch cables connecting Left CRT <-> Central X Hub <-> Right CRT -->
+  <g stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <!-- Upper arc cable (gold): from top-right of Left CRT swooping over & through the central hub to top of Right CRT -->
+    <path d="M 382 326 C 488 260, 560 350, 512 508 C 464 666, 560 726, 626 672"
+          stroke="#0C0C0B" stroke-width="46"/>
+    <path d="M 382 326 C 488 260, 560 350, 512 508 C 464 666, 560 726, 626 672"
+          stroke="url(#goldCable)" stroke-width="26"/>
+
+    <!-- Lower arc cable (cream): from bottom of Left CRT swooping up through the central hub to upper-left of Right CRT -->
+    <path d="M 276 534 C 282 678, 412 630, 512 508 C 612 386, 686 356, 710 478"
+          stroke="#0C0C0B" stroke-width="46"/>
+    <path d="M 276 534 C 282 678, 412 630, 512 508 C 612 386, 686 356, 710 478"
+          stroke="#F6E8CC" stroke-width="26"/>
+  </g>
+
+  <!-- LEFT RETRO CRT TERMINAL (>_ prompt) -->
+  <g transform="translate(132, 232)">
+    <!-- Drop shadow -->
+    <rect x="16" y="22" width="276" height="260" rx="26" fill="#0A0A09" opacity="0.65"/>
+    <!-- 3D side panel -->
+    <path d="M 234 8 L 278 26 C 290 31 296 42 296 56 L 296 234 C 296 248 288 258 276 263 L 234 272 Z"
+          fill="url(#creamSide)" stroke="#111110" stroke-width="9" stroke-linejoin="round"/>
+    <!-- Vent louvers -->
+    <line x1="260" y1="64" x2="282" y2="71" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+    <line x1="260" y1="86" x2="282" y2="93" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+    <line x1="260" y1="108" x2="282" y2="115" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+    <line x1="260" y1="130" x2="282" y2="137" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+
+    <!-- Front CRT bezel -->
+    <rect x="0" y="0" width="250" height="272" rx="25" fill="url(#creamFace)" stroke="#111110" stroke-width="10" filter="url(#grain)"/>
+    <!-- Inner CRT screen -->
+    <rect x="25" y="25" width="200" height="168" rx="17" fill="#131312" stroke="#111110" stroke-width="4"/>
+    <!-- Subtle screen gloss -->
+    <path d="M 40 40 L 102 40 Q 64 54 40 92 Z" fill="#FFFFFF" opacity="0.06"/>
+    <!-- Prompt: >_ -->
+    <polyline points="60,82 102,109 60,136" fill="none" stroke="#F6E8CC" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="122" y1="140" x2="172" y2="140" stroke="#F4BC4E" stroke-width="16" stroke-linecap="round"/>
+    <!-- Power LED + Floppy slot -->
+    <rect x="32" y="218" width="22" height="22" rx="5" fill="#E64827" stroke="#111110" stroke-width="3"/>
+    <rect x="128" y="224" width="90" height="12" rx="6" fill="#1A1A18"/>
+  </g>
+
+  <!-- RIGHT RETRO CRT TERMINAL (❯ + message lines) -->
+  <g transform="translate(596, 480)">
+    <!-- Drop shadow -->
+    <rect x="16" y="22" width="276" height="260" rx="26" fill="#0A0A09" opacity="0.65"/>
+    <!-- 3D side panel -->
+    <path d="M 234 8 L 278 26 C 290 31 296 42 296 56 L 296 234 C 296 248 288 258 276 263 L 234 272 Z"
+          fill="url(#creamSide)" stroke="#111110" stroke-width="9" stroke-linejoin="round"/>
+    <!-- Vent louvers -->
+    <line x1="260" y1="64" x2="282" y2="71" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+    <line x1="260" y1="86" x2="282" y2="93" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+    <line x1="260" y1="108" x2="282" y2="115" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+    <line x1="260" y1="130" x2="282" y2="137" stroke="#8C6E42" stroke-width="5" stroke-linecap="round"/>
+
+    <!-- Front CRT bezel -->
+    <rect x="0" y="0" width="250" height="272" rx="25" fill="url(#creamFace)" stroke="#111110" stroke-width="10" filter="url(#grain)"/>
+    <!-- Inner CRT screen -->
+    <rect x="25" y="25" width="200" height="168" rx="17" fill="#131312" stroke="#111110" stroke-width="4"/>
+    <!-- Subtle screen gloss -->
+    <path d="M 40 40 L 102 40 Q 64 54 40 92 Z" fill="#FFFFFF" opacity="0.06"/>
+    <!-- Prompt: ❯ + message bars -->
+    <polyline points="60,80 98,109 60,138" fill="none" stroke="#EE5230" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="120" y1="99" x2="180" y2="99" stroke="#F6E8CC" stroke-width="14" stroke-linecap="round"/>
+    <line x1="120" y1="127" x2="160" y2="127" stroke="#F6E8CC" stroke-width="14" stroke-linecap="round" opacity="0.72"/>
+    <!-- Power LED + Floppy slot -->
+    <rect x="32" y="218" width="22" height="22" rx="5" fill="#F4BC4E" stroke="#111110" stroke-width="3"/>
+    <rect x="128" y="224" width="90" height="12" rx="6" fill="#1A1A18"/>
+  </g>
+
+  <!-- CENTRAL X-HARNESS RELAY HUB (cleanly centered between both terminals) -->
+  <g transform="translate(512, 508)">
+    <circle cx="0" cy="0" r="72" fill="#0E0E0D" stroke="#F6E8CC" stroke-width="12"/>
+    <circle cx="0" cy="0" r="46" fill="#181816" stroke="#F4BC4E" stroke-width="8"/>
+    <!-- Crisp geometric X inside the hub -->
+    <line x1="-19" y1="-19" x2="19" y2="19" stroke="#EE5230" stroke-width="14" stroke-linecap="round"/>
+    <line x1="19" y1="-19" x2="-19" y2="19" stroke="#F6E8CC" stroke-width="14" stroke-linecap="round"/>
+  </g>
+
+  <!-- Grounded mid-century baseline rule -->
+  <line x1="210" y1="838" x2="814" y2="838" stroke="#1C1917" stroke-width="5" stroke-linecap="round" opacity="0.45"/>
+  <line x1="340" y1="858" x2="684" y2="858" stroke="#1C1917" stroke-width="4" stroke-linecap="round" opacity="0.32"/>
+</svg>

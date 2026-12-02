@@ -3,3 +3,9 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
+.next/
+.vercel/
+.env*.local
+site/out/
+site/next-env.d.ts
+*.tsbuildinfo
