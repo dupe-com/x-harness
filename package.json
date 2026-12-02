@@ -14,6 +14,7 @@
     "agent-inbox": "./bin/agent-inbox.mjs"
   },
   "files": [
+    "assets",
     "bin",
     "src",
     "hooks",
