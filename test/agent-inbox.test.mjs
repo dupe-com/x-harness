@@ -30,6 +30,7 @@ import {
   linkProjectMemory,
   MEMORY_MAX_LINES,
   rotateHandoffPath,
+  sanitizeRepoId,
 } from "../src/memory.mjs";
 import {
   DIGEST_MAX_LINES,
@@ -470,6 +471,10 @@ try {
 
   // 9. Cross-harness Memory: repo-keyed canonical dir, zero-data-loss Claude symlink migration,
   //    SessionStart injection (agy yes, claude skipped), and dual PreToolUse MEMORY.md budget guard
+  assert.equal(sanitizeRepoId("https://github.com/acme/my-app.git"), "acme-my-app");
+  assert.equal(sanitizeRepoId("https://x-access-token@github.com/acme/my-app.git"), "acme-my-app");
+  assert.equal(sanitizeRepoId("git@github.com:acme/my-app.git"), "acme-my-app");
+  assert.equal(sanitizeRepoId("ssh://git@github.com/acme/my-app.git"), "acme-my-app");
   const testMemHome = join(tmpdir(), `x-harness-mem-${process.pid}`);
   try {
     const slug = claudeProjectSlug(process.cwd());

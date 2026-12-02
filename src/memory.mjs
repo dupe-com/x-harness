@@ -48,7 +48,7 @@ export function sanitizeRepoId(raw) {
     .trim()
     .toLowerCase()
     .replace(/\.git$/i, "")
-    .replace(/^[a-z]+:\/\/[^@]*@?/i, "")
+    .replace(/^[a-z]+:\/\/(?:[^/@]+@)?/i, "")
     .replace(/^git@/, "")
     .replace(/^github\.com[:/]/i, "")
     .replace(/^gitlab\.com[:/]/i, "")

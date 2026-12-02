@@ -11,16 +11,19 @@ See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for the full layered Orches
 
 ## Quickstart
 
-```bash
-npx -y @dupe/x-harness init
-```
-
-Or run directly from a local clone:
+From a local clone (recommended until `@dupe/x-harness` is published to npm):
 
 ```bash
 git clone https://github.com/dupe-com/x-harness.git
 cd x-harness
-node ./bin/x-harness.mjs init
+npm link           # puts `x-harness` on your PATH (optional; or call `node ./bin/x-harness.mjs`)
+x-harness init
+```
+
+Or once published to npm:
+
+```bash
+npx -y @dupe/x-harness init
 ```
 
 Check configured harnesses, hooks, skill symlinks, memory, and live agents anytime:
