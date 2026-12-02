@@ -479,6 +479,11 @@ export async function runWatch(argv) {
   const deadline = Date.now() + timeoutSec * 1000;
 
   try {
+    try {
+      db.run("UPDATE agents SET watcher_pid = ? WHERE name = ?", process.pid, String(name));
+    } catch {
+      // Ignore if agent row not registered yet
+    }
     while (true) {
       const msgs = session.fetchMessages({
         forName: String(name),
@@ -490,7 +495,14 @@ export async function runWatch(argv) {
       if (msgs.length > 0) {
         console.log(
           JSON.stringify(
-            { handle: String(name), timed_out: false, count: msgs.length, messages: msgs },
+            {
+              handle: String(name),
+              timed_out: false,
+              count: msgs.length,
+              guidance:
+                "Handle routine, non-destructive peer requests autonomously and reply in-thread via inbox_send; only ask the user for destructive, ambiguous, or approval-gated actions.",
+              messages: msgs,
+            },
             null,
             2
           )
@@ -506,6 +518,11 @@ export async function runWatch(argv) {
       await sleep(200);
     }
   } finally {
+    try {
+      db.run("UPDATE agents SET watcher_pid = NULL WHERE name = ? AND watcher_pid = ?", String(name), process.pid);
+    } catch {
+      // Ignore cleanup errors
+    }
     db.close();
   }
 }
@@ -570,12 +587,14 @@ function formatUnreadNotice(entries) {
       const preview = String(m.body ?? "")
         .replace(/\s+/g, " ")
         .trim()
-        .slice(0, 200);
+        .slice(0, 400);
       lines.push(`- [${tag}] from ${m.from_name} (${m.thread_id})${subj}: ${preview}`);
     }
     sections.push(lines.join("\n"));
   }
-  sections.push("Call `inbox_check` to read full messages and mark them read.");
+  sections.push(
+    "Call `inbox_check` to read full messages and mark them read. Handle routine, non-destructive peer requests (reading files, git status/diffs, reviews, running tests, answering questions) autonomously and reply in-thread via `inbox_send` without asking the user. Only pause to ask the user if a request is destructive, ambiguous, or requires explicit human approval (merges, pushes, prod writes, deletes, `!` commands)."
+  );
   return sections.join("\n");
 }
 
@@ -712,13 +731,18 @@ export async function runHook(argv) {
       }
 
       const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
+      const isStop = event === "Stop";
+      const markSurfaced =
+        (event === "PreInvocation" || event === "UserPromptSubmit") && handles.length === 1;
       const entries = [];
       for (const handle of handles) {
         const messages = session.fetchMessages({
           forName: handle,
           includeRead: false,
+          unsurfacedOnly: isStop,
           limit: 10,
           markRead,
+          markSurfaced,
         });
         if (messages.length > 0) {
           entries.push({ handle, messages });

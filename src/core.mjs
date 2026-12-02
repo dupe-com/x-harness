@@ -6,6 +6,7 @@ import {
   detectTmuxTarget,
   inferRole,
   inferWorkstream,
+  nudgeIdleTmuxPane,
   workstreamEmoji,
   worktreeRootOf,
 } from "./workstream.mjs";
@@ -233,10 +234,12 @@ export function createInboxSession(db, opts = {}) {
   function fetchMessages({
     forName = myName,
     includeRead = false,
+    unsurfacedOnly = false,
     threadId,
     from,
     limit = 50,
     markRead = true,
+    markSurfaced = false,
   } = {}) {
     const capped = Math.max(1, Math.min(Number(limit) || 50, 200));
     const clauses = [`(m.to_name = ? OR (m.to_name = '*' AND m.from_name != ?))`];
@@ -244,7 +247,7 @@ export function createInboxSession(db, opts = {}) {
 
     if (!includeRead) {
       clauses.push(
-        `((m.to_name = ? AND m.read_at IS NULL) OR (m.to_name = '*' AND m.created_at >= COALESCE((SELECT registered_at FROM agents WHERE name = ?), 0) AND NOT EXISTS (
+        `((m.to_name = ? AND m.read_at IS NULL${unsurfacedOnly ? " AND m.surfaced_at IS NULL" : ""}) OR (m.to_name = '*' AND m.created_at >= COALESCE((SELECT registered_at FROM agents WHERE name = ?), 0) AND NOT EXISTS (
             SELECT 1 FROM broadcast_reads br WHERE br.message_id = m.id AND br.agent_name = ?
          )))`
       );
@@ -262,7 +265,7 @@ export function createInboxSession(db, opts = {}) {
 
     const rows = db.all(
       `SELECT m.id, m.thread_id, m.from_name, m.from_harness, m.to_name,
-              m.subject, m.body, m.priority, m.created_at, m.read_at
+              m.subject, m.body, m.priority, m.created_at, m.read_at, m.surfaced_at
        FROM messages m
        WHERE ${clauses.join(" AND ")}
        ORDER BY m.id ASC
@@ -270,19 +273,24 @@ export function createInboxSession(db, opts = {}) {
       ...params
     );
 
-    if (markRead && rows.length > 0) {
+    if ((markRead || markSurfaced) && rows.length > 0) {
       const now = Date.now();
       db.transaction(() => {
         for (const r of rows) {
-          if (r.to_name === "*") {
-            db.run(
-              "INSERT OR IGNORE INTO broadcast_reads (message_id, agent_name, read_at) VALUES (?, ?, ?)",
-              r.id,
-              forName,
-              now
-            );
-          } else {
-            db.run("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL", now, r.id);
+          if (markRead) {
+            if (r.to_name === "*") {
+              db.run(
+                "INSERT OR IGNORE INTO broadcast_reads (message_id, agent_name, read_at) VALUES (?, ?, ?)",
+                r.id,
+                forName,
+                now
+              );
+            } else {
+              db.run("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL", now, r.id);
+            }
+          }
+          if (markSurfaced && r.to_name !== "*") {
+            db.run("UPDATE messages SET surfaced_at = ? WHERE id = ? AND surfaced_at IS NULL", now, r.id);
           }
         }
       });
@@ -324,6 +332,7 @@ export function createInboxSession(db, opts = {}) {
     threadId,
     priority = "normal",
     waitForReplySeconds,
+    wake = true,
   }) {
     const cleanTo = to === "*" ? "*" : sanitizeSegment(to, MAX_HANDLE_LEN);
     if (!cleanTo) throw new Error("Recipient 'to' is required (agent handle or '*').");
@@ -349,7 +358,32 @@ export function createInboxSession(db, opts = {}) {
     const recipientRow =
       cleanTo === "*"
         ? null
-        : db.get("SELECT name, harness, pid FROM agents WHERE name = ?", cleanTo);
+        : db.get(
+            "SELECT name, harness, pid, tmux_target, watcher_pid, last_nudged_at FROM agents WHERE name = ?",
+            cleanTo
+          );
+
+    const recipientOnline = Boolean(recipientRow && isPidAlive(recipientRow.pid));
+    let wakeStatus = "none";
+    if (cleanTo !== "*" && recipientOnline) {
+      if (recipientRow.watcher_pid && isPidAlive(recipientRow.watcher_pid)) {
+        wakeStatus = "watcher";
+      } else if (!wake || process.env.X_HARNESS_NO_AUTO_WAKE === "1") {
+        wakeStatus = "disabled";
+      } else if (!recipientRow.tmux_target) {
+        wakeStatus = "no_tmux";
+      } else if (tmuxTarget && recipientRow.tmux_target === tmuxTarget) {
+        wakeStatus = "same_pane";
+      } else if (recipientRow.last_nudged_at && now - recipientRow.last_nudged_at < 5000) {
+        wakeStatus = "rate_limited";
+      } else {
+        const nudge = nudgeIdleTmuxPane(recipientRow.tmux_target, "Check x-harness inbox");
+        wakeStatus = nudge.reason;
+        if (nudge.nudged) {
+          db.run("UPDATE agents SET last_nudged_at = ? WHERE name = ?", now, cleanTo);
+        }
+      }
+    }
 
     const result = {
       message_id: info.lastInsertRowid,
@@ -361,10 +395,11 @@ export function createInboxSession(db, opts = {}) {
         cleanTo === "*"
           ? "broadcast"
           : recipientRow
-            ? isPidAlive(recipientRow.pid)
+            ? recipientOnline
               ? `online (${recipientRow.harness})`
               : `offline (${recipientRow.harness}, queued)`
             : "not_registered_yet (queued)",
+      wake: wakeStatus,
     };
 
     if (waitForReplySeconds && Number(waitForReplySeconds) > 0) {

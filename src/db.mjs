@@ -50,6 +50,8 @@ const SCHEMA_SQL = `
     state_note TEXT,
     pr_url TEXT,
     tmux_target TEXT,
+    watcher_pid INTEGER,
+    last_nudged_at INTEGER,
     registered_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
   );
@@ -64,7 +66,8 @@ const SCHEMA_SQL = `
     body TEXT NOT NULL,
     priority TEXT NOT NULL DEFAULT 'normal',
     created_at INTEGER NOT NULL,
-    read_at INTEGER
+    read_at INTEGER,
+    surfaced_at INTEGER
   );
 
   CREATE INDEX IF NOT EXISTS idx_messages_to_unread
@@ -184,14 +187,29 @@ const AGENT_MIGRATIONS = [
   ["state_note", "TEXT"],
   ["pr_url", "TEXT"],
   ["tmux_target", "TEXT"],
+  ["watcher_pid", "INTEGER"],
+  ["last_nudged_at", "INTEGER"],
 ];
 
+const MESSAGE_MIGRATIONS = [["surfaced_at", "INTEGER"]];
+
 function applyAdditiveMigrations(raw) {
-  const cols = new Set(raw.prepare("PRAGMA table_info(agents)").all().map((c) => c.name));
-  for (const [col, def] of AGENT_MIGRATIONS) {
-    if (!cols.has(col)) {
-      raw.exec(`ALTER TABLE agents ADD COLUMN ${col} ${def};`);
+  const addColumnSafe = (table, col, def) => {
+    try {
+      raw.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
+    } catch (err) {
+      if (!String(err?.message || err).toLowerCase().includes("duplicate column")) {
+        throw err;
+      }
     }
+  };
+  const agentCols = new Set(raw.prepare("PRAGMA table_info(agents)").all().map((c) => c.name));
+  for (const [col, def] of AGENT_MIGRATIONS) {
+    if (!agentCols.has(col)) addColumnSafe("agents", col, def);
+  }
+  const msgCols = new Set(raw.prepare("PRAGMA table_info(messages)").all().map((c) => c.name));
+  for (const [col, def] of MESSAGE_MIGRATIONS) {
+    if (!msgCols.has(col)) addColumnSafe("messages", col, def);
   }
 }
 

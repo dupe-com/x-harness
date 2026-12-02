@@ -44,7 +44,14 @@ import {
 } from "../src/orch-gate.mjs";
 import { diffPrSnapshot, normalizePrSnapshot, pollTrackedPrs } from "../src/pr-watch.mjs";
 import { guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
-import { inferRole, inferWorkstream, workstreamEmoji } from "../src/workstream.mjs";
+import {
+  extractTmuxPaneId,
+  inferRole,
+  inferWorkstream,
+  isPaneIdleForNudge,
+  nudgeIdleTmuxPane,
+  workstreamEmoji,
+} from "../src/workstream.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIN = resolve(__dirname, "..", "bin", "x-harness.mjs");
@@ -63,7 +70,7 @@ cleanupDb();
 class McpClient {
   constructor(harness, binPath = BIN) {
     this.proc = spawn(RUNTIME, [binPath, "serve"], {
-      env: { ...process.env, X_HARNESS_DB: DB_PATH, X_HARNESS_HARNESS: harness },
+      env: { ...process.env, X_HARNESS_DB: DB_PATH, X_HARNESS_HARNESS: harness, X_HARNESS_NO_AUTO_WAKE: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.nextId = 1;
@@ -305,7 +312,21 @@ try {
   assert.equal(agyHook2.code, 0);
   assert.deepEqual(agyHook2.data, {});
 
-  // Stop hook sees unread and requests continuation; continuationActive=true returns {}
+  // Stop hook does NOT re-nag about a message already surfaced by PreInvocation
+  const agyStopNoDup = await runHookCmd(["--harness", "agy", "--event", "Stop"], {
+    hookEventName: "Stop",
+    continuationActive: false,
+    cwd: process.cwd(),
+  });
+  assert.equal(agyStopNoDup.code, 0);
+  assert.deepEqual(agyStopNoDup.data, {});
+
+  // A new message arriving mid-turn (unsurfaced) IS caught by Stop; continuationActive=true returns {}
+  await claude.callTool("inbox_send", {
+    to: "agy-review",
+    subject: "Mid-turn follow-up",
+    body: "Also check src/db.mjs",
+  });
   const agyStop = await runHookCmd(["--harness", "agy", "--event", "Stop"], {
     hookEventName: "Stop",
     continuationActive: false,
@@ -313,6 +334,8 @@ try {
   });
   assert.equal(agyStop.code, 0);
   assert.equal(agyStop.data.decision, "continue");
+  assert.ok(agyStop.data.reason.includes("Mid-turn follow-up"));
+  assert.ok(agyStop.data.reason.includes("autonomously"));
 
   const agyStopLoop = await runHookCmd(["--harness", "agy", "--event", "Stop"], {
     hookEventName: "Stop",
@@ -322,11 +345,11 @@ try {
   assert.equal(agyStopLoop.code, 0);
   assert.deepEqual(agyStopLoop.data, {});
 
-  // Peek is non-destructive
+  // Peek is non-destructive (both the prompt-surfaced and mid-turn messages remain unread until inbox_check)
   const agyAfterHook = await agy1.callTool("inbox_check");
-  assert.equal(agyAfterHook.data.count, 1);
+  assert.equal(agyAfterHook.data.count, 2);
 
-  // 7c. Claude UserPromptSubmit + Stop + stop_hook_active loop guard
+  // 7c. Claude UserPromptSubmit + Stop (deduped for already-surfaced, catches mid-turn) + stop_hook_active loop guard
   await agy1.callTool("inbox_send", {
     to: "claude-api",
     subject: "Claude hook",
@@ -340,6 +363,21 @@ try {
   assert.equal(claudeHook.data.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
   assert.ok(claudeHook.data.hookSpecificOutput?.additionalContext?.includes("CI is green"));
 
+  // Already surfaced by UserPromptSubmit -> Stop does NOT double-nag
+  const claudeStopNoDup = await runHookCmd(["--harness", "claude", "--event", "Stop"], {
+    hook_event_name: "Stop",
+    stop_hook_active: false,
+    cwd: process.cwd(),
+  });
+  assert.equal(claudeStopNoDup.code, 0);
+  assert.deepEqual(claudeStopNoDup.data, {});
+
+  // New message arriving mid-turn IS caught by Stop
+  await agy1.callTool("inbox_send", {
+    to: "claude-api",
+    subject: "Mid-turn ping",
+    body: "Deploy finished",
+  });
   const claudeStop = await runHookCmd(["--harness", "claude", "--event", "Stop"], {
     hook_event_name: "Stop",
     stop_hook_active: false,
@@ -347,6 +385,7 @@ try {
   });
   assert.equal(claudeStop.code, 0);
   assert.equal(claudeStop.data.decision, "block");
+  assert.ok(claudeStop.data.reason.includes("Deploy finished"));
 
   const claudeStopLoop = await runHookCmd(["--harness", "claude", "--event", "Stop"], {
     hook_event_name: "Stop",
@@ -1217,6 +1256,70 @@ try {
   } finally {
     rmSync(testHandoffHome, { recursive: true, force: true });
   }
+
+  // 17. Safe tmux idle-pane auto-wake detection & nudge
+  assert.equal(extractTmuxPaneId("dev:@781.%1155"), "%1155");
+  assert.equal(extractTmuxPaneId("garbage"), null);
+
+  const idleClaudePane = [
+    "Some prior output",
+    "────────────────────────────────────────────────────────────────────────",
+    "❯\u00a0",
+    "────────────────────────────────────────────────────────────────────────",
+    "  CTX 12% | Opus 5.5",
+  ].join("\n");
+  assert.equal(isPaneIdleForNudge(idleClaudePane), true);
+
+  const idleAgyPane = [
+    "Done.",
+    "───────────────────────────────────────────────────────────────────────────",
+    ">",
+    "───────────────────────────────────────────────────────────────────────────",
+    "CTX 4% | Gemini",
+  ].join("\n");
+  assert.equal(isPaneIdleForNudge(idleAgyPane), true);
+
+  const userTypingPane = [
+    "────────────────────────────────────────────────────────────────────────",
+    "❯ hey wait a sec",
+    "────────────────────────────────────────────────────────────────────────",
+  ].join("\n");
+  assert.equal(isPaneIdleForNudge(userTypingPane), false);
+
+  const busyPane = [
+    "────────────────────────────────────────────────────────────────────────",
+    "❯ ",
+    "────────────────────────────────────────────────────────────────────────",
+    "  Working… (esc to interrupt)",
+  ].join("\n");
+  assert.equal(isPaneIdleForNudge(busyPane), false);
+
+  const modalPane = [
+    "Question 1/1: Which option?",
+    "> 1. Option A",
+    "Enter to select · Esc to cancel",
+  ].join("\n");
+  assert.equal(isPaneIdleForNudge(modalPane), false);
+
+  const tmuxCalls = [];
+  const mockRunner = (cmd, args) => {
+    tmuxCalls.push([cmd, ...args]);
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n" };
+    if (args[0] === "capture-pane") return { status: 0, stdout: idleClaudePane };
+    return { status: 0, stdout: "" };
+  };
+  const nudgeOk = nudgeIdleTmuxPane("dev:@781.%1155", "Check x-harness inbox", { runner: mockRunner });
+  assert.equal(nudgeOk.nudged, true);
+  assert.equal(nudgeOk.reason, "tmux_nudged");
+  assert.deepEqual(tmuxCalls[2], ["tmux", "send-keys", "-t", "%1155", "-l", "Check x-harness inbox"]);
+  assert.deepEqual(tmuxCalls[3], ["tmux", "send-keys", "-t", "%1155", "Enter"]);
+
+  const copyModeSkip = nudgeIdleTmuxPane("dev:@781.%1155", "Check x-harness inbox", {
+    runner: (_cmd, args) =>
+      args[0] === "display-message" ? { status: 0, stdout: "1\n" } : { status: 0, stdout: idleClaudePane },
+  });
+  assert.equal(copyModeSkip.nudged, false);
+  assert.equal(copyModeSkip.reason, "pane_in_mode");
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {

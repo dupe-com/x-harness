@@ -65,7 +65,10 @@ export function detectGitContext(cwd) {
 export function detectTmuxTarget() {
   if (!process.env.TMUX) return null;
   try {
-    const res = spawnSync("tmux", ["display-message", "-p", "#{session_name}:#{window_id}.#{pane_id}"], {
+    const args = ["display-message"];
+    if (process.env.TMUX_PANE) args.push("-t", process.env.TMUX_PANE);
+    args.push("-p", "#{session_name}:#{window_id}.#{pane_id}");
+    const res = spawnSync("tmux", args, {
       encoding: "utf8",
       timeout: 800,
     });
@@ -74,6 +77,94 @@ export function detectTmuxTarget() {
     // tmux unavailable
   }
   return null;
+}
+
+export function extractTmuxPaneId(tmuxTarget) {
+  if (!tmuxTarget || typeof tmuxTarget !== "string") return null;
+  const m = /(%\d+)$/.exec(tmuxTarget.trim());
+  return m ? m[1] : null;
+}
+
+const BUSY_OR_MODAL_RE =
+  /esc to interrupt|esc to cancel|enter to select|do you want to proceed|allow once|question \d+\/\d+/i;
+const DIVIDER_RE = /^[─━-]{10,}$/;
+const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
+
+/**
+ * Determine from `tmux capture-pane -p` text whether an agent TUI pane is sitting
+ * idle at an empty input prompt (safe to nudge) vs. busy, in a modal dialog, or
+ * has user-typed text in the input box.
+ */
+export function isPaneIdleForNudge(capturedText) {
+  if (!capturedText || typeof capturedText !== "string") return false;
+  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
+  const tail = lines.slice(-18);
+  const tailJoined = tail.join("\n");
+  if (BUSY_OR_MODAL_RE.test(tailJoined)) return false;
+
+  // 1. Framed TUI input box (Claude Code `❯`, Antigravity `>`, Codex `›` between horizontal rules)
+  for (let i = tail.length - 1; i >= 1; i--) {
+    if (DIVIDER_RE.test(tail[i - 1]) && EMPTY_PROMPT_RE.test(tail[i])) {
+      // Ensure the line immediately after (if present) isn't continuation text typed by the user
+      const next = tail[i + 1] ?? "";
+      if (!next || DIVIDER_RE.test(next)) return true;
+      return false;
+    }
+  }
+
+  // 2. Plain/unframed bottom prompt line (e.g. minimalist CLI prompt at the very end)
+  const nonEmpty = tail.filter((l) => l.length > 0);
+  const last = nonEmpty[nonEmpty.length - 1] ?? "";
+  return EMPTY_PROMPT_RE.test(last);
+}
+
+/**
+ * Safely wake an idle recipient pane in tmux by sending a literal wake prompt
+ * only when the pane is not in copy-mode and is sitting at an empty idle prompt.
+ */
+export function nudgeIdleTmuxPane(
+  tmuxTarget,
+  nudgeText = "Check x-harness inbox",
+  { runner = spawnSync } = {}
+) {
+  const paneId = extractTmuxPaneId(tmuxTarget);
+  if (!paneId) return { nudged: false, reason: "invalid_target" };
+
+  try {
+    const modeRes = runner("tmux", ["display-message", "-t", paneId, "-p", "#{pane_in_mode}"], {
+      encoding: "utf8",
+      timeout: 800,
+    });
+    if (modeRes.status !== 0) return { nudged: false, reason: "tmux_unavailable" };
+    if (String(modeRes.stdout || "").trim() === "1") {
+      return { nudged: false, reason: "pane_in_mode" };
+    }
+
+    const capRes = runner("tmux", ["capture-pane", "-p", "-t", paneId, "-S", "-20"], {
+      encoding: "utf8",
+      timeout: 800,
+    });
+    if (capRes.status !== 0) return { nudged: false, reason: "capture_failed" };
+    if (!isPaneIdleForNudge(capRes.stdout || "")) {
+      return { nudged: false, reason: "busy_or_active" };
+    }
+
+    const sendText = runner("tmux", ["send-keys", "-t", paneId, "-l", nudgeText], {
+      encoding: "utf8",
+      timeout: 800,
+    });
+    if (sendText.status !== 0) return { nudged: false, reason: "send_failed" };
+
+    const sendEnter = runner("tmux", ["send-keys", "-t", paneId, "Enter"], {
+      encoding: "utf8",
+      timeout: 800,
+    });
+    if (sendEnter.status !== 0) return { nudged: false, reason: "enter_failed" };
+
+    return { nudged: true, reason: "tmux_nudged", pane_id: paneId };
+  } catch {
+    return { nudged: false, reason: "tmux_error" };
+  }
 }
 
 function findWorktreeMarker(cwd) {

@@ -78,7 +78,7 @@ const TOOLS = [
   {
     name: "inbox_send",
     description:
-      "Send a message to another agent session by handle (or '*' to broadcast to all online agents). Set wait_for_reply_seconds to send AND wait for a reply on the same thread in a single call.",
+      "Send a message to another agent session by handle (or '*' to broadcast to all online agents). Automatically wakes an idle recipient pane in tmux (or an active `watch` task) when safe. Set wait_for_reply_seconds (e.g. 60-90) when asking a question and waiting for a reply in one call.",
     inputSchema: {
       type: "object",
       properties: {
@@ -107,6 +107,11 @@ const TOOLS = [
           type: "number",
           description:
             "Optional: block up to N seconds (max 110) waiting for a reply on this thread before returning.",
+        },
+        wake: {
+          type: "boolean",
+          description:
+            "Optional: auto-wake an idle recipient tmux pane if safe (default true).",
         },
       },
       required: ["to", "body"],
@@ -442,6 +447,7 @@ export async function startMcpServer() {
             args.wait_for_reply_seconds !== undefined
               ? Number(args.wait_for_reply_seconds)
               : undefined,
+          wake: args.wake !== undefined ? Boolean(args.wake) : true,
         });
       case "inbox_check": {
         const messages = session.fetchMessages({

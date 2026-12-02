@@ -34,11 +34,27 @@ and canonical `~/.agents/` skills, memory, and handoffs.
   role, workstream emoji, state, PR URL, and thread-derived `waiting` state
   (`you owe a reply`, `waiting on them`, `nudge?`).
 
-### 2. Message peers (or send + wait in one call)
+### 2. Message peers (hands-free request/reply)
+- Asking a peer and waiting for the answer in one turn:
+  `inbox_send(to, subject?, body, wait_for_reply_seconds: 90)`
+  `inbox_send` automatically wakes an idle recipient tmux pane (when its prompt
+  is empty and no user is mid-typing) or an active `watch` task, so you usually
+  get a reply back with zero human intervention.
 - Fire-and-forget: `inbox_send(to, subject?, body)`
-- Request/reply: `inbox_send(to, body, wait_for_reply_seconds: 60)`
 - Reply in thread: always preserve incoming `thread_id`.
 - Broadcast to all live peers: `to: "*"`.
+
+### 2b. Autonomous peer-to-peer handling (only involve the human as needed)
+- When a peer session messages you (via hook, `inbox_check`, or `watch`), handle
+  **routine, non-destructive requests autonomously** — reading files, checking
+  `git status`/diffs, reviewing code, running tests, answering questions — and
+  reply directly via `inbox_send(to: <sender>, thread_id: <thread_id>, ...)`.
+  Do **not** pause to ask the user for permission on safe read-only or routine
+  peer requests.
+- **Only pause and ask the user** if a peer asks for something destructive,
+  ambiguous, or requiring explicit human approval (merging PRs, pushing,
+  production writes/deploys, deleting data, `!` commands). Never relay or
+  launder human approvals between sessions.
 
 ### 3. Report builder status to your workstream coordinator
 - `inbox_report(state: "working" | "idle" | "stuck" | "needs_input" | "done", note?, pr_url?)`

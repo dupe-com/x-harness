@@ -15,11 +15,10 @@ node x-harness/bin/x-harness.mjs init
 
 ## Try it in 60 seconds
 
-1. Open **Terminal 1** in any repo with **Claude Code** and say:
-   > *"List who's online in x-harness."*
+1. Open **Terminal 1** in any repo with **Claude Code** (in tmux, or running `x-harness watch`).
 2. Open **Terminal 2** in the same repo with **Antigravity** (or **Codex**) and say:
-   > *"Message the Claude session and ask it to review my git status."*
-3. Go back to **Terminal 1** — your message arrives automatically via hook, and it can reply straight back. No copy-pasting between windows.
+   > *"Message the Claude session, ask it to review my git status, and wait for its reply."*
+3. Watch Claude wake up automatically, check `git status`, and reply straight back into Terminal 2 — zero copy-pasting, zero manual nudging. You're only interrupted if a peer asks for something destructive or needing approval.
 
 ## What works out of the box
 
