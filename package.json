@@ -22,7 +22,6 @@
     "plugin.json",
     "mcp_config.json",
     ".claude-plugin",
-    ".mcp.json",
     "README.md",
     "LICENSE"
   ],

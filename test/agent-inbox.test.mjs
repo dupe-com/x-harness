@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { installSkills, uninstallSkills } from "../src/cli.mjs";
+import { installCliShim, installSkills, uninstallCliShim, uninstallSkills } from "../src/cli.mjs";
 import { updateWorkstreamStatus } from "../src/coord.mjs";
 import { openDatabase } from "../src/db.mjs";
 import { buildLaunchPlan, buildWindowTitle } from "../src/launcher.mjs";
@@ -442,6 +442,17 @@ try {
     assert.equal(existsSync(claudeLink), false);
     assert.equal(existsSync(codexLink), false);
     assert.equal(existsSync(canonicalSkill), false);
+
+    // 8c. CLI shim in ~/.local/bin/x-harness
+    mkdirSync(join(testHomeStd, ".local", "bin"), { recursive: true });
+    const shim1 = installCliShim({ home: testHomeStd, binPath: BIN });
+    assert.equal(shim1.status, "linked");
+    assert.equal(realpathSync(shim1.dest), realpathSync(BIN));
+    const shim2 = installCliShim({ home: testHomeStd, binPath: BIN });
+    assert.equal(shim2.status, "already_linked");
+    const shimRemoved = uninstallCliShim({ home: testHomeStd, binPath: BIN });
+    assert.ok(shimRemoved);
+    assert.equal(existsSync(shim1.dest), false);
 
     // 8b. Dotfiles-symlinked home
     const dotAgents = join(testHomeDot, "dotfiles", "dot-agents", "skills");

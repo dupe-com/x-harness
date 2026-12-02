@@ -8,12 +8,10 @@ Requires **Node >= 22.5** or **Bun >= 1.1**.
 
 ```bash
 git clone https://github.com/dupe-com/x-harness.git
-cd x-harness
-npm link           # optional: puts `x-harness` on your PATH
-x-harness init     # wires MCP, hooks, and skills for every harness you have installed
+node x-harness/bin/x-harness.mjs init
 ```
 
-*(Without `npm link`, run `node ./bin/x-harness.mjs init`.)*
+`init` wires MCP, hooks, and skills for every harness you have installed, and symlinks `x-harness` into `~/.local/bin` when present (otherwise run `npm link` inside `x-harness`).
 
 ## Try it in 60 seconds
 

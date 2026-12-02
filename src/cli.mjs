@@ -1007,6 +1007,72 @@ export function uninstallSkills({ home = homedir(), skillsRoot = SKILLS_ROOT } =
   return removed;
 }
 
+export function installCliShim({ home = homedir(), binPath = BIN_PATH, pathEnv = process.env.PATH || "" } = {}) {
+  const localBin = join(home, ".local", "bin");
+  const inPath = pathEnv.split(":").some((p) => p && normalizePath(p) === normalizePath(localBin));
+  if (!existsSync(localBin) && !inPath) {
+    return { status: "skipped_no_dir", dest: join(localBin, "x-harness"), target: binPath };
+  }
+  mkdirSync(localBin, { recursive: true });
+  const dest = join(localBin, "x-harness");
+  const binReal = normalizePath(binPath);
+
+  let stat = null;
+  try {
+    stat = lstatSync(dest);
+  } catch {
+    stat = null;
+  }
+
+  if (stat) {
+    if (stat.isSymbolicLink()) {
+      try {
+        if (realpathSync(dest) === binReal) {
+          return { status: "already_linked", dest, target: binPath };
+        }
+      } catch {
+        // Broken symlink
+      }
+      const existingTarget = readlinkSync(dest);
+      if (!existingTarget.includes("x-harness")) {
+        return { status: "skipped_conflict", dest, target: existingTarget };
+      }
+      unlinkSync(dest);
+    } else {
+      return { status: "skipped_conflict", dest, target: null };
+    }
+  }
+
+  try {
+    chmodSync(binPath, 0o755);
+  } catch {
+    // Ignore on non-POSIX or read-only
+  }
+  symlinkSync(binPath, dest);
+  return { status: "linked", dest, target: binPath };
+}
+
+export function uninstallCliShim({ home = homedir(), binPath = BIN_PATH } = {}) {
+  const dest = join(home, ".local", "bin", "x-harness");
+  let stat = null;
+  try {
+    stat = lstatSync(dest);
+  } catch {
+    return null;
+  }
+  if (!stat.isSymbolicLink()) return null;
+  const binReal = normalizePath(binPath);
+  let owned = false;
+  try {
+    owned = realpathSync(dest) === binReal;
+  } catch {
+    owned = readlinkSync(dest).includes("x-harness");
+  }
+  if (!owned) return null;
+  unlinkSync(dest);
+  return { dest };
+}
+
 export async function runInit(argv) {
   const flags = parseFlags(argv);
   const specs = getHarnessSpecs();
@@ -1045,6 +1111,13 @@ export async function runInit(argv) {
       } else {
         console.log(`[ok] skill copy (${r.harness}) -> ${r.dest}`);
       }
+    }
+  }
+
+  if (!flags["no-bin"]) {
+    const shim = installCliShim();
+    if (shim.status === "linked" || shim.status === "already_linked") {
+      console.log(`[ok] cli -> ${shim.dest} -> ${shim.target}`);
     }
   }
 
@@ -1515,6 +1588,10 @@ export async function runUninstall(argv) {
     for (const r of uninstallSkills()) {
       console.log(`[removed] skill ${r.kind} (${r.dest})`);
     }
+  }
+  const removedShim = uninstallCliShim();
+  if (removedShim) {
+    console.log(`[removed] cli symlink (${removedShim.dest})`);
   }
   if (flags.purge) {
     const dbPath = resolveDbPath();
