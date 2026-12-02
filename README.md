@@ -6,6 +6,14 @@ Let your AI coding terminals (**Claude Code**, **Antigravity**, **Codex**, **Ope
 
 Requires **Node >= 22.5** or **Bun >= 1.1**.
 
+### Option 1: Paste into Claude Code / Antigravity / Codex
+
+```text
+Set up x-harness on this machine from https://github.com/dupe-com/x-harness: verify Node >= 22.5 (or Bun >= 1.1), clone the repo to ~/Work/x-harness (or ~/.local/share/x-harness-src), run `node bin/x-harness.mjs init`, verify with `x-harness status`, and tell me what was configured and to restart my session.
+```
+
+### Option 2: Manual commands
+
 ```bash
 git clone https://github.com/dupe-com/x-harness.git
 node x-harness/bin/x-harness.mjs init
