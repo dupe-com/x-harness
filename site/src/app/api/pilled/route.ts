@@ -56,9 +56,12 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid request." }, { status: 400 });
   }
 
-  // Bots: a filled honeypot or a form sent seconds after loading gets a fake success.
+  // Possible bots are flagged and kept in a separate folder, never dropped: browser autofill can
+  // fill a hidden field, so a trap hit alone doesn't prove the sender isn't a person.
   const elapsed = typeof body.elapsedMs === "number" ? body.elapsedMs : 0;
-  if (text(body.website) || elapsed < MIN_FILL_MS) return NextResponse.json({ ok: true });
+  const suspect: string[] = [];
+  if (text(body.hp)) suspect.push("honeypot");
+  if (elapsed < MIN_FILL_MS) suspect.push(`fast:${elapsed}ms`);
 
   const key = visitorKey(req);
   if (await overLimit(key)) {
@@ -93,11 +96,16 @@ export async function POST(req: Request) {
     dayOne: text(body.dayOne),
     pilot: text(body.pilot, 50),
     comments: text(body.comments),
+    suspect,
+    honeypotValue: text(body.hp, 300),
+    elapsedMs: elapsed,
   };
 
   const id = `${response.submittedAt.replace(/[:.]/g, "-")}-${crypto.randomUUID().slice(0, 8)}`;
+  const folder = suspect.length ? "suspect" : "responses";
+  if (suspect.length) console.warn("pilled: flagged as possible bot", suspect.join(","));
   try {
-    await put(`responses/${id}.json`, JSON.stringify(response, null, 2), {
+    await put(`${folder}/${id}.json`, JSON.stringify(response, null, 2), {
       access: "private",
       contentType: "application/json",
       addRandomSuffix: false,

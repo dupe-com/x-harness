@@ -88,7 +88,7 @@ export function PilledForm() {
       name: one("name"),
       email: one("email"),
       xHandle: one("xHandle"),
-      website: one("website"),
+      hp: one("hp_k3"),
       elapsedMs: Date.now() - loadedAt.current,
       harnesses: fd.getAll("harnesses").map(String),
       harnessOther: one("harnessOther"),
@@ -150,8 +150,8 @@ export function PilledForm() {
         </Field>
         <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", width: 1, height: 1, overflow: "hidden" }}>
           <label>
-            Company website
-            <input name="website" type="text" tabIndex={-1} autoComplete="off" />
+            Leave this blank
+            <input name="hp_k3" type="text" tabIndex={-1} autoComplete="one-time-code" data-1p-ignore data-lpignore="true" />
           </label>
         </div>
       </Section>
