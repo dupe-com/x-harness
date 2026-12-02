@@ -43,7 +43,8 @@ import {
   STUCK_AFTER_MS,
 } from "../src/orch-gate.mjs";
 import { diffPrSnapshot, normalizePrSnapshot, pollTrackedPrs } from "../src/pr-watch.mjs";
-import { formatStatusLine } from "../src/statusline.mjs";
+import { BRIEF_VERSION, formatSitrepStatusLines, sanitizeBriefLines, splitBriefParts } from "../src/sitrep.mjs";
+import { formatStatusLine, saveRateLimits } from "../src/statusline.mjs";
 import { guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import {
   extractTmuxPaneId,
@@ -1374,6 +1375,75 @@ try {
     assert.equal(resForce[0].status, "installed");
   } finally {
     rmSync(testSlHome, { recursive: true, force: true });
+  }
+
+  // 19. Sitrep brief sanitization/rendering & statusline rate-limits merge
+  const sanitized = sanitizeBriefLines(
+    [
+      "ASK: Migrate affiliate redirect logic (34 chars)",
+      "DONE: Updated router and unit tests [31 chars]",
+      "NOW: Running full CI suite",
+      "NEXT: Request review on PR #4366",
+    ].join("\n")
+  );
+  assert.equal(sanitized.length, 4);
+  assert.equal(sanitized[0], "ASK: Migrate affiliate redirect logic");
+  assert.equal(sanitized[1], "DONE: Updated router and unit tests");
+  assert.equal(sanitized[3], "NEXT: Request review on PR #4366");
+  const { ask, statusLines } = splitBriefParts({ lines: sanitized });
+  assert.equal(ask, "Migrate affiliate redirect logic");
+  assert.equal(statusLines.length, 3);
+
+  const testSitrepHome = join(tmpdir(), `x-harness-sitrep-${process.pid}`);
+  try {
+    // Rate-limit merge preserves newer reset window and higher usage within same window
+    const r1 = saveRateLimits({ five_hour: { used_percentage: 22, resets_at: 1000 } }, testSitrepHome);
+    assert.equal(r1.five_hour.used_percentage, 22);
+    const r2 = saveRateLimits({ five_hour: { used_percentage: 10, resets_at: 1000 } }, testSitrepHome);
+    assert.equal(r2.five_hour.used_percentage, 22); // older/lower reading never overwrites
+    const r3 = saveRateLimits(
+      { five_hour: { used_percentage: 45, resets_at: 1000 }, seven_day: { used_percentage: 62, resets_at: 5000 } },
+      testSitrepHome
+    );
+    assert.equal(r3.five_hour.used_percentage, 45);
+    assert.equal(r3.seven_day.used_percentage, 62);
+
+    // Cached sitrep brief renders into statusline when includeSitrep is true
+    const briefDir = join(testSitrepHome, ".cache", "sitrep", "briefs");
+    mkdirSync(briefDir, { recursive: true });
+    writeFileSync(
+      join(briefDir, "sess-sitrep-1.json"),
+      JSON.stringify({ v: BRIEF_VERSION, lines: sanitized, src_mtime: 0, generated_at: Date.now() / 1000 })
+    );
+    const slWithSitrep = formatStatusLine(
+      {
+        cwd: "/Users/dev/Work/my-app",
+        session_id: "sess-sitrep-1",
+        model: { display_name: "Opus 4.8" },
+        context_window: { used_percentage: 12, total_input_tokens: 18000 },
+        rate_limits: { five_hour: { used_percentage: 45, resets_at: 1000 }, seven_day: { used_percentage: 62, resets_at: 5000 } },
+      },
+      {
+        home: testSitrepHome,
+        gitInfo: { branch: "main", repoRoot: "/Users/dev/Work/my-app" },
+        prBadge: null,
+        pinnedNote: null,
+        includeSitrep: true,
+      }
+    );
+    assert.ok(slWithSitrep.includes("5h:45%"));
+    assert.ok(slWithSitrep.includes("7d:62%"));
+    assert.ok(slWithSitrep.includes("❯ Migrate affiliate redirect logic"));
+    assert.ok(slWithSitrep.includes("NEXT"));
+    assert.ok(slWithSitrep.includes("Request review on PR #4366"));
+
+    const directSitrep = formatSitrepStatusLines(
+      { cwd: "/Users/dev/Work/my-app", session_id: "sess-sitrep-1" },
+      { home: testSitrepHome, refresh: false }
+    );
+    assert.equal(directSitrep.length, 2);
+  } finally {
+    rmSync(testSitrepHome, { recursive: true, force: true });
   }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);

@@ -49,6 +49,7 @@ import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mj
 import { buildLaunchPlan, executeLaunch } from "./launcher.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
+import { runSitrepCli } from "./sitrep.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -1191,8 +1192,15 @@ export async function runStatusLine(argv) {
     // Fail-open
   }
 
-  const out = formatStatusLine(payload, { unreadCount });
+  const includeSitrep = Boolean(flags.brief || process.env.X_HARNESS_SITREP === "1");
+  const out = formatStatusLine(payload, { unreadCount, includeSitrep, binPath: BIN_PATH });
   if (out) process.stdout.write(out);
+}
+
+export async function runSitrep(argv) {
+  const flags = parseFlags(argv);
+  const sub = flags._[0] || "list";
+  runSitrepCli(sub, flags, { binPath: BIN_PATH });
 }
 
 export async function runInit(argv) {

@@ -10,9 +10,10 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { formatSitrepStatusLines } from "./sitrep.mjs";
 
 const RESET = "\x1b[0m";
 const DIM = "\x1b[2m";
@@ -166,9 +167,81 @@ function readPinnedNote(noteDir, home) {
   }
 }
 
+export function saveRateLimits(rateLimits, home = homedir()) {
+  if (!rateLimits || typeof rateLimits !== "object") return null;
+  const cfg = process.env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+  const file = join(cfg, "rate-limits.json");
+  let oldLimits = {};
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (parsed && typeof parsed.rate_limits === "object") {
+        oldLimits = parsed.rate_limits;
+      }
+    } catch {
+      // ignore corrupt file
+    }
+  }
+  const merged = {};
+  const keys = new Set([...Object.keys(oldLimits), ...Object.keys(rateLimits)]);
+  for (const k of keys) {
+    const o = oldLimits[k];
+    const n = rateLimits[k];
+    const candidates = [o, n].filter((v) => v && typeof v === "object");
+    if (!candidates.length) {
+      merged[k] = n;
+    } else if (candidates.length === 1) {
+      merged[k] = candidates[0];
+    } else {
+      const oReset = Number(o.resets_at || 0);
+      const nReset = Number(n.resets_at || 0);
+      const oPct = Number(o.used_percentage || 0);
+      const nPct = Number(n.used_percentage || 0);
+      merged[k] = nReset > oReset || (nReset === oReset && nPct >= oPct) ? n : o;
+    }
+  }
+  const out = { saved_at: Math.floor(Date.now() / 1000), rate_limits: merged };
+  try {
+    mkdirSync(cfg, { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(out)}\n`, "utf8");
+    renameSync(tmp, file);
+  } catch {
+    // non-fatal
+  }
+  return merged;
+}
+
+function formatRateLimitBadge(rateLimits) {
+  if (!rateLimits || typeof rateLimits !== "object") return null;
+  const parts = [];
+  const five = rateLimits.five_hour?.used_percentage;
+  if (five !== undefined && five !== null && !Number.isNaN(Number(five))) {
+    const pct = Math.round(Number(five));
+    const color = pct >= 85 ? RED_BOLD : pct >= 60 ? YELLOW_BOLD : DIM;
+    parts.push(`${color}5h:${pct}%${RESET}`);
+  }
+  const seven = rateLimits.seven_day?.used_percentage;
+  if (seven !== undefined && seven !== null && !Number.isNaN(Number(seven)) && Number(seven) >= 50) {
+    const pct = Math.round(Number(seven));
+    const color = pct >= 85 ? RED_BOLD : YELLOW_BOLD;
+    parts.push(`${color}7d:${pct}%${RESET}`);
+  }
+  return parts.length ? parts.join(" ") : null;
+}
+
 export function formatStatusLine(
   payload = {},
-  { home = homedir(), gitInfo = null, prBadge = undefined, pinnedNote = undefined, unreadCount = 0 } = {}
+  {
+    home = homedir(),
+    gitInfo = null,
+    prBadge = undefined,
+    pinnedNote = undefined,
+    unreadCount = 0,
+    persistRateLimits = true,
+    includeSitrep = false,
+    binPath = null,
+  } = {}
 ) {
   const cwd = String(
     payload.cwd ||
@@ -207,6 +280,12 @@ export function formatStatusLine(
           ? YELLOW_BOLD
           : CYAN_BOLD;
     line1.push(`${color}CTX ${usedInt}% · ${tokensStr}${RESET}`);
+  }
+
+  if (payload.rate_limits && typeof payload.rate_limits === "object") {
+    const limits = persistRateLimits ? saveRateLimits(payload.rate_limits, home) : payload.rate_limits;
+    const rlBadge = formatRateLimitBadge(limits || payload.rate_limits);
+    if (rlBadge) line1.push(rlBadge);
   }
 
   if (model) {
@@ -265,6 +344,12 @@ export function formatStatusLine(
   const note = pinnedNote !== undefined ? pinnedNote : readPinnedNote(git.repoRoot || cwd, home);
   if (note) {
     rows.push(`${NOTE_BADGE} 📌 ${note} ${RESET}`);
+  }
+
+  // --- Lines 4-5 (optional): Sitrep AI brief ---
+  if (includeSitrep) {
+    const sitrepRows = formatSitrepStatusLines(payload, { home, binPath });
+    for (const r of sitrepRows) rows.push(r);
   }
 
   return rows.join("\n");
