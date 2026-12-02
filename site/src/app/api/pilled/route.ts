@@ -22,9 +22,9 @@ function visitorKey(req: Request): string {
     .slice(0, 32);
 }
 
-async function overLimit(key: string): Promise<boolean> {
+async function overLimit(bucket: string): Promise<boolean> {
   try {
-    const { blobs } = await listBlobs({ prefix: `ratelimit/${key}/`, limit: 100 });
+    const { blobs } = await listBlobs({ prefix: `${bucket}/`, limit: 100 });
     const since = Date.now() - DAY_MS;
     const stale = blobs.filter((b) => b.uploadedAt.getTime() <= since).map((b) => b.pathname);
     if (stale.length) await del(stale).catch(() => {});
@@ -64,7 +64,9 @@ export async function POST(req: Request) {
   if (elapsed < MIN_FILL_MS) suspect.push(`fast:${elapsed}ms`);
 
   const key = visitorKey(req);
-  if (await overLimit(key)) {
+  // Flagged answers get their own quota so they never use up a real visitor's allowance.
+  const bucket = `${suspect.length ? "ratelimit-suspect" : "ratelimit"}/${key}`;
+  if (await overLimit(bucket)) {
     return NextResponse.json(
       { error: "Thanks, we already have a few answers from you today. Please try again tomorrow." },
       { status: 429 },
@@ -115,7 +117,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Couldn't save that. Please try again in a minute." }, { status: 500 });
   }
 
-  await put(`ratelimit/${key}/${Date.now()}.txt`, "1", {
+  await put(`${bucket}/${Date.now()}.txt`, "1", {
     access: "private",
     contentType: "text/plain",
     addRandomSuffix: true,
