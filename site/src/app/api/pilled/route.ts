@@ -22,9 +22,9 @@ function visitorKey(req: Request): string {
     .slice(0, 32);
 }
 
-async function overLimit(key: string): Promise<boolean> {
+async function overLimit(bucket: string): Promise<boolean> {
   try {
-    const { blobs } = await listBlobs({ prefix: `ratelimit/${key}/`, limit: 100 });
+    const { blobs } = await listBlobs({ prefix: `${bucket}/`, limit: 100 });
     const since = Date.now() - DAY_MS;
     const stale = blobs.filter((b) => b.uploadedAt.getTime() <= since).map((b) => b.pathname);
     if (stale.length) await del(stale).catch(() => {});
@@ -48,20 +48,31 @@ function list(v: unknown): string[] {
     .slice(0, MAX_LIST);
 }
 
+// One JSON line per request so outcomes show up in Vercel's logs. No names, emails or answers.
+function log(outcome: string, extra: Record<string, unknown> = {}) {
+  console.log(JSON.stringify({ event: "pilled.submit", outcome, ...extra }));
+}
+
 export async function POST(req: Request) {
   let body: Record<string, unknown>;
   try {
     body = await req.json();
   } catch {
+    log("bad_json");
     return NextResponse.json({ error: "Invalid request." }, { status: 400 });
   }
 
-  // Bots: a filled honeypot or a form sent seconds after loading gets a fake success.
+  // Very fast sends are flagged and kept in a separate folder, never dropped.
   const elapsed = typeof body.elapsedMs === "number" ? body.elapsedMs : 0;
-  if (text(body.website) || elapsed < MIN_FILL_MS) return NextResponse.json({ ok: true });
+  const suspect: string[] = [];
+  if (elapsed < MIN_FILL_MS) suspect.push(`fast:${elapsed}ms`);
 
   const key = visitorKey(req);
-  if (await overLimit(key)) {
+  const visitor = key.slice(0, 8);
+  // Flagged answers get their own quota so they never use up a real visitor's allowance.
+  const bucket = `${suspect.length ? "ratelimit-suspect" : "ratelimit"}/${key}`;
+  if (await overLimit(bucket)) {
+    log("rate_limited", { visitor, flagged: suspect.length > 0 });
     return NextResponse.json(
       { error: "Thanks, we already have a few answers from you today. Please try again tomorrow." },
       { status: 429 },
@@ -70,8 +81,14 @@ export async function POST(req: Request) {
 
   const name = text(body.name, 200);
   const email = text(body.email, 320);
-  if (!name) return NextResponse.json({ error: "Please add your name." }, { status: 400 });
-  if (!EMAIL.test(email)) return NextResponse.json({ error: "Please add a valid email." }, { status: 400 });
+  if (!name) {
+    log("missing_name", { visitor });
+    return NextResponse.json({ error: "Please add your name." }, { status: 400 });
+  }
+  if (!EMAIL.test(email)) {
+    log("bad_email", { visitor });
+    return NextResponse.json({ error: "Please add a valid email." }, { status: 400 });
+  }
 
   const response = {
     submittedAt: new Date().toISOString(),
@@ -93,25 +110,32 @@ export async function POST(req: Request) {
     dayOne: text(body.dayOne),
     pilot: text(body.pilot, 50),
     comments: text(body.comments),
+    suspect,
+    elapsedMs: elapsed,
   };
 
   const id = `${response.submittedAt.replace(/[:.]/g, "-")}-${crypto.randomUUID().slice(0, 8)}`;
+  const folder = suspect.length ? "suspect" : "responses";
   try {
-    await put(`responses/${id}.json`, JSON.stringify(response, null, 2), {
+    await put(`${folder}/${id}.json`, JSON.stringify(response, null, 2), {
       access: "private",
       contentType: "application/json",
       addRandomSuffix: false,
     });
   } catch (err) {
-    console.error("pilled: blob write failed", err);
+    log("save_failed", { visitor, error: err instanceof Error ? err.message : String(err) });
     return NextResponse.json({ error: "Couldn't save that. Please try again in a minute." }, { status: 500 });
   }
 
-  await put(`ratelimit/${key}/${Date.now()}.txt`, "1", {
+  await put(`${bucket}/${Date.now()}.txt`, "1", {
     access: "private",
     contentType: "text/plain",
     addRandomSuffix: true,
   }).catch((err) => console.error("pilled: rate-limit marker failed", err));
 
+  const answered = Object.entries(response).filter(
+    ([k, v]) => !["submittedAt", "name", "email", "suspect", "elapsedMs"].includes(k) && (Array.isArray(v) ? v.length : v),
+  ).length;
+  log(suspect.length ? "saved_flagged" : "saved", { visitor, id, folder, elapsedMs: elapsed, answered, suspect });
   return NextResponse.json({ ok: true });
 }

@@ -1,5 +1,6 @@
 "use client";
 
+import { track } from "@vercel/analytics";
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 
 const HARNESSES = ["Claude Code", "Codex", "Antigravity (agy)", "Cursor", "OpenCode", "Gemini CLI", "Aider", "GitHub Copilot"];
@@ -77,6 +78,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 export function PilledForm() {
   const [state, setState] = useState<State>({ status: "idle" });
   const loadedAt = useRef(Date.now());
+  const started = useRef(false);
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -88,7 +90,6 @@ export function PilledForm() {
       name: one("name"),
       email: one("email"),
       xHandle: one("xHandle"),
-      website: one("website"),
       elapsedMs: Date.now() - loadedAt.current,
       harnesses: fd.getAll("harnesses").map(String),
       harnessOther: one("harnessOther"),
@@ -107,6 +108,7 @@ export function PilledForm() {
       comments: one("comments"),
     };
     setState({ status: "sending" });
+    track("pilled_submit_click", { seconds: Math.round(payload.elapsedMs / 1000) });
     try {
       const res = await fetch("/api/pilled", {
         method: "POST",
@@ -114,12 +116,25 @@ export function PilledForm() {
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "Something went wrong. Please try again.");
+      if (!res.ok) {
+        track("pilled_submit_error", { status: res.status });
+        setState({ status: "error", message: data.error || "Something went wrong. Please try again." });
+        return;
+      }
+      track("pilled_submit_saved");
       setState({ status: "done" });
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
-      setState({ status: "error", message: err instanceof Error ? err.message : "Something went wrong." });
+      track("pilled_submit_error", { status: "network" });
+      setState({ status: "error", message: "Couldn't reach the server. Check your connection and try again." });
+      console.error(err);
     }
+  }
+
+  function onFirstInput() {
+    if (started.current) return;
+    started.current = true;
+    track("pilled_started");
   }
 
   if (state.status === "done") {
@@ -135,7 +150,7 @@ export function PilledForm() {
   }
 
   return (
-    <form onSubmit={onSubmit} className="mt-6">
+    <form onSubmit={onSubmit} onInput={onFirstInput} onChange={onFirstInput} className="mt-6">
       <Section title="About you">
         <div className="grid gap-5 sm:grid-cols-2">
           <Field label={<>Name <span className="text-vermilion">*</span></>}>
@@ -148,12 +163,6 @@ export function PilledForm() {
         <Field label="X handle" hint="Optional">
           <input id="xHandle" name="xHandle" placeholder="@yourhandle" className={input} />
         </Field>
-        <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", width: 1, height: 1, overflow: "hidden" }}>
-          <label>
-            Company website
-            <input name="website" type="text" tabIndex={-1} autoComplete="off" />
-          </label>
-        </div>
       </Section>
 
       <Section title="How you work today">
