@@ -57,7 +57,16 @@ and canonical `~/.agents/` skills, memory, and handoffs.
   `PreToolUse` budget guard on both Claude Code and Antigravity) and put details
   in topic `.md` files in the same directory.
 
-### 5. Auto-wake while idle & lifecycle hooks
+### 5. Unified cross-harness handoffs
+- Run `x-harness handoff path --rotate` to rotate any prior `latest.md` and get
+  the canonical `~/.agents/handoffs/<slug>.<hash>/latest.md` path for this
+  worktree (pass `--name <session>` in shared folders like `branches/main`).
+- `SessionStart` hooks automatically pick up fresh handoffs (`< 60m`) once per
+  mtime across Antigravity, Claude Code, and Codex (checking `~/.agents/handoffs`
+  then `~/.claude/handoffs`, sharing `.picked-up` markers so double-injection
+  never occurs).
+
+### 6. Auto-wake while idle & lifecycle hooks
 - To wake an idle session automatically without human nudges, launch
   `x-harness watch --name <your-handle>` as a background shell task and end your
   turn. When a message arrives, `watch` prints the JSON and exits `0`.

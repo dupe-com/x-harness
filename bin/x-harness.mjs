@@ -75,7 +75,8 @@ Usage:
   x-harness launch [name] --harness <h> --role <r> Launch a builder/coordinator/orchestrator session (tmux or direct)
   x-harness pr-watch [--once|--interval <s>]       Route new GitHub PR CI/review/conflict feedback to owning builders
   x-harness memory [status|link|path] [--cwd <d>]  Manage repo-keyed cross-harness memory & Claude symlinks
-  x-harness handoff [status|path] [--cwd <d>]      Inspect canonical cross-harness handoffs
+  x-harness handoff [status|path [--rotate]] [--cwd <d>] [--name <n>]
+                                                   Inspect or rotate canonical cross-harness handoffs
   x-harness uninstall [--purge] [--keep-skill]     Remove MCP, hook & skill entries (and optionally state DB)`);
     break;
   default:

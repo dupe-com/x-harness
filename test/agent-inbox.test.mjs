@@ -9,6 +9,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,10 +21,15 @@ import { openDatabase } from "../src/db.mjs";
 import { buildLaunchPlan, buildWindowTitle } from "../src/launcher.mjs";
 import {
   claudeProjectSlug,
+  computeHandoffDirName,
+  consumeAndFormatHandoffContext,
   evaluateMemoryBudget,
+  findHandoffForCwd,
   formatMemorySessionContext,
+  isSharedHandoffDir,
   linkProjectMemory,
   MEMORY_MAX_LINES,
+  rotateHandoffPath,
 } from "../src/memory.mjs";
 import {
   DIGEST_MAX_LINES,
@@ -230,10 +236,11 @@ try {
   assert.equal(peerCheck.data.messages[0].body, "Preview deployed");
 
   // 7. Lifecycle hooks (`PreInvocation`, `Stop`, `UserPromptSubmit`, `PreToolUse`, `SessionStart`)
+  const EMPTY_HANDOFF_DIR = join(tmpdir(), `x-harness-empty-handoff-${process.pid}`);
   const runHookCmd = (args, stdinObj, extraEnv = {}) =>
     new Promise((resolveHook, rejectHook) => {
       const p = spawn(RUNTIME, [BIN, "hook", ...args], {
-        env: { ...process.env, X_HARNESS_DB: DB_PATH, ...extraEnv },
+        env: { ...process.env, X_HARNESS_DB: DB_PATH, X_HARNESS_HANDOFF_DIR: EMPTY_HANDOFF_DIR, ...extraEnv },
         stdio: ["pipe", "pipe", "pipe"],
       });
       let out = "";
@@ -243,14 +250,23 @@ try {
       p.stdout.on("data", (d) => (out += d));
       p.stderr.on("data", (d) => (err += d));
       p.on("error", rejectHook);
-      p.on("exit", (code) =>
+      p.on("exit", (code) => {
+        const trimmed = out.trim();
+        let data = null;
+        if (trimmed) {
+          try {
+            data = JSON.parse(trimmed);
+          } catch {
+            data = null;
+          }
+        }
         resolveHook({
           code,
-          raw: out.trim(),
+          raw: trimmed,
           stderr: err.trim(),
-          data: out.trim() ? JSON.parse(out.trim()) : null,
-        })
-      );
+          data,
+        });
+      });
       p.stdin.end(JSON.stringify(stdinObj));
     });
 
@@ -535,6 +551,28 @@ try {
     });
     assert.equal(otherOk.code, 0);
     assert.equal(otherOk.data.decision, "allow");
+
+    // 9b. Symlinked Claude memory directory migrates non-destructively (e.g. Syncthing ~/.claude-memory)
+    const testSymMemHome = join(tmpdir(), `x-harness-symmem-${process.pid}`);
+    try {
+      const extSyncDir = join(testSymMemHome, ".claude-memory", slug);
+      const symClaudeMemDir = join(testSymMemHome, ".claude", "projects", slug, "memory");
+      mkdirSync(extSyncDir, { recursive: true });
+      mkdirSync(dirname(symClaudeMemDir), { recursive: true });
+      writeFileSync(join(extSyncDir, "MEMORY.md"), "# Synced Index\n");
+      writeFileSync(join(extSyncDir, "synced-note.md"), "Keep safe\n");
+      symlinkSync(extSyncDir, symClaudeMemDir, "dir");
+
+      const symLinked = linkProjectMemory({ cwd: process.cwd(), home: testSymMemHome });
+      assert.equal(symLinked.status, "linked");
+      assert.equal(symLinked.migrated.length, 2);
+      assert.equal(realpathSync(symClaudeMemDir), realpathSync(symLinked.canonical_dir));
+      assert.equal(readFileSync(join(symLinked.canonical_dir, "synced-note.md"), "utf8"), "Keep safe\n");
+      // Original symlink target must remain intact (never deleted)
+      assert.equal(readFileSync(join(extSyncDir, "synced-note.md"), "utf8"), "Keep safe\n");
+    } finally {
+      rmSync(testSymMemHome, { recursive: true, force: true });
+    }
   } finally {
     rmSync(testMemHome, { recursive: true, force: true });
   }
@@ -1036,6 +1074,132 @@ try {
     }
   } finally {
     rmSync(mirrorDir, { recursive: true, force: true });
+  }
+
+  // 16. Unified cross-harness handoff pickup (~/.agents/handoffs + ~/.claude/handoffs compat)
+  const testHandoffHome = join(tmpdir(), `x-harness-handoff-${process.pid}`);
+  const testWorkDir = join(testHandoffHome, "repo-wt");
+  const testSharedRoot = join(testHandoffHome, "shared-repo");
+  const testSharedMain = join(testSharedRoot, "branches", "main");
+  mkdirSync(testWorkDir, { recursive: true });
+  mkdirSync(testSharedMain, { recursive: true });
+  try {
+    // Shared directory detection & naming guard
+    assert.equal(isSharedHandoffDir(testWorkDir), false);
+    assert.equal(isSharedHandoffDir(testSharedRoot), true);
+    assert.equal(isSharedHandoffDir(testSharedMain), true);
+    assert.equal(computeHandoffDirName(testSharedMain, null), null);
+    const namedDir = computeHandoffDirName(testSharedMain, "Frag Coord");
+    assert.ok(namedDir && namedDir.includes("@Frag-Coord."));
+
+    // rotateHandoffPath creates hashed dir, archives existing latest.md on second rotate
+    const h1 = rotateHandoffPath({ cwd: testWorkDir, home: testHandoffHome });
+    assert.equal(h1.ok, true);
+    assert.equal(h1.archived, null);
+    assert.ok(h1.path.endsWith("/latest.md"));
+    writeFileSync(h1.path, "# Old Handoff\n\n> Old summary\n\nDetails.\n");
+
+    const h2 = rotateHandoffPath({ cwd: testWorkDir, home: testHandoffHome });
+    assert.equal(h2.ok, true);
+    assert.ok(h2.archived && existsSync(h2.archived));
+    writeFileSync(
+      h2.path,
+      "# Ship Unified Handoff\n\n> Pickup hook ready; verify cross-harness SessionStart.\n\n## State\nAll good.\n"
+    );
+
+    // Compact/fork source skips pickup without consuming marker
+    const compactSkip = consumeAndFormatHandoffContext({
+      cwd: testWorkDir,
+      home: testHandoffHome,
+      sourceKind: "compact",
+    });
+    assert.equal(compactSkip, null);
+    assert.equal(findHandoffForCwd({ cwd: testWorkDir, home: testHandoffHome }).consumed, false);
+
+    // SessionStart hook for agy picks up fresh handoff with user_markdown banner, then marks consumed
+    const handoffRoot = join(testHandoffHome, ".agents", "handoffs");
+    const agyHandoff1 = await runHookCmd(
+      ["--harness", "agy", "--event", "SessionStart", "--no-memory"],
+      { hookEventName: "SessionStart", cwd: testWorkDir },
+      { X_HARNESS_HANDOFF_DIR: handoffRoot }
+    );
+    assert.equal(agyHandoff1.code, 0);
+    const agyHandoffStep = agyHandoff1.data.injectSteps?.[0]?.systemMessage;
+    assert.ok(agyHandoffStep?.systemMessage?.includes("Ship Unified Handoff"));
+    assert.ok(agyHandoffStep?.metadata?.user_markdown?.includes('Handoff loaded -- "Ship Unified Handoff"'));
+    assert.ok(agyHandoffStep?.metadata?.user_markdown?.includes("Pickup hook ready"));
+
+    // Second SessionStart does NOT re-inject (once-only .picked-up mtime marker)
+    const agyHandoff2 = await runHookCmd(
+      ["--harness", "agy", "--event", "SessionStart", "--no-memory"],
+      { hookEventName: "SessionStart", cwd: testWorkDir },
+      { X_HARNESS_HANDOFF_DIR: handoffRoot }
+    );
+    assert.equal(agyHandoff2.code, 0);
+    assert.deepEqual(agyHandoff2.data, {});
+
+    // Rewriting latest.md with a newer mtime re-arms pickup (test Claude Code SessionStart JSON shape)
+    writeFileSync(h2.path, "# Rearmed Handoff\n\n> Fresh write re-arms pickup.\n\nBody.\n");
+    const futureSec = Math.floor(Date.now() / 1000) + 5;
+    utimesSync(h2.path, futureSec, futureSec);
+    const claudeHandoff = await runHookCmd(
+      ["--harness", "claude", "--event", "SessionStart"],
+      { hook_event_name: "SessionStart", cwd: testWorkDir, source: "clear" },
+      { X_HARNESS_HANDOFF_DIR: handoffRoot }
+    );
+    assert.equal(claudeHandoff.code, 0);
+    assert.ok(claudeHandoff.data.systemMessage?.includes('Handoff loaded -- "Rearmed Handoff"'));
+    assert.ok(claudeHandoff.data.hookSpecificOutput?.additionalContext?.includes("Fresh write re-arms pickup."));
+
+    // Codex SessionStart prints plain text on fresh handoff
+    const futureSec2 = futureSec + 5;
+    writeFileSync(h2.path, "# Codex Pickup\n\n> Plain stdout delivery.\n");
+    utimesSync(h2.path, futureSec2, futureSec2);
+    const codexHandoff = await runHookCmd(
+      ["--harness", "codex", "--event", "session_start", "--no-memory"],
+      { cwd: testWorkDir },
+      { X_HARNESS_HANDOFF_DIR: handoffRoot }
+    );
+    assert.equal(codexHandoff.code, 0);
+    assert.ok(codexHandoff.raw.includes("Codex Pickup"));
+
+    // Stale handoff (> 60m old) offers without inlining body
+    const staleSec = Math.floor(Date.now() / 1000) - 7200;
+    writeFileSync(h2.path, "# Stale Task\n\n> Should only offer.\n\nSECRET_BODY_DO_NOT_INLINE\n");
+    utimesSync(h2.path, staleSec, staleSec);
+    const staleRes = consumeAndFormatHandoffContext({ cwd: testWorkDir, home: testHandoffHome });
+    assert.equal(staleRes.status, "stale");
+    assert.ok(staleRes.banner.includes("NOT loaded"));
+    assert.equal(staleRes.context.includes("SECRET_BODY_DO_NOT_INLINE"), false);
+
+    // Expired handoff (> 14d old) reports path only
+    const expiredSec = Math.floor(Date.now() / 1000) - 16 * 86400;
+    utimesSync(h2.path, expiredSec, expiredSec);
+    const expiredRes = consumeAndFormatHandoffContext({ cwd: testWorkDir, home: testHandoffHome });
+    assert.equal(expiredRes.status, "expired");
+    assert.ok(expiredRes.context.includes("so it was not loaded"));
+
+    // Over-budget fresh handoff instructs agent to read from disk
+    const bigSec = Math.floor(Date.now() / 1000) + 15;
+    writeFileSync(h2.path, `# Huge Doc\n\n> Big summary\n\n${"x".repeat(12000)}\n`);
+    utimesSync(h2.path, bigSec, bigSec);
+    const bigRes = consumeAndFormatHandoffContext({ cwd: testWorkDir, home: testHandoffHome, injectBudget: 5000 });
+    assert.equal(bigRes.status, "too_large");
+    assert.ok(bigRes.context.includes("read that path now"));
+
+    // Fallback to ~/.claude/handoffs/<slug>.<hash>/latest.md when ~/.agents/handoffs has none
+    const testFallbackDir = join(testHandoffHome, "legacy-wt");
+    mkdirSync(testFallbackDir, { recursive: true });
+    const legacyDirName = computeHandoffDirName(testFallbackDir);
+    const legacyLatest = join(testHandoffHome, ".claude", "handoffs", legacyDirName, "latest.md");
+    mkdirSync(dirname(legacyLatest), { recursive: true });
+    writeFileSync(legacyLatest, "# Legacy Claude Handoff\n\n> Picked up across harnesses.\n");
+    const fallbackRes = consumeAndFormatHandoffContext({ cwd: testFallbackDir, home: testHandoffHome });
+    assert.equal(fallbackRes.status, "loaded");
+    assert.ok(fallbackRes.context.includes("Legacy Claude Handoff"));
+    assert.equal(existsSync(join(dirname(legacyLatest), ".picked-up")), true);
+  } finally {
+    rmSync(testHandoffHome, { recursive: true, force: true });
   }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);

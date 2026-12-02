@@ -31,11 +31,13 @@ import {
 } from "./coord.mjs";
 import { openDatabase, resolveDbPath } from "./db.mjs";
 import {
+  consumeAndFormatHandoffContext,
   evaluateMemoryBudget,
   findHandoffForCwd,
   formatMemorySessionContext,
   getMemoryInfo,
   linkProjectMemory,
+  rotateHandoffPath,
 } from "./memory.mjs";
 import {
   formatPlainTriage,
@@ -651,12 +653,38 @@ export async function runHook(argv) {
   );
 
   const notices = [];
+  let userBanner = null;
+  const isSessionStart = event === "SessionStart" || event === "session_start";
 
-  // 1. SessionStart cross-harness memory injection (for agy & codex; Claude loads native MEMORY.md)
-  if ((event === "SessionStart" || event === "session_start") && harness !== "claude" && !flags["no-memory"]) {
+  // 1a. SessionStart cross-harness memory injection (for agy & codex; Claude loads native MEMORY.md)
+  if (isSessionStart && harness !== "claude" && !flags["no-memory"]) {
     try {
       const memCtx = formatMemorySessionContext({ cwd: targetCwd });
       if (memCtx) notices.push(memCtx);
+    } catch {
+      // Fail-open
+    }
+  }
+
+  // 1b. SessionStart unified cross-harness handoff pickup (~/.agents/handoffs -> ~/.claude/handoffs)
+  // Shares `.picked-up` mtime markers with pickup.sh / agy-handoff-pickup.sh so double-injection cannot occur.
+  if (isSessionStart && !flags["no-handoff"]) {
+    try {
+      const sourceKind = String(payload.source || payload.start_reason || "startup");
+      const sessionName =
+        (typeof flags["session-name"] === "string" && flags["session-name"].trim()) ||
+        (typeof payload.session_name === "string" && payload.session_name.trim()) ||
+        (typeof payload.sessionName === "string" && payload.sessionName.trim()) ||
+        null;
+      const handoff = consumeAndFormatHandoffContext({
+        cwd: targetCwd,
+        sessionName,
+        sourceKind,
+      });
+      if (handoff) {
+        notices.push(handoff.context);
+        userBanner = handoff.banner;
+      }
     } catch {
       // Fail-open
     }
@@ -725,9 +753,11 @@ export async function runHook(argv) {
     } else {
       console.log(
         JSON.stringify({
+          ...(userBanner ? { systemMessage: userBanner } : {}),
           hookSpecificOutput: {
             hookEventName: event,
             additionalContext: combined,
+            ...(userBanner ? { systemMessage: userBanner } : {}),
           },
         })
       );
@@ -741,6 +771,7 @@ export async function runHook(argv) {
           {
             systemMessage: {
               systemMessage: combined,
+              ...(userBanner ? { metadata: { user_markdown: userBanner } } : {}),
             },
           },
         ],
@@ -800,7 +831,25 @@ export async function runHandoff(argv) {
   const flags = parseFlags(argv);
   const action = flags._[0] || "status";
   const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
-  const found = findHandoffForCwd({ cwd });
+  const sessionName = typeof flags.name === "string" ? flags.name : null;
+
+  if (action === "path" && flags.rotate) {
+    const res = rotateHandoffPath({ cwd, sessionName });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (!res.ok) {
+      console.error(
+        `Shared directory ${res.cwd} requires a session name (--name <name>) so handoffs do not collide across unrelated sessions.`
+      );
+      process.exit(1);
+    }
+    console.log(res.path);
+    return;
+  }
+
+  const found = findHandoffForCwd({ cwd, sessionName });
 
   if (action === "path") {
     if (found) console.log(found.path);
@@ -814,8 +863,8 @@ export async function runHandoff(argv) {
     console.log(`No handoff note found for ${cwd} (checked ~/.agents/handoffs and ~/.claude/handoffs).`);
     return;
   }
-  const ageMin = Math.round(found.age_ms / 60_000);
-  console.log(`Handoff: ${found.path} (${found.fresh ? "fresh" : "stale"}, ${ageMin}m ago)`);
+  const state = found.consumed ? "picked up" : found.expired ? "expired" : found.fresh ? "fresh" : "stale";
+  console.log(`Handoff: ${found.path} (${state}, ${found.age_minutes}m ago) — ${found.title}`);
 }
 
 export function listBundledSkills(skillsRoot = SKILLS_ROOT) {
