@@ -85,16 +85,18 @@ export function short(n: number): string {
 }
 
 function noteFor(next: ContextTier, n: number): string {
+  const yellowLabel = short(YELLOW_AT)
+  const redLabel = short(RED_AT)
   if (next === 'red') {
-    return `[context-coach] This session's context just reached ~${short(n)} tokens, the team's red tier (300K+), where answer quality is degraded. Tell the user now. Finish what this message asks, then run /handoff so the handoff document is drafted and ready. Do not run /clear; the user does that.`
+    return `[context-coach] This session's context just reached ~${short(n)} tokens, the team's red tier (${redLabel}+), where answer quality is degraded. Tell the user now. Finish what this message asks, then run /handoff so the handoff document is drafted and ready. Do not run /clear; the user does that.`
   }
-  return `[context-coach] This session's context just reached ~${short(n)} tokens, the team's yellow tier (200K–300K), where answer quality starts to slip. At the next natural break, tell the user and suggest finishing the current chunk, then running /handoff.`
+  return `[context-coach] This session's context just reached ~${short(n)} tokens, the team's yellow tier (${yellowLabel}–${redLabel}), where answer quality starts to slip. At the next natural break, tell the user and suggest finishing the current chunk, then running /handoff.`
 }
 
 function distance(n: number): string {
-  if (n >= RED_AT) return `${short(n - RED_AT)} past the 300K red line`
-  if (n >= YELLOW_AT) return `${short(RED_AT - n)} to go before the 300K red line`
-  return `${short(YELLOW_AT - n)} to go before the 200K yellow line`
+  if (n >= RED_AT) return `${short(n - RED_AT)} past the ${short(RED_AT)} red line`
+  if (n >= YELLOW_AT) return `${short(RED_AT - n)} to go before the ${short(RED_AT)} red line`
+  return `${short(YELLOW_AT - n)} to go before the ${short(YELLOW_AT)} yellow line`
 }
 
 type Host = EngineInterface
