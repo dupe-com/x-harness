@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { contextTierFor, resolveContextThresholds } from "./context-tiers.mjs";
 import { formatSitrepStatusLines } from "./sitrep.mjs";
 
 const RESET = "\x1b[0m";
@@ -273,12 +274,9 @@ export function formatStatusLine(
         : null;
     const tokensStr =
       totalInt === null ? "?" : totalInt >= 1000 ? `${(totalInt / 1000).toFixed(1)}K` : String(totalInt);
-    const color =
-      totalInt !== null && totalInt >= 300_000
-        ? RED_BOLD
-        : totalInt !== null && totalInt >= 200_000
-          ? YELLOW_BOLD
-          : CYAN_BOLD;
+    const thresholds = resolveContextThresholds({ home });
+    const ctxTier = totalInt !== null ? contextTierFor(totalInt, thresholds) : "green";
+    const color = ctxTier === "red" ? RED_BOLD : ctxTier === "yellow" ? YELLOW_BOLD : CYAN_BOLD;
     line1.push(`${color}CTX ${usedInt}% · ${tokensStr}${RESET}`);
   }
 

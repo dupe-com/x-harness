@@ -18,6 +18,7 @@
     "bin",
     "src",
     "hooks",
+    "mods",
     "skills",
     "docs",
     "plugin.json",

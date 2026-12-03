@@ -1,0 +1,16 @@
+{
+  "name": "x-harness",
+  "owner": {
+    "name": "Dupe"
+  },
+  "metadata": {
+    "description": "Claude Code mods and plugins shipped by dupe-com/x-harness."
+  },
+  "plugins": [
+    {
+      "name": "context-coach",
+      "source": "./mods/context-coach",
+      "description": "Claude Code only: warns when the context window crosses your shared yellow (200K) and red (300K) tiers, injects a prompt note, and shows a one-key /handoff band."
+    }
+  ]
+}
