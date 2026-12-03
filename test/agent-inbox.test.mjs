@@ -26,6 +26,12 @@ import {
   uninstallSkills,
 } from "../src/cli.mjs";
 import { updateWorkstreamStatus } from "../src/coord.mjs";
+import {
+  contextTierFor,
+  DEFAULT_CONTEXT_RED_TOKENS,
+  DEFAULT_CONTEXT_YELLOW_TOKENS,
+  resolveContextThresholds,
+} from "../src/context-tiers.mjs";
 import { openDatabase } from "../src/db.mjs";
 import { buildLaunchPlan, buildWindowTitle, ensureWorktree, resolveWorktreeTarget } from "../src/launcher.mjs";
 import {
@@ -1500,6 +1506,42 @@ try {
     assert.equal(dry.dry_run, true);
   } finally {
     rmSync(testWtRoot, { recursive: true, force: true });
+  }
+
+  // 21. Shared context-window thresholds (statusline + context-coach mod parity)
+  const testCtxHome = join(tmpdir(), `x-harness-ctx-${process.pid}`);
+  try {
+    const def = resolveContextThresholds({ env: {}, home: testCtxHome });
+    assert.equal(def.yellow, DEFAULT_CONTEXT_YELLOW_TOKENS);
+    assert.equal(def.red, DEFAULT_CONTEXT_RED_TOKENS);
+    assert.equal(contextTierFor(199_999, def), "green");
+    assert.equal(contextTierFor(200_000, def), "yellow");
+    assert.equal(contextTierFor(300_000, def), "red");
+
+    // Config file override
+    const cfgDir = join(testCtxHome, ".config", "x-harness");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, "config.json"), JSON.stringify({ context: { yellow: 150_000, red: 250_000 } }));
+    const fromFile = resolveContextThresholds({ env: {}, home: testCtxHome });
+    assert.equal(fromFile.yellow, 150_000);
+    assert.equal(fromFile.red, 250_000);
+
+    // Env vars beat config file
+    const fromEnv = resolveContextThresholds({
+      env: { X_HARNESS_CONTEXT_YELLOW: "180000", X_HARNESS_CONTEXT_RED: "280000" },
+      home: testCtxHome,
+    });
+    assert.equal(fromEnv.yellow, 180_000);
+    assert.equal(fromEnv.red, 280_000);
+
+    // Verify context-coach mod references the exact same config path, env vars, and no dupe-com strings
+    const coachSrc = readFileSync(resolve(__dirname, "..", "mods", "context-coach", "hooks", "register.tsx"), "utf8");
+    assert.ok(coachSrc.includes("X_HARNESS_CONTEXT_YELLOW"));
+    assert.ok(coachSrc.includes("X_HARNESS_CONTEXT_RED"));
+    assert.ok(coachSrc.includes("config.json"));
+    assert.equal(/dupe-com/i.test(coachSrc), false);
+  } finally {
+    rmSync(testCtxHome, { recursive: true, force: true });
   }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);

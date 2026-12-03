@@ -98,6 +98,7 @@ Claude Code          Antigravity (agy)          Codex / OpenCode / Cursor
 
 The everyday layer above is all most people need. When you're running parallel git worktrees and want structured Coordinator status, a Human Triage TUI, a zero-token Orchestrator gate, tmux session launching, or GitHub PR feedback routing:
 
+- [**Setup & Reference Guide**](./docs/SETUP.md) — install, verify, and remove instructions for every skill, mod (`context-coach`), hook, and CLI command.
 - [**Multi-Agent Workstreams & Tool Reference**](./docs/MULTI-AGENT.md) — all 14 MCP tools, `coord`, `triage`, `orch`, `launch`, `pr-watch`, and hooks.
 - [**Architecture**](./docs/ARCHITECTURE.md) — the full 4-layer design and SQLite schema.
 

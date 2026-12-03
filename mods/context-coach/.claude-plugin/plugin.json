@@ -1,0 +1,7 @@
+{
+  "name": "context-coach",
+  "version": "0.4.0",
+  "author": { "name": "Dupe" },
+  "description": "Claude Code only: nudges you to hand off when the context window crosses your shared yellow (200K) and red (300K) tiers.",
+  "types": "./types/index.d.ts"
+}
