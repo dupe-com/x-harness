@@ -46,7 +46,7 @@ import {
   tomorrowNine,
 } from "./triage.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
-import { buildLaunchPlan, executeLaunch } from "./launcher.mjs";
+import { buildLaunchPlan, ensureWorktree, executeLaunch } from "./launcher.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
 import { runSitrepCli } from "./sitrep.mjs";
@@ -1203,6 +1203,125 @@ export async function runSitrep(argv) {
   runSitrepCli(sub, flags, { binPath: BIN_PATH });
 }
 
+function fmtHhMm(ms) {
+  if (!ms) return "--:--";
+  const d = new Date(Number(ms));
+  if (Number.isNaN(d.getTime())) return "--:--";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function computeMessageReceiptStatus(row) {
+  if (row.read_at) return { code: "READ", label: `READ ${fmtHhMm(row.read_at)}` };
+  if (row.surfaced_at) return { code: "SURFACED", label: `SURFACED ${fmtHhMm(row.surfaced_at)}` };
+  if (row.recipient_last_nudged_at && Number(row.recipient_last_nudged_at) >= Number(row.created_at || 0)) {
+    return { code: "NUDGED", label: `NUDGED ${fmtHhMm(row.recipient_last_nudged_at)}` };
+  }
+  return { code: "UNREAD", label: "UNREAD" };
+}
+
+export function listRecentMessages(db, { limit = 25, agent = null, afterId = 0 } = {}) {
+  const safeLimit = Math.max(1, Math.min(500, Number(limit) || 25));
+  const params = [];
+  const clauses = [];
+  if (afterId > 0) {
+    clauses.push("m.id > ?");
+    params.push(afterId);
+  }
+  if (agent) {
+    clauses.push("(m.from_name = ? OR m.to_name = ?)");
+    params.push(agent, agent);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const sql = `
+    SELECT m.id, m.thread_id, m.from_name, m.to_name, m.subject, m.body, m.priority,
+           m.created_at, m.surfaced_at, m.read_at,
+           a.last_nudged_at AS recipient_last_nudged_at
+      FROM messages m
+      LEFT JOIN agents a ON a.name = m.to_name
+      ${where}
+     ORDER BY m.id DESC
+     LIMIT ?
+  `;
+  params.push(safeLimit);
+  const rows = db.all(sql, ...params).reverse();
+  return rows.map((r) => {
+    const status = computeMessageReceiptStatus(r);
+    return {
+      ...r,
+      status: status.code,
+      status_label: status.label,
+      created_iso: r.created_at ? new Date(r.created_at).toISOString() : null,
+    };
+  });
+}
+
+export function formatMessageReceiptLine(row, { color = process.stdout.isTTY } = {}) {
+  const idStr = `#${row.id}`.padStart(4);
+  const sentStr = fmtHhMm(row.created_at);
+  const route = `${row.from_name} -> ${row.to_name}`;
+  const statusPadded = String(row.status_label || row.status).padEnd(14);
+  let statusDisp = statusPadded;
+  if (color) {
+    if (row.status === "READ") statusDisp = `\x1b[32m${statusPadded}\x1b[0m`;
+    else if (row.status === "SURFACED") statusDisp = `\x1b[36m${statusPadded}\x1b[0m`;
+    else if (row.status === "NUDGED") statusDisp = `\x1b[33m${statusPadded}\x1b[0m`;
+    else statusDisp = `\x1b[1;31m${statusPadded}\x1b[0m`;
+  }
+  const rawPreview = row.subject ? `${row.subject}: ${row.body || ""}` : row.body || "";
+  const preview = rawPreview.replace(/\s+/g, " ").trim().slice(0, 72);
+  return `${idStr}  ${sentStr}  ${statusDisp}  ${route}  |  ${preview}`;
+}
+
+export async function runMessages(argv) {
+  const flags = parseFlags(argv);
+  const limit = Number(flags.limit || flags.n || 25);
+  const agent = typeof flags.agent === "string" ? flags.agent : null;
+  const follow = Boolean(flags.follow || flags.f);
+  const asJson = Boolean(flags.json);
+  const dbPath = resolveDbPath();
+
+  if (!existsSync(dbPath)) {
+    if (asJson) console.log(JSON.stringify({ count: 0, messages: [] }, null, 2));
+    else console.log("No x-harness messages yet (database not created).");
+    return;
+  }
+
+  const db = await openDatabase(dbPath);
+  try {
+    const initial = listRecentMessages(db, { limit, agent });
+    if (asJson && !follow) {
+      console.log(JSON.stringify({ count: initial.length, messages: initial }, null, 2));
+      return;
+    }
+    if (!initial.length && !follow) {
+      console.log("No messages found.");
+      return;
+    }
+    const seenStatus = new Map();
+    for (const row of initial) {
+      seenStatus.set(row.id, row.status_label);
+      console.log(asJson ? JSON.stringify(row) : formatMessageReceiptLine(row));
+    }
+    if (!follow) return;
+
+    while (true) {
+      await sleep(1000);
+      const latest = listRecentMessages(db, { limit: Math.max(limit, 50), agent });
+      for (const row of latest) {
+        const prev = seenStatus.get(row.id);
+        if (prev !== row.status_label) {
+          seenStatus.set(row.id, row.status_label);
+          console.log(asJson ? JSON.stringify(row) : formatMessageReceiptLine(row));
+        }
+      }
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export async function runInit(argv) {
   const flags = parseFlags(argv);
   const specs = getHarnessSpecs();
@@ -1637,6 +1756,24 @@ export async function runOrch(argv) {
 export async function runLaunch(argv) {
   const flags = parseFlags(argv);
   const [nameArg] = flags._;
+  const dryRun = Boolean(flags["dry-run"] || flags["print-cmd"]);
+  let launchCwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
+  if (typeof flags.worktree === "string" && flags.worktree.trim()) {
+    const wt = ensureWorktree({
+      name: flags.worktree.trim(),
+      cwd: launchCwd,
+      base: typeof flags.base === "string" ? flags.base : "main",
+      dryRun,
+    });
+    if (!wt.ok) {
+      console.error(wt.error || `Failed to prepare worktree "${flags.worktree}".`);
+      process.exit(1);
+    }
+    launchCwd = wt.worktreeDir;
+    if (!flags.json && !flags["print-cmd"]) {
+      console.log(`[worktree] ${wt.reused ? "reused" : wt.dry_run ? "would create" : "created"} ${wt.worktreeDir} (${wt.branch})`);
+    }
+  }
   const plan = buildLaunchPlan({
     name: typeof flags.name === "string" ? flags.name : nameArg,
     harness: typeof flags.harness === "string" ? flags.harness : "claude",
@@ -1647,13 +1784,13 @@ export async function runLaunch(argv) {
         : typeof flags.ws === "string"
           ? flags.ws
           : undefined,
-    cwd: typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
+    cwd: launchCwd,
     prompt: typeof flags.prompt === "string" ? flags.prompt : undefined,
     tmuxSession: typeof flags["tmux-session"] === "string" ? flags["tmux-session"] : undefined,
   });
 
   const result = executeLaunch(plan, {
-    dryRun: Boolean(flags["dry-run"] || flags["print-cmd"]),
+    dryRun,
     useTmux: flags["no-tmux"] ? false : Boolean(plan.tmux_session),
   });
 

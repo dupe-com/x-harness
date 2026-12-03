@@ -15,10 +15,19 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { installCliShim, installSkills, installStatusLine, uninstallCliShim, uninstallSkills } from "../src/cli.mjs";
+import {
+  computeMessageReceiptStatus,
+  formatMessageReceiptLine,
+  installCliShim,
+  installSkills,
+  installStatusLine,
+  listRecentMessages,
+  uninstallCliShim,
+  uninstallSkills,
+} from "../src/cli.mjs";
 import { updateWorkstreamStatus } from "../src/coord.mjs";
 import { openDatabase } from "../src/db.mjs";
-import { buildLaunchPlan, buildWindowTitle } from "../src/launcher.mjs";
+import { buildLaunchPlan, buildWindowTitle, ensureWorktree, resolveWorktreeTarget } from "../src/launcher.mjs";
 import {
   claudeProjectSlug,
   computeHandoffDirName,
@@ -1444,6 +1453,53 @@ try {
     assert.equal(directSitrep.length, 2);
   } finally {
     rmSync(testSitrepHome, { recursive: true, force: true });
+  }
+
+  // 20. Busy-pane guard for agy, message receipt feed, and --worktree launcher
+  assert.equal(isPaneIdleForNudge("────────────────────\n> \n────────────────────\n⠋ Thinking..."), false);
+  assert.equal(isPaneIdleForNudge("────────────────────\n> \n────────────────────\nRunning command: git status"), false);
+  assert.equal(isPaneIdleForNudge("────────────────────\n> \n────────────────────\nCtrl+C to cancel"), false);
+
+  const t0 = Date.now() - 5000;
+  assert.equal(computeMessageReceiptStatus({ created_at: t0 }).code, "UNREAD");
+  assert.equal(
+    computeMessageReceiptStatus({ created_at: t0, recipient_last_nudged_at: t0 + 500 }).code,
+    "NUDGED"
+  );
+  assert.equal(computeMessageReceiptStatus({ created_at: t0, surfaced_at: t0 + 1000 }).code, "SURFACED");
+  assert.equal(computeMessageReceiptStatus({ created_at: t0, read_at: t0 + 2000 }).code, "READ");
+
+  const receiptDb = await openDatabase(DB_PATH);
+  try {
+    const recent = listRecentMessages(receiptDb, { limit: 10 });
+    assert.ok(recent.length > 0);
+    const formattedLine = formatMessageReceiptLine(recent[0], { color: false });
+    assert.ok(formattedLine.includes(`#${recent[0].id}`));
+    assert.ok(formattedLine.includes("->"));
+  } finally {
+    receiptDb.close();
+  }
+
+  const testWtRoot = join(tmpdir(), `x-harness-wt-${process.pid}`);
+  try {
+    mkdirSync(join(testWtRoot, "branches", "chat-existing"), { recursive: true });
+    const target = resolveWorktreeTarget({ name: "chat-move5", cwd: join(testWtRoot, "branches", "chat-existing") });
+    assert.equal(target.worktreeDir, join(testWtRoot, "branches", "chat-move5"));
+    assert.equal(target.branch, "feature/chat-move5");
+
+    const reused = ensureWorktree({ name: "chat-existing", cwd: join(testWtRoot, "branches", "chat-existing") });
+    assert.equal(reused.ok, true);
+    assert.equal(reused.reused, true);
+
+    const dry = ensureWorktree({
+      name: "chat-move5",
+      cwd: join(testWtRoot, "branches", "chat-existing"),
+      dryRun: true,
+    });
+    assert.equal(dry.ok, true);
+    assert.equal(dry.dry_run, true);
+  } finally {
+    rmSync(testWtRoot, { recursive: true, force: true });
   }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);

@@ -6,9 +6,10 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { sanitizeSegment } from "./core.mjs";
-import { inferRole, inferWorkstream, workstreamEmoji } from "./workstream.mjs";
+import { detectGitContext, inferRole, inferWorkstream, workstreamEmoji, worktreeRootOf } from "./workstream.mjs";
 
 export const VALID_HARNESSES = ["claude", "agy", "codex", "opencode", "cursor"];
 export const VALID_ROLES = ["solo", "builder", "coordinator", "orchestrator"];
@@ -83,6 +84,55 @@ export function buildHarnessCommand({ harness, prompt, extraArgs = [] }) {
     default:
       throw new Error(`Unsupported harness "${harness}".`);
   }
+}
+
+export function resolveWorktreeTarget({ name, cwd = process.cwd() } = {}) {
+  const cleanName = sanitizeSegment(name, 64);
+  if (!cleanName) throw new Error("Worktree name is required.");
+  const absCwd = resolve(cwd);
+  const git = detectGitContext(absCwd);
+  const root = worktreeRootOf(absCwd, git.gitCommonDir);
+  if (existsSync(join(root, "branches"))) {
+    return { repoRoot: root, worktreeDir: join(root, "branches", cleanName), branch: `feature/${cleanName}` };
+  }
+  if (existsSync(join(root, ".worktrees"))) {
+    return { repoRoot: root, worktreeDir: join(root, ".worktrees", cleanName), branch: `feature/${cleanName}` };
+  }
+  return {
+    repoRoot: root,
+    worktreeDir: join(dirname(root), `${basename(root)}-worktrees`, cleanName),
+    branch: `feature/${cleanName}`,
+  };
+}
+
+export function ensureWorktree({ name, cwd = process.cwd(), base = "main", dryRun = false, runner = spawnSync } = {}) {
+  const { repoRoot, worktreeDir, branch } = resolveWorktreeTarget({ name, cwd });
+  if (existsSync(worktreeDir)) {
+    return { ok: true, created: false, reused: true, repoRoot, worktreeDir, branch };
+  }
+  if (dryRun) {
+    return { ok: true, created: true, reused: false, dry_run: true, repoRoot, worktreeDir, branch };
+  }
+  const branchCheck = runner("git", ["-C", repoRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`], {
+    encoding: "utf8",
+  });
+  const args =
+    branchCheck.status === 0
+      ? ["-C", repoRoot, "worktree", "add", worktreeDir, branch]
+      : ["-C", repoRoot, "worktree", "add", "-b", branch, worktreeDir, base];
+  const res = runner("git", args, { encoding: "utf8" });
+  if (res.status !== 0) {
+    return {
+      ok: false,
+      created: false,
+      reused: false,
+      repoRoot,
+      worktreeDir,
+      branch,
+      error: (res.stderr || res.stdout || "git worktree add failed").trim(),
+    };
+  }
+  return { ok: true, created: true, reused: false, repoRoot, worktreeDir, branch };
 }
 
 export function buildLaunchPlan({

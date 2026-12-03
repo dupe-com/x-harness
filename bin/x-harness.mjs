@@ -6,6 +6,7 @@ import {
   runInit,
   runLaunch,
   runMemory,
+  runMessages,
   runOrch,
   runPrWatch,
   runSitrep,
@@ -40,6 +41,9 @@ switch (cmd) {
     break;
   case "sitrep":
     await runSitrep(rest);
+    break;
+  case "messages":
+    await runMessages(rest);
     break;
   case "memory":
     await runMemory(rest);
@@ -77,6 +81,8 @@ Everyday commands:
                                                    Render or wire the built-in 2-line terminal status line
   x-harness sitrep [list|show|statusline|refresh|dump]
                                                    AI-distilled 1-line session briefs (lean Haiku) & SSH fleet view
+  x-harness messages [--follow] [--limit N] [--agent <name>]
+                                                   Live human-facing message & delivery/read receipt feed
   x-harness memory [status|link|path] [--cwd <d>]  Inspect or link shared repo memory (~/.agents/memory)
   x-harness handoff [status|path --rotate]         Inspect or rotate a cross-harness handoff note
   x-harness watch --name <id>                      Block until a message arrives, print JSON, exit 0

@@ -86,7 +86,7 @@ export function extractTmuxPaneId(tmuxTarget) {
 }
 
 const BUSY_OR_MODAL_RE =
-  /esc to interrupt|esc to cancel|enter to select|do you want to proceed|allow once|question \d+\/\d+/i;
+  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|enter to select|do you want to proceed|allow once|question \d+\/\d+|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
 const DIVIDER_RE = /^[─━-]{10,}$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
 
@@ -122,10 +122,23 @@ export function isPaneIdleForNudge(capturedText) {
  * Safely wake an idle recipient pane in tmux by sending a literal wake prompt
  * only when the pane is not in copy-mode and is sitting at an empty idle prompt.
  */
+function sleepSyncMs(ms) {
+  if (!ms || ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // Fallback if SharedArrayBuffer is unavailable
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // spin briefly
+    }
+  }
+}
+
 export function nudgeIdleTmuxPane(
   tmuxTarget,
   nudgeText = "Check x-harness inbox",
-  { runner = spawnSync } = {}
+  { runner = spawnSync, enterDelayMs = runner === spawnSync ? 120 : 0 } = {}
 ) {
   const paneId = extractTmuxPaneId(tmuxTarget);
   if (!paneId) return { nudged: false, reason: "invalid_target" };
@@ -154,6 +167,10 @@ export function nudgeIdleTmuxPane(
       timeout: 800,
     });
     if (sendText.status !== 0) return { nudged: false, reason: "send_failed" };
+
+    // Give Ink/BubbleTea/TUI input buffers (e.g. agy, Claude Code) a moment to flush
+    // the literal text before Enter submits it, preventing queued-but-unsubmitted prompts.
+    sleepSyncMs(enterDelayMs);
 
     const sendEnter = runner("tmux", ["send-keys", "-t", paneId, "Enter"], {
       encoding: "utf8",
