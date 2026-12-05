@@ -57,16 +57,26 @@ import {
   runOrchCheck,
   STUCK_AFTER_MS,
 } from "../src/orch-gate.mjs";
+import {
+  emitOsc7501,
+  formatOsc7501,
+  isOsc7501Enabled,
+  mapAgentStateToOsc7501,
+  wrapTmuxPassthrough,
+} from "../src/osc7501.mjs";
 import { diffPrSnapshot, normalizePrSnapshot, pollTrackedPrs } from "../src/pr-watch.mjs";
 import { BRIEF_VERSION, formatSitrepStatusLines, sanitizeBriefLines, splitBriefParts } from "../src/sitrep.mjs";
 import { formatStatusLine, saveRateLimits } from "../src/statusline.mjs";
-import { guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
+import { formatPlainTriage, guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import {
+  bucketForAgent,
   extractTmuxPaneId,
+  groupAgentsByBucket,
   inferRole,
   inferWorkstream,
   isPaneIdleForNudge,
   nudgeIdleTmuxPane,
+  STATUS_BUCKET_ORDER,
   workstreamEmoji,
 } from "../src/workstream.mjs";
 
@@ -1542,6 +1552,136 @@ try {
     assert.equal(/dupe-com/i.test(coachSrc), false);
   } finally {
     rmSync(testCtxHome, { recursive: true, force: true });
+  }
+
+  // 22. OSC 7501 agent status signal (format, tmux passthrough, opt-out) & 4-bucket views
+  assert.deepEqual(mapAgentStateToOsc7501("working"), { state: "working" });
+  assert.deepEqual(mapAgentStateToOsc7501("needs_input"), { state: "blocked", kind: "question" });
+  assert.deepEqual(mapAgentStateToOsc7501("stuck"), { state: "blocked", kind: "question" });
+  assert.deepEqual(mapAgentStateToOsc7501("done"), { state: "done" });
+  assert.deepEqual(mapAgentStateToOsc7501("idle"), { state: "idle" });
+
+  const oscRaw = formatOsc7501({
+    state: "blocked",
+    kind: "question",
+    app: "claude",
+    title: "claude-api",
+    msg: "Need approval",
+  });
+  assert.equal(oscRaw.startsWith("\x1b]7501;state=blocked:kind=question:app=claude:"), true);
+  assert.equal(oscRaw.endsWith("\x1b\\"), true);
+  assert.ok(oscRaw.includes(`msg=${Buffer.from("Need approval", "utf8").toString("base64")}`));
+
+  const oscWrapped = wrapTmuxPassthrough(oscRaw);
+  assert.equal(oscWrapped.startsWith("\x1bPtmux;\x1b\x1b]7501;"), true);
+  assert.equal(oscWrapped.endsWith("\x1b\x1b\\\x1b\\"), true);
+
+  const testOscHome = join(tmpdir(), `x-harness-osc-${process.pid}`);
+  try {
+    assert.equal(isOsc7501Enabled({ env: {}, home: testOscHome }), true);
+    assert.equal(isOsc7501Enabled({ env: { X_HARNESS_OSC_7501: "0" }, home: testOscHome }), false);
+
+    mkdirSync(join(testOscHome, ".config", "x-harness"), { recursive: true });
+    writeFileSync(
+      join(testOscHome, ".config", "x-harness", "config.json"),
+      JSON.stringify({ terminal: { osc7501: false } })
+    );
+    assert.equal(isOsc7501Enabled({ env: {}, home: testOscHome }), false);
+    assert.equal(isOsc7501Enabled({ env: { X_HARNESS_OSC_7501: "1" }, home: testOscHome }), true);
+
+    const written = [];
+    const fakeWriter = (target, seq) => written.push({ target, seq });
+    const rDirect = emitOsc7501(
+      { state: "working", app: "agy" },
+      { env: { X_HARNESS_OSC_7501: "1" }, home: testOscHome, ttyPath: "/dev/ttys001", writer: fakeWriter }
+    );
+    assert.equal(rDirect.emitted, true);
+    assert.equal(rDirect.passthrough, false);
+    assert.equal(written[0].seq, "\x1b]7501;state=working:app=agy\x1b\\");
+
+    const rTmux = emitOsc7501(
+      { state: "done", app: "claude" },
+      {
+        env: { X_HARNESS_OSC_7501: "1", TMUX: "/tmp/tmux-501/default,123,0" },
+        home: testOscHome,
+        ttyPath: "/dev/ttys002",
+        writer: fakeWriter,
+      }
+    );
+    assert.equal(rTmux.emitted, true);
+    assert.equal(rTmux.passthrough, true);
+    assert.equal(written[1].seq.startsWith("\x1bPtmux;\x1b\x1b]7501;state=done:app=claude"), true);
+
+    const rDisabled = emitOsc7501(
+      { state: "working", app: "agy" },
+      { env: {}, home: testOscHome, ttyPath: "/dev/ttys001", writer: fakeWriter }
+    );
+    assert.equal(rDisabled.emitted, false);
+    assert.equal(rDisabled.reason, "disabled");
+  } finally {
+    rmSync(testOscHome, { recursive: true, force: true });
+  }
+
+  // 4-bucket stable ordering: Needs you -> Done -> Working -> Idle
+  assert.deepEqual(STATUS_BUCKET_ORDER, ["needs_you", "done", "working", "idle"]);
+  assert.equal(bucketForAgent({ state: "needs_input" }), "needs_you");
+  assert.equal(bucketForAgent({ state: "stuck" }), "needs_you");
+  assert.equal(bucketForAgent({ state: "idle", unread_count: 2 }), "needs_you");
+  assert.equal(bucketForAgent({ state: "done" }), "done");
+  assert.equal(bucketForAgent({ state: "working" }), "working");
+  assert.equal(bucketForAgent({ state: "idle", unread_count: 0 }), "idle");
+
+  const grouped = groupAgentsByBucket([
+    { name: "a-idle", state: "idle", unread_count: 0 },
+    { name: "a-work", state: "working", unread_count: 0 },
+    { name: "a-done", state: "done", unread_count: 0 },
+    { name: "a-need", state: "needs_input", unread_count: 0 },
+  ]);
+  assert.equal(grouped.needs_you.length, 1);
+  assert.equal(grouped.done.length, 1);
+  assert.equal(grouped.working.length, 1);
+  assert.equal(grouped.idle.length, 1);
+
+  const plainTriage = formatPlainTriage(
+    {
+      items: [
+        {
+          workstream: "chat",
+          id: "ask-1",
+          section: "waiting",
+          kind: "confirm",
+          text: "Ship?",
+          since_at: Date.now() - 60_000,
+          snoozed_until: null,
+          sent: null,
+        },
+      ],
+      streams: [],
+      open_count: 1,
+      snoozed_count: 0,
+      done_items: [{ workstream: "chat", id: "d1", text: "Merged #1", since_at: Date.now(), updated_at: Date.now() }],
+      working_items: [{ workstream: "chat", id: "w1", text: "Building feature", since_at: Date.now() }],
+      idle_items: [],
+      agent_buckets: grouped,
+    },
+    Date.now()
+  );
+  const idxNeeds = plainTriage.indexOf("## Needs you");
+  const idxDone = plainTriage.indexOf("## Done");
+  const idxWorking = plainTriage.indexOf("## Working");
+  const idxIdle = plainTriage.indexOf("## Idle");
+  assert.ok(idxNeeds >= 0 && idxNeeds < idxDone && idxDone < idxWorking && idxWorking < idxIdle);
+
+  const bucketDigestDb = await openDatabase(DB_PATH);
+  try {
+    const dOut = renderOrchDigest(bucketDigestDb, { now: Date.now() });
+    const dNeeds = dOut.digest.indexOf("## Needs you");
+    const dDone = dOut.digest.indexOf("## Done");
+    const dWork = dOut.digest.indexOf("## Working");
+    const dIdle = dOut.digest.indexOf("## Idle");
+    assert.ok(dNeeds >= 0 && dNeeds < dDone && dDone < dWork && dWork < dIdle);
+  } finally {
+    bucketDigestDb.close();
   }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);

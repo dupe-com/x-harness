@@ -24,6 +24,40 @@ Both `x-harness statusline` and the Claude Code `context-coach` mod read the sam
    ```
 3. Defaults: `200000` (yellow) and `300000` (red)
 
+### Terminal Agent Status Signal (OSC 7501 — Herdr / Ghostty)
+
+`x-harness` automatically emits the open **OSC 7501 Program Status Protocol** escape sequence (`ESC ] 7501 ; state=<idle|working|blocked|done|error>[:kind=question][:app=<harness>][:title=<b64>][:msg=<b64>] ST`) from `inbox_report` and lifecycle hooks (`SessionStart`, `PreInvocation`/`UserPromptSubmit`, `Stop`) directly to the pane TTY (never to MCP/hook `stdout`), so terminals like [Herdr](https://herdr.dev/) and Ghostty show live per-pane status across every harness.
+
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
+- **Install:** Enabled by default after `x-harness init`.
+- **Inside tmux (`allow-passthrough`):** When `TMUX` is set, `x-harness` automatically wraps OSC 7501 in a tmux DCS passthrough envelope (`ESC P tmux; ... ESC \`, doubling inner ESC bytes). To let tmux 3.3+ forward the sequence to your outer terminal, add to `~/.tmux.conf`:
+  ```tmux
+  set -g allow-passthrough all   # or `on` for active pane only
+  ```
+  *Limitation:* An outer terminal (like Herdr) owns one PTY per tmux client, not per inner tmux pane. Multi-pane tmux windows share one client status; for 1:1 per-pane status in Herdr, run agents directly in Herdr panes (or separate tmux clients / `tmux -CC` windows).
+- **Verify:** Run with a capture file target:
+  ```bash
+  X_HARNESS_OSC_7501_TTY=/tmp/osc.log node -e 'import("./src/osc7501.mjs").then(m => m.emitOsc7501({ state: "working", app: "claude" }))' && cat -v /tmp/osc.log
+  ```
+  You should see `^[]7501;state=working:app=claude^[\` (or wrapped in `^[Ptmux;...^[\` inside tmux).
+- **Opt out / disable:** Set `X_HARNESS_OSC_7501=0` in your shell, or add to `~/.config/x-harness/config.json`:
+  ```json
+  {
+    "terminal": {
+      "osc7501": false
+    }
+  }
+  ```
+
+### Four-Bucket "Who Needs Me" Views
+
+`x-harness status`, `x-harness triage --list`, and `x-harness orch digest` (`orch_digest`) all group sessions and workstreams into four stable buckets in fixed phone-scan order:
+
+1. **Needs you** (`needs_input`, `stuck`, `broken`, `waiting`, or unread messages)
+2. **Done** (completed tasks / `done` state)
+3. **Working** (actively running / `in_flight`)
+4. **Idle** (resting / `queued` with nothing waiting)
+
 ---
 
 ## Skills

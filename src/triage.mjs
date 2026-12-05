@@ -13,6 +13,8 @@ import {
   snoozeWorkstreamItem,
   submitHumanAnswer,
 } from "./coord.mjs";
+import { createInboxSession } from "./core.mjs";
+import { groupAgentsByBucket, STATUS_BUCKET_LABELS, STATUS_BUCKET_ORDER } from "./workstream.mjs";
 
 const ESC = "\x1b[";
 const REFRESH_MS = 5_000;
@@ -179,11 +181,40 @@ export function loadTriageData(db, { workstream, now = Date.now() } = {}) {
   const streams = workstream ? allStreams.filter((s) => s.name === workstream) : allStreams;
   const openCount = sorted.filter((i) => !i.snoozed_until).length;
 
+  const extraRows = workstream
+    ? db.all(
+        `SELECT workstream, id, section, text, since_at, updated_at
+           FROM workstream_items
+          WHERE workstream = ? AND section IN ('done', 'in_flight', 'queued')
+          ORDER BY updated_at DESC`,
+        workstream
+      )
+    : db.all(
+        `SELECT workstream, id, section, text, since_at, updated_at
+           FROM workstream_items
+          WHERE section IN ('done', 'in_flight', 'queued')
+          ORDER BY updated_at DESC`
+      );
+
+  let agents = [];
+  try {
+    const session = createInboxSession(db, { autoRegister: false });
+    const online = session.listAgents(false);
+    agents = workstream ? online.filter((a) => a.workstream === workstream) : online;
+  } catch {
+    agents = [];
+  }
+  const agentBuckets = groupAgentsByBucket(agents);
+
   return {
     items: sorted,
     streams,
     open_count: openCount,
     snoozed_count: sorted.length - openCount,
+    done_items: extraRows.filter((r) => r.section === "done"),
+    working_items: extraRows.filter((r) => r.section === "in_flight"),
+    idle_items: extraRows.filter((r) => r.section === "queued"),
+    agent_buckets: agentBuckets,
   };
 }
 
@@ -191,14 +222,52 @@ export function formatPlainTriage(data, now = Date.now()) {
   const open = data.items.filter((i) => !i.snoozed_until);
   const snoozed = data.snoozed_count;
   const oldestItem = open.find((i) => i.kind !== "broken") ?? open[0];
+  const ab = data.agent_buckets || { needs_you: [], done: [], working: [], idle: [] };
+  const doneItems = data.done_items || [];
+  const workingItems = data.working_items || [];
+  const idleItems = data.idle_items || [];
+
   const lines = [
-    `Triage Inbox: ${open.length} waiting${open.length ? `, oldest ${formatAge(oldestItem?.since_at, now)}` : ""}${snoozed ? ` (${snoozed} snoozed)` : ""}`,
+    `Triage Inbox: ${open.length} waiting${ab.needs_you.length ? `, ${ab.needs_you.length} agent(s) needing you` : ""}${open.length ? `, oldest ${formatAge(oldestItem?.since_at, now)}` : ""}${snoozed ? ` (${snoozed} snoozed)` : ""}`,
   ];
-  for (const i of open) {
-    const sent = sentLabel(i.sent, now);
-    lines.push(
-      `${i.workstream.padEnd(12)} ${i.kind.padEnd(8)} ${formatAge(i.since_at, now).padStart(4)}  [${i.id}] ${sent ? `(${sent}) ` : ""}${i.text}`
-    );
+
+  const fmtAgent = (a) => {
+    const ws = a.workstream || "-";
+    const note = a.state_note || a.summary || "";
+    const unread = a.unread_count ? `, unread=${a.unread_count}` : "";
+    return `  ${ws.padEnd(12)} agent    ${a.name} (${a.harness}${unread})${note ? ` — ${note}` : ""}`;
+  };
+
+  const bucketLines = {
+    needs_you: [
+      ...open.map((i) => {
+        const sent = sentLabel(i.sent, now);
+        return `  ${i.workstream.padEnd(12)} ${i.kind.padEnd(8)} ${formatAge(i.since_at, now).padStart(4)}  [${i.id}] ${sent ? `(${sent}) ` : ""}${i.text}`;
+      }),
+      ...ab.needs_you.map(fmtAgent),
+    ],
+    done: [
+      ...doneItems.map((i) => `  ${i.workstream.padEnd(12)} done     ${formatAge(i.updated_at || i.since_at, now).padStart(4)}  [${i.id}] ${i.text}`),
+      ...ab.done.map(fmtAgent),
+    ],
+    working: [
+      ...workingItems.map((i) => `  ${i.workstream.padEnd(12)} active   ${formatAge(i.since_at, now).padStart(4)}  [${i.id}] ${i.text}`),
+      ...ab.working.map(fmtAgent),
+    ],
+    idle: [
+      ...idleItems.map((i) => `  ${i.workstream.padEnd(12)} queued   ${formatAge(i.since_at, now).padStart(4)}  [${i.id}] ${i.text}`),
+      ...ab.idle.map(fmtAgent),
+    ],
+  };
+
+  for (const key of STATUS_BUCKET_ORDER) {
+    const entries = bucketLines[key];
+    lines.push("", `## ${STATUS_BUCKET_LABELS[key]} (${entries.length})`);
+    if (entries.length) {
+      lines.push(...entries);
+    } else {
+      lines.push("  (none)");
+    }
   }
   return lines.join("\n");
 }
