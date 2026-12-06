@@ -431,4 +431,54 @@ describe('context-coach', () => {
       await ui.unmount()
     })
   })
+
+  describe('custom shared thresholds', () => {
+    test('uses X_HARNESS_CONTEXT_YELLOW and X_HARNESS_CONTEXT_RED in toasts, notes, and distance text', async ($, on) => {
+      const notes: string[] = []
+      const toasts: string[] = []
+      engine(on, notes, toasts)
+      let currentTokens = 100_000
+      let envValues: Record<string, string | undefined> = {
+        X_HARNESS_CONTEXT_YELLOW: '150000',
+        X_HARNESS_CONTEXT_RED: '250000',
+      }
+      on('env.get', ($, e) => ({ value: envValues[(e as any).name ?? (e as any).key] }) as any)
+      on('command.register', () => ({ value: undefined }) as any)
+      on('session.start', ($, e) => ({ sessionId: e.sessionId, cwd: e.cwd }) as any)
+      on('session.usage', () => ({
+        value: {
+          context: { tokens: currentTokens, window: 1_000_000, percent: Math.round(currentTokens / 10_000) },
+        },
+      }) as any)
+
+      try {
+        await $.session.start({ sessionId: 'custom-tiers', cwd: '/tmp' } as any)
+
+        // Green zone distance references 150K yellow line
+        const greenReport = await $.command.run({ command: 'context-coach' } as any)
+        expect(greenReport.text).toContain('green zone, 50K to go before the 150K yellow line')
+
+        // Crossing 150K yellow tier
+        currentTokens = 160_000
+        await $.session.measure(measure(160_000))
+        expect(toasts).toEqual(['Context passed 150K: yellow zone'])
+        await $.prompt.submit(type('check yellow'))
+        expect(notes[0]).toContain('yellow tier (150K–250K)')
+        const yellowReport = await $.command.run({ command: 'context-coach' } as any)
+        expect(yellowReport.text).toContain('yellow zone, 90K to go before the 250K red line')
+
+        // Crossing 250K red tier
+        currentTokens = 260_000
+        await $.session.measure(measure(260_000))
+        expect(toasts).toEqual(['Context passed 150K: yellow zone', 'Context passed 250K: red zone'])
+        await $.prompt.submit(type('check red'))
+        expect(notes[1]).toContain('red tier (250K+)')
+        const redReport = await $.command.run({ command: 'context-coach' } as any)
+        expect(redReport.text).toContain('red zone, 10K past the 250K red line')
+      } finally {
+        envValues = {}
+        await $.session.start({ sessionId: 'reset-tiers', cwd: '/tmp' } as any)
+      }
+    })
+  })
 })
