@@ -47,9 +47,11 @@ import {
 } from "./triage.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
 import { buildLaunchPlan, ensureWorktree, executeLaunch } from "./launcher.mjs";
+import { emitOsc7501 } from "./osc7501.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
 import { runSitrepCli } from "./sitrep.mjs";
+import { groupAgentsByBucket, STATUS_BUCKET_LABELS, STATUS_BUCKET_ORDER } from "./workstream.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -765,6 +767,19 @@ export async function runHook(argv) {
     }
   }
 
+  const hasUnreadNotice = notices.length > 0;
+  if (event === "SessionStart") {
+    emitOsc7501({ state: "idle", app: harness || "x-harness" });
+  } else if (event === "PreInvocation" || event === "UserPromptSubmit") {
+    emitOsc7501({ state: "working", app: harness || "x-harness" });
+  } else if (event === "Stop") {
+    emitOsc7501(
+      hasUnreadNotice
+        ? { state: "blocked", kind: "question", app: harness || "x-harness", msg: "Unread x-harness messages" }
+        : { state: "idle", app: harness || "x-harness" }
+    );
+  }
+
   if (notices.length === 0) {
     emptyResponse();
     return;
@@ -1440,20 +1455,27 @@ export async function runStatus() {
     const session = createInboxSession(db, { autoRegister: false });
     const agents = session.listAgents(false);
     console.log(`\nOnline agents (${agents.length}):`);
-    for (const a of agents) {
-      const wsBadge = a.workstream ? `${a.workstream_emoji ?? "◆"} ${a.workstream} ` : "";
-      const roleTag = a.role && a.role !== "solo" ? `, role=${a.role}` : "";
-      const stateTag = a.state && a.state !== "idle" ? `, state=${a.state}` : "";
-      const prTag = a.pr_url ? ` [${a.pr_url}]` : "";
-      const note = a.state_note || a.summary;
-      console.log(
-        `  - ${wsBadge}${a.name} (${a.harness}${roleTag}${stateTag}, branch=${a.branch ?? "-"}, unread=${a.unread_count})${prTag}${
-          note ? ` — ${note}` : ""
-        }`
-      );
-    }
     if (agents.length === 0) {
       console.log("  (none)");
+    } else {
+      const buckets = groupAgentsByBucket(agents);
+      for (const key of STATUS_BUCKET_ORDER) {
+        const list = buckets[key];
+        if (!list.length) continue;
+        console.log(`  [${STATUS_BUCKET_LABELS[key]}] (${list.length})`);
+        for (const a of list) {
+          const wsBadge = a.workstream ? `${a.workstream_emoji ?? "◆"} ${a.workstream} ` : "";
+          const roleTag = a.role && a.role !== "solo" ? `, role=${a.role}` : "";
+          const stateTag = a.state && a.state !== "idle" ? `, state=${a.state}` : "";
+          const prTag = a.pr_url ? ` [${a.pr_url}]` : "";
+          const note = a.state_note || a.summary;
+          console.log(
+            `    - ${wsBadge}${a.name} (${a.harness}${roleTag}${stateTag}, branch=${a.branch ?? "-"}, unread=${a.unread_count})${prTag}${
+              note ? ` — ${note}` : ""
+            }`
+          );
+        }
+      }
     }
     const streams = listAllWorkstreams(db);
     if (streams.length > 0) {

@@ -547,16 +547,17 @@ export function renderOrchDigest(
   const streams = listAllWorkstreams(db);
   const waiting = [];
   const broken = [];
-  const wsLines = [];
+  const workingLines = [];
+  const idleLines = [];
   const doneLines = [];
 
   for (const s of streams) {
     const status = getWorkstreamStatus(db, s.name);
-    const fmtAsk = (a) =>
-      `- [${s.name}] ${a.text} (since ${formatWhen(a.since_at, now, timeZone)}${a.pushed_at ? `, pushed ${formatWhen(a.pushed_at, now, timeZone)}` : ""})`;
+    const fmtAsk = (a, tag = "") =>
+      `- [${s.name}]${tag ? ` (${tag})` : ""} ${a.text} (since ${formatWhen(a.since_at, now, timeZone)}${a.pushed_at ? `, pushed ${formatWhen(a.pushed_at, now, timeZone)}` : ""})`;
 
+    for (const a of status.sections.broken) broken.push(fmtAsk(a, "broken"));
     for (const a of status.sections.waiting) waiting.push(fmtAsk(a));
-    for (const a of status.sections.broken) broken.push(fmtAsk(a));
     for (const d of status.sections.done) {
       if (!lastLookedAt || d.updated_at > lastLookedAt) {
         doneLines.push(`- [${s.name}] ${d.text}`);
@@ -565,9 +566,12 @@ export function renderOrchDigest(
 
     const coord = s.owner_online ? `coord online (${s.owner_agent})` : "coord offline";
     const upd = status.updated_at ? `, updated ${formatWhen(status.updated_at, now, timeZone)}` : "";
-    wsLines.push(
-      `- ${s.emoji || "◆"} ${s.name}: ${status.counts.in_flight} in flight, ${status.counts.queued} queued, ${status.counts.waiting} waiting; ${coord}${upd}`
-    );
+    const wsSummary = `- ${s.emoji || "◆"} ${s.name}: ${status.counts.in_flight} in flight, ${status.counts.queued} queued, ${status.counts.waiting} waiting; ${coord}${upd}`;
+    if (status.counts.in_flight > 0) {
+      workingLines.push(wsSummary);
+    } else if (status.counts.waiting === 0 && status.counts.broken === 0) {
+      idleLines.push(wsSummary);
+    }
   }
 
   const actions = db.all(
@@ -585,12 +589,15 @@ export function renderOrchDigest(
   const cap = (items, n) =>
     items.length <= n ? items : [...items.slice(0, n - 1), `- … ${items.length - n + 1} more`];
 
+  const needsYou = [...broken, ...waiting];
+  const working = [...workingLines, ...mine];
+
+  // Stable 4-bucket order for phone scanning: Needs you -> Done -> Working -> Idle
   const sections = [
-    [`Waiting on ${owner}`, waiting, 7],
-    ["Broken", broken, 4],
-    ["Orchestrator actions", mine, 6],
-    ["Workstreams", wsLines.length ? wsLines : ["- none registered yet"], 7],
-    ["Done since last look", doneLines, 4],
+    [`Needs you (${owner})`, needsYou, 9],
+    ["Done", doneLines, 6],
+    ["Working", working, 8],
+    ["Idle", idleLines, 6],
   ];
 
   const out = ["# Orchestrator digest", `Updated: ${new Date(now).toISOString()}`];

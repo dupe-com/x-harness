@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
+import { emitOsc7501, mapAgentStateToOsc7501 } from "./osc7501.mjs";
 import {
   computeWaitingStatus,
   detectGitContext,
@@ -469,6 +470,14 @@ export function createInboxSession(db, opts = {}) {
     myStateNote = cleanNote;
     myPrUrl = cleanPr;
     if (ws) myWorkstream = ws;
+
+    const oscMapped = mapAgentStateToOsc7501(state);
+    emitOsc7501({
+      ...oscMapped,
+      app: harness || "x-harness",
+      title: myName,
+      msg: cleanNote || undefined,
+    });
 
     // Notify live coordinator for this workstream (if any and not self)
     let notified = null;

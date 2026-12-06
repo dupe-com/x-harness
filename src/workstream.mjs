@@ -276,3 +276,39 @@ export function computeWaitingStatus(db, viewerName, peerName, peerLastSeenAt, p
   }
   return { tone: "wait", text: "waiting on them", last_in: lastIn || null, last_out: lastOut };
 }
+
+export const STATUS_BUCKET_ORDER = ["needs_you", "done", "working", "idle"];
+
+export const STATUS_BUCKET_LABELS = {
+  needs_you: "Needs you",
+  done: "Done",
+  working: "Working",
+  idle: "Idle",
+};
+
+/**
+ * Map a live agent row to one of the four human-scan buckets in stable order:
+ * `needs_you` -> `done` -> `working` -> `idle`.
+ */
+export function bucketForAgent(agent) {
+  const state = String(agent?.state || "").toLowerCase();
+  if (
+    state === "needs_input" ||
+    state === "stuck" ||
+    state === "blocked" ||
+    Number(agent?.unread_count || 0) > 0
+  ) {
+    return "needs_you";
+  }
+  if (state === "done") return "done";
+  if (state === "working") return "working";
+  return "idle";
+}
+
+export function groupAgentsByBucket(agents = []) {
+  const buckets = { needs_you: [], done: [], working: [], idle: [] };
+  for (const a of agents) {
+    buckets[bucketForAgent(a)].push(a);
+  }
+  return buckets;
+}
