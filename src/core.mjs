@@ -154,8 +154,15 @@ export function createInboxSession(db, opts = {}) {
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
+  const envName =
+    opts.name !== undefined
+      ? sanitizeSegment(opts.name, MAX_HANDLE_LEN - 4)
+      : process.env.X_HARNESS_NAME
+        ? sanitizeSegment(process.env.X_HARNESS_NAME, MAX_HANDLE_LEN - 4)
+        : "";
   // Reserve 4 chars so collision suffixes like `-2`, `-99` are never truncated off
-  const baseDefault = sanitizeSegment(`${harnessSlug}-${defaultSlug}`, MAX_HANDLE_LEN - 4) || "session";
+  const baseDefault =
+    envName || sanitizeSegment(`${harnessSlug}-${defaultSlug}`, MAX_HANDLE_LEN - 4) || "session";
 
   let myName = baseDefault;
   let mySummary = null;

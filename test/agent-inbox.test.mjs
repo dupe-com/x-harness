@@ -1126,6 +1126,8 @@ try {
     assert.equal(cliLaunchData.plan.model, "gemini-4-neon-high");
     assert.equal(cliLaunchData.plan.effort, "high");
     assert.equal(cliLaunchData.plan.mode, "plan");
+    assert.equal(cliLaunchData.plan.env.X_HARNESS_NAME, cliLaunchData.plan.name);
+    assert.equal(cliLaunchData.plan.env.X_HARNESS_PERMISSION_MODE, "plan");
     assert.equal(cliLaunchData.plan.tmux_session, null);
     assert.ok(cliLaunchData.plan.args.includes("--model"));
     assert.ok(cliLaunchData.plan.args.includes("gemini-4-neon-high"));

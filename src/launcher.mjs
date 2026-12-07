@@ -329,6 +329,7 @@ export function buildLaunchPlan({
 
   const env = {
     X_HARNESS_HARNESS: harness,
+    X_HARNESS_NAME: resolvedName,
     X_HARNESS_ROLE: resolvedRole,
     ...(resolvedWs ? { X_HARNESS_WORKSTREAM: resolvedWs } : {}),
     ...(resolvedCeiling ? { X_HARNESS_PERMISSION_MODE: resolvedCeiling } : {}),
