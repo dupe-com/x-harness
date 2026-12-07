@@ -53,6 +53,7 @@ const SCHEMA_SQL = `
     watcher_pid INTEGER,
     last_nudged_at INTEGER,
     permission_mode TEXT,
+    live_permission_mode TEXT,
     registered_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
   );
@@ -223,6 +224,7 @@ const AGENT_MIGRATIONS = [
   ["watcher_pid", "INTEGER"],
   ["last_nudged_at", "INTEGER"],
   ["permission_mode", "TEXT"],
+  ["live_permission_mode", "TEXT"],
 ];
 
 const MESSAGE_MIGRATIONS = [

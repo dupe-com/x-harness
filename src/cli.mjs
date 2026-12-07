@@ -770,9 +770,10 @@ export async function runHook(argv) {
         handles = resolveHookHandles(candidates, matchHookAncestry(candidates, pidMap));
       }
 
-      // Fill-only, and only for the session owned by this hook's own Claude process (never --name).
+      // Only for the session owned by this hook's own Claude process (never --name).
+      // The recorded mode is fill-only; the live mode follows every report.
       const owner = harnessMode ? resolvePermissionOwner(online, pidMap) : null;
-      if (owner && owner.permission_mode == null) {
+      if (owner && (owner.permission_mode == null || owner.live_permission_mode !== harnessMode)) {
         try {
           recordHarnessPermissionMode(db, { name: owner.name, pid: owner.pid, harness: "claude", mode: harnessMode });
         } catch {
@@ -1670,8 +1671,12 @@ export async function runCoord(argv) {
         const wait = s.waiting && s.waiting.tone !== "none" ? ` · ${s.waiting.text}` : "";
         const pr = s.pr_url ? ` [${s.pr_url}]` : "";
         const note = s.state_note || s.summary;
+        const mode =
+          s.permission_mode || s.live_permission_mode
+            ? `, mode=${s.permission_mode || "-"}/live=${s.live_permission_mode || "-"}`
+            : "";
         console.log(
-          `  - ${s.name} (${s.harness}, role=${s.role}, state=${s.state}${s.online ? "" : ", offline"}, unread=${s.unread_count})${pr}${wait}${note ? ` — ${note}` : ""}`
+          `  - ${s.name} (${s.harness}, role=${s.role}, state=${s.state}${mode}${s.online ? "" : ", offline"}, unread=${s.unread_count})${pr}${wait}${note ? ` — ${note}` : ""}`
         );
       }
       return;

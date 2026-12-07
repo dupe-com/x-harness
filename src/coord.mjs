@@ -574,6 +574,8 @@ export function listWorkstreamSessions(
       state_note: r.state_note || null,
       pr_url: r.pr_url || null,
       tmux_target: r.tmux_target || null,
+      permission_mode: r.permission_mode || null,
+      live_permission_mode: r.live_permission_mode || null,
       unread_count: unread,
       last_seen_at: r.last_seen_at,
       last_seen_iso: new Date(r.last_seen_at).toISOString(),

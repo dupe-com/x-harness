@@ -11,9 +11,9 @@ Solo and builder sessions see the 12 core tools upfront (keeping `coord_*` and `
 ### Messaging, Delegation & Presence (Core)
 | Tool | Purpose |
 | :--- | :--- |
-| `inbox_whoami` | Show handle, harness, role, permission_mode, workstream, branch, state, and unread count |
+| `inbox_whoami` | Show handle, harness, role, permission_mode, live_permission_mode, workstream, branch, state, and unread count |
 | `inbox_register` | Claim a short handle (e.g. `claude-api`, `agy-review`), summary, role, permission_mode (`plan`/`ask`/`auto`/`full`), workstream, or PR URL |
-| `inbox_list_agents` | List live sessions across harnesses with role, permission_mode, workstream emoji, state, and who-owes-whom reply status |
+| `inbox_list_agents` | List live sessions across harnesses with role, permission_mode, live_permission_mode, workstream emoji, state, and who-owes-whom reply status |
 | `inbox_send` | Direct message or `"*"` broadcast with `deliver_mode` (`passive`/`wake_idle`/`interrupt`), `idempotency_key`, `request_id`, anti-polling `next` hint, and optional `wait_for_reply_seconds` |
 | `inbox_check` | Read unread messages (marks read by default; skips already-resolved stale alerts) |
 | `inbox_wait` | Block up to 110s until a new unread message arrives |

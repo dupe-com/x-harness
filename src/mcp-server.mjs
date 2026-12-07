@@ -37,7 +37,7 @@ export const ALL_TOOLS = [
   {
     name: "inbox_whoami",
     description:
-      "Show this session's current x-harness handle, harness (agy/claude/codex/opencode/cursor), role, permission_mode, workstream, repo branch, state, and unread message count.",
+      "Show this session's current x-harness handle, harness (agy/claude/codex/opencode/cursor), role, permission_mode (recorded at start), live_permission_mode (latest the harness reported), workstream, repo branch, state, and unread message count.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -86,7 +86,7 @@ export const ALL_TOOLS = [
   {
     name: "inbox_list_agents",
     description:
-      "List active agent sessions across all harnesses (Antigravity, Claude Code, Codex, OpenCode, Cursor), including role, permission_mode, workstream, status, and who-owes-whom reply state.",
+      "List active agent sessions across all harnesses (Antigravity, Claude Code, Codex, OpenCode, Cursor), including role, permission_mode (recorded at start), live_permission_mode (latest the harness reported), workstream, status, and who-owes-whom reply state.",
     inputSchema: {
       type: "object",
       properties: {
