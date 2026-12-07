@@ -86,18 +86,19 @@ function safeNormalizePermissionMode(mode) {
  * it would weaken the second and raising it would weaken the first.
  * `mode` must already be canonical (plan/ask/auto/full).
  */
-export function recordHarnessPermissionMode(db, { name, harness, mode }) {
+export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
   const next = safeNormalizePermissionMode(mode);
   if (!next || !name) return { updated: false, reason: "unknown_mode" };
   return db.transaction(() => {
-    const row = db.get("SELECT harness, permission_mode FROM agents WHERE name = ?", name);
+    const row = db.get("SELECT id, pid, harness, permission_mode FROM agents WHERE name = ?", name);
     if (!row) return { updated: false, reason: "no_row" };
+    if (pid !== undefined && row.pid !== pid) return { updated: false, reason: "pid_mismatch" };
     if (harness && row.harness !== harness) return { updated: false, reason: "harness_mismatch" };
     const current = safeNormalizePermissionMode(row.permission_mode);
     if (row.permission_mode !== null && row.permission_mode !== undefined) {
       return { updated: false, permission_mode: current, reason: "already_recorded" };
     }
-    db.run("UPDATE agents SET permission_mode = ? WHERE name = ? AND permission_mode IS NULL", next, name);
+    db.run("UPDATE agents SET permission_mode = ? WHERE id = ? AND permission_mode IS NULL", next, row.id);
     return { updated: true, permission_mode: next };
   });
 }

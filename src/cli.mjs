@@ -552,36 +552,49 @@ function getProcessParentMap() {
   }
 }
 
-function resolveHookHandles(candidates, { requireAncestry = false } = {}) {
-  if (candidates.length === 0) return [];
-
-  const pidMap = getProcessParentMap();
-  if (pidMap) {
-    const hookAncestors = new Map();
-    let cur = process.pid;
-    for (let depth = 0; depth <= 12 && cur > 1; depth++) {
-      if (hookAncestors.has(cur)) break;
-      hookAncestors.set(cur, depth);
-      cur = pidMap.get(cur) ?? 0;
-    }
-
-    const matched = [];
-    for (const a of candidates) {
-      const agentPpid = pidMap.get(a.pid);
-      if (agentPpid && hookAncestors.has(agentPpid)) {
-        matched.push({ name: a.name, depth: hookAncestors.get(agentPpid) });
-      }
-    }
-
-    if (matched.length > 0) {
-      const minDepth = Math.min(...matched.map((m) => m.depth));
-      return matched.filter((m) => m.depth === minDepth).map((m) => m.name);
-    }
+function matchHookAncestry(candidates, pidMap) {
+  if (!pidMap || candidates.length === 0) return [];
+  const hookAncestors = new Map();
+  let cur = process.pid;
+  for (let depth = 0; depth <= 12 && cur > 1; depth++) {
+    if (hookAncestors.has(cur)) break;
+    hookAncestors.set(cur, depth);
+    cur = pidMap.get(cur) ?? 0;
   }
 
-  if (requireAncestry) return [];
+  const matched = [];
+  for (const a of candidates) {
+    const agentPpid = pidMap.get(a.pid);
+    if (agentPpid && hookAncestors.has(agentPpid)) {
+      matched.push({ name: a.name, pid: a.pid, ppid: agentPpid, depth: hookAncestors.get(agentPpid) });
+    }
+  }
+  if (matched.length === 0) return [];
+  const minDepth = Math.min(...matched.map((m) => m.depth));
+  return matched.filter((m) => m.depth === minDepth);
+}
+
+function resolveHookHandles(
+  candidates,
+  matched = candidates.length > 0 ? matchHookAncestry(candidates, getProcessParentMap()) : []
+) {
+  if (candidates.length === 0) return [];
+  if (matched.length > 0) return matched.map((m) => m.name);
   // Only fall back to cwd matching when unambiguous; never block on a sibling session's unread.
   return candidates.length === 1 ? [candidates[0].name] : [];
+}
+
+/**
+ * The session whose permission mode a Claude hook may record: a unique match by
+ * process ancestry (never the cwd fallback). When Claude exports CLAUDE_PID (its
+ * own pid) to hooks, the session's MCP server must be a direct child of that
+ * process, so an outer Claude never receives a nested run's mode.
+ */
+function resolvePermissionOwner(matched, env = process.env) {
+  const claudePid = Number.parseInt(String(env.CLAUDE_PID ?? ""), 10);
+  const owners =
+    Number.isInteger(claudePid) && claudePid > 0 ? matched.filter((m) => m.ppid === claudePid) : matched;
+  return owners.length === 1 ? owners[0] : null;
 }
 
 function formatUnreadNotice(entries) {
@@ -726,31 +739,30 @@ export async function runHook(argv) {
       const session = createInboxSession(db, { autoRegister: false });
 
       let handles;
-      let candidates = [];
+      let matched = [];
       const explicitName = typeof flags.name === "string" && flags.name.trim();
       if (explicitName) {
         handles = [explicitName];
       } else {
         const online = session.listAgents(false);
-        candidates = online.filter((a) => {
+        const candidates = online.filter((a) => {
           if (a.harness !== harness) return false;
           if (!targetCwd) return true;
           return normalizePath(a.cwd) === targetCwd;
         });
-        handles = resolveHookHandles(candidates);
+        matched = candidates.length > 0 ? matchHookAncestry(candidates, getProcessParentMap()) : [];
+        handles = resolveHookHandles(candidates, matched);
       }
 
       // Claude Code reports the live permission mode on UserPromptSubmit/Stop (not SessionStart).
-      // Fill-only, and only for a session matched by process ancestry (never the cwd fallback or --name).
+      // Fill-only, and only for the session matched by process ancestry (never the cwd fallback or --name).
       const harnessMode = harness === "claude" ? normalizeCanonicalCeiling(payload.permission_mode) : null;
-      if (harnessMode && !explicitName) {
-        const owners = resolveHookHandles(candidates, { requireAncestry: true });
-        if (owners.length === 1) {
-          try {
-            recordHarnessPermissionMode(db, { name: owners[0], harness: "claude", mode: harnessMode });
-          } catch {
-            // Fail-open
-          }
+      const owner = harnessMode && !explicitName ? resolvePermissionOwner(matched) : null;
+      if (owner) {
+        try {
+          recordHarnessPermissionMode(db, { name: owner.name, pid: owner.pid, harness: "claude", mode: harnessMode });
+        } catch {
+          // Fail-open
         }
       }
 

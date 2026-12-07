@@ -2615,13 +2615,22 @@ try {
     };
     const rowMode = (name) =>
       permHookDb.get("SELECT permission_mode FROM agents WHERE name = ?", name)?.permission_mode ?? null;
-    const claudeHook = (dir, event, mode, extraArgs = []) =>
-      runHookCmd(["--harness", "claude", "--event", event, "--no-handoff", ...extraArgs], {
-        session_id: "test-session",
-        cwd: dir,
-        hook_event_name: event,
-        ...(mode !== undefined ? { permission_mode: mode } : {}),
-      });
+    // In-process sessions use the test's pid, so their "Claude" parent is the test's parent process.
+    const testParentPid = Number(
+      spawnSync("ps", ["-o", "ppid=", "-p", String(process.pid)], { encoding: "utf8" }).stdout.trim()
+    );
+    assert.ok(testParentPid > 0);
+    const claudeHook = (dir, event, mode, extraArgs = [], claudePid = String(testParentPid)) =>
+      runHookCmd(
+        ["--harness", "claude", "--event", event, "--no-handoff", ...extraArgs],
+        {
+          session_id: "test-session",
+          cwd: dir,
+          hook_event_name: event,
+          ...(mode !== undefined ? { permission_mode: mode } : {}),
+        },
+        { CLAUDE_PID: claudePid }
+      );
 
     // Each real Claude Code mode maps to the canonical ceiling
     const claudeModeCases = [
@@ -2664,6 +2673,17 @@ try {
     const unrelatedSess = mkClaudeSess("unrelated", { pid: 1 });
     await claudeHook(unrelatedSess.dir, "UserPromptSubmit", "plan");
     assert.equal(rowMode(unrelatedSess.name), null);
+
+    // CLAUDE_PID pins the owner: a hook whose Claude process is not the session's parent records nothing
+    const otherClaudeSess = mkClaudeSess("otherclaude");
+    await claudeHook(otherClaudeSess.dir, "UserPromptSubmit", "plan", [], "999999");
+    assert.equal(rowMode(otherClaudeSess.name), null);
+    await claudeHook(otherClaudeSess.dir, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(otherClaudeSess.name), "plan");
+    // Without CLAUDE_PID the unique nearest ancestry match is used
+    const noPidSess = mkClaudeSess("nopid");
+    await claudeHook(noPidSess.dir, "UserPromptSubmit", "acceptEdits", [], "");
+    assert.equal(rowMode(noPidSess.name), "auto");
 
     // Fill-only: the first reported mode sticks; later mid-session switches neither raise nor lower it
     const fillSess = mkClaudeSess("fill");
@@ -2737,6 +2757,11 @@ try {
     assert.equal(
       recordHarnessPermissionMode(permHookDb, { name: "no-such-agent", harness: "claude", mode: "plan" }).reason,
       "no_row"
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", pid: 1, harness: "claude", mode: "plan" })
+        .reason,
+      "pid_mismatch"
     );
     assert.equal(rowMode("claude-perm-null"), null);
   } finally {
