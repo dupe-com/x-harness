@@ -27,6 +27,18 @@ export const PERMISSION_RANK = Object.freeze({
 });
 export const DELIVER_MODES = ["passive", "wake_idle", "interrupt"];
 
+export function normalizeIdempotencyKey(key) {
+  if (key === undefined || key === null) return null;
+  const trimmed = String(key).trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 128) {
+    throw new Error(
+      `Invalid idempotency_key: length ${trimmed.length} exceeds maximum of 128 characters.`
+    );
+  }
+  return trimmed;
+}
+
 export function normalizePermissionMode(mode) {
   if (mode === undefined || mode === null || mode === "") return null;
   const s = String(mode).trim().toLowerCase();
@@ -503,10 +515,7 @@ export function createInboxSession(db, opts = {}) {
       );
     }
 
-    const cleanIdempotencyKey =
-      idempotencyKey !== undefined && idempotencyKey !== null && String(idempotencyKey).trim()
-        ? String(idempotencyKey).trim().slice(0, 128)
-        : null;
+    const cleanIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
     const cleanRequestId =
       requestId !== undefined && requestId !== null && String(requestId).trim()
         ? String(requestId).trim().slice(0, 128)
@@ -546,8 +555,12 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (cleanDeliverMode === "interrupt" && recipientRow && myPermissionMode) {
-      assertPermissionCeiling(myPermissionMode, recipientRow.permission_mode, `interrupting "${cleanTo}"`);
+    if (cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
+      assertPermissionCeiling(
+        myPermissionMode,
+        recipientRow.permission_mode,
+        `waking "${cleanTo}" (${cleanDeliverMode})`
+      );
     }
 
     const now = Date.now();
@@ -704,7 +717,7 @@ export function createInboxSession(db, opts = {}) {
     let notified = null;
     if (ws) {
       const coord = db.get(
-        `SELECT name, pid FROM agents
+        `SELECT name, pid, permission_mode FROM agents
          WHERE role = 'coordinator' AND workstream = ? AND name != ?
          ORDER BY last_seen_at DESC LIMIT 1`,
         ws,
@@ -715,11 +728,17 @@ export function createInboxSession(db, opts = {}) {
         const isBlocker = state === "stuck" || state === "needs_input";
         const priority = isBlocker ? "urgent" : "normal";
         const alertRequestId = cleanRequestId || (isBlocker ? `report:${myName}:${state}` : null);
+        const coordMode = normalizePermissionMode(coord.permission_mode);
+        const reportDeliverMode =
+          myPermissionMode && coordMode && PERMISSION_RANK[coordMode] > PERMISSION_RANK[myPermissionMode]
+            ? "passive"
+            : undefined;
         const sent = await sendMessage({
           to: coord.name,
           subject: `Report: ${myName} (${state})`,
           body,
           priority,
+          deliverMode: reportDeliverMode,
           requestId: alertRequestId ?? undefined,
         });
         notified = {

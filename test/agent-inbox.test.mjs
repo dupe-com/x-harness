@@ -1807,22 +1807,54 @@ try {
   const checkIdem = await agy1.callTool("inbox_check");
   assert.equal(checkIdem.data.count, 1);
 
-  // 16d. deliver_mode='interrupt' sends Escape before nudge when pane is busy
+  // 16d. deliver_mode='interrupt' sends Escape, re-captures to verify idle, then nudges
   const interruptCalls = [];
+  let escSent = false;
   const busyRunner = (cmd, args) => {
     interruptCalls.push([cmd, ...args]);
     if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
-    if (args[0] === "capture-pane") return { status: 0, stdout: "Thinking... (esc to interrupt)\n", stderr: "" };
+    if (args[0] === "send-keys" && args[3] === "Escape") {
+      escSent = true;
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    if (args[0] === "capture-pane") {
+      return {
+        status: 0,
+        stdout: escSent ? "────────────────────\n> \n────────────────────\n" : "Thinking... (esc to interrupt)\n",
+        stderr: "",
+      };
+    }
     return { status: 0, stdout: "", stderr: "" };
   };
   const noInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: busyRunner, allowInterrupt: false });
   assert.equal(noInt.nudged, false);
   assert.equal(noInt.reason, "busy_or_active");
   interruptCalls.length = 0;
+  escSent = false;
   const withInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: busyRunner, allowInterrupt: true });
   assert.equal(withInt.nudged, true);
   assert.equal(withInt.reason, "tmux_interrupted");
   assert.ok(interruptCalls.some((c) => c[1] === "send-keys" && c[4] === "Escape"));
+
+  // If pane stays busy after Escape, do NOT type nudge text or press Enter (stay queued/passive)
+  const stillBusyCalls = [];
+  const stillBusyRunner = (cmd, args) => {
+    stillBusyCalls.push([cmd, ...args]);
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") return { status: 0, stdout: "Thinking... (esc to interrupt)\n", stderr: "" };
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const notIdleAfterEsc = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: stillBusyRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(notIdleAfterEsc.nudged, false);
+  assert.equal(notIdleAfterEsc.reason, "interrupt_not_idle");
+  assert.equal(
+    stillBusyCalls.some((c) => c[1] === "send-keys" && (c[4] === "-l" || c[4] === "Enter")),
+    false,
+    "must not type nudge text if pane is not idle after Escape"
+  );
 
   // 16e. Stale alert auto-clear: builder reports needs_input, then resumes working -> coordinator unread alert cleared
   const alertRep = await claude.callTool("inbox_report", {
@@ -2023,14 +2055,23 @@ try {
       autoRegister: false,
     });
     fullSess.registerSelf("claude-full-access", "Full access builder", { permissionMode: "full" });
-    // Normal replies/reports from plan -> full are allowed (so reviewers can report back to coordinators)
+    // Passive replies from plan -> full are allowed (no pane wake)
     const okReply = await planSess.sendMessage({
       to: "claude-full-access",
       body: "Review findings ready",
       deliverMode: "passive",
     });
     assert.equal(okReply.deduplicated, false);
-    // Interrupting a broader-privilege session is still denied
+    // Any non-passive mode (wake_idle or interrupt) from plan -> full is denied
+    await assert.rejects(
+      () =>
+        planSess.sendMessage({
+          to: "claude-full-access",
+          body: "Wake up full session",
+          deliverMode: "wake_idle",
+        }),
+      /Permission escalation denied/
+    );
     await assert.rejects(
       () =>
         planSess.sendMessage({
@@ -2039,6 +2080,17 @@ try {
           deliverMode: "interrupt",
         }),
       /Permission escalation denied/
+    );
+    // Overlong idempotency_key (>128 chars) is rejected rather than silently truncated
+    await assert.rejects(
+      () =>
+        fullSess.sendMessage({
+          to: "agy-plan-only",
+          body: "Long key test",
+          deliverMode: "passive",
+          idempotencyKey: "k".repeat(129),
+        }),
+      /exceeds maximum of 128/
     );
     // Reverse direction (full -> plan) is allowed
     const okDown = await fullSess.sendMessage({
@@ -2168,6 +2220,16 @@ try {
           permissionMode: "full",
         }),
       /Permission escalation denied/
+    );
+    // Overlong idempotency_key (>128 chars) is rejected in startDelegation
+    await assert.rejects(
+      () =>
+        startDelegation(delDb, parentSess, {
+          harness: "agy",
+          task: "Long key delegate",
+          idempotencyKey: "d".repeat(129),
+        }),
+      /exceeds maximum of 128/
     );
 
     // Wait mode: returns inline result + executed_model, no redundant inbox message

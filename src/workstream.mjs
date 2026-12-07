@@ -205,6 +205,14 @@ export function nudgeIdleTmuxPane(
       });
       if (escRes.status !== 0) return { nudged: false, reason: "interrupt_failed" };
       sleepSyncMs(enterDelayMs);
+      // Re-capture after Escape and only type if the pane is now confirmed idle with an empty prompt
+      const postEscCap = runner("tmux", ["capture-pane", "-p", "-t", paneId, "-S", "-20"], {
+        encoding: "utf8",
+        timeout: 800,
+      });
+      if (postEscCap.status !== 0 || !isPaneIdleForNudge(postEscCap.stdout || "")) {
+        return { nudged: false, reason: "interrupt_not_idle" };
+      }
     }
 
     const sendText = runner("tmux", ["send-keys", "-t", paneId, "-l", nudgeText], {
