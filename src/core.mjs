@@ -80,7 +80,10 @@ function safeNormalizePermissionMode(mode) {
 /**
  * Record a permission ceiling reported by the harness itself (for example the
  * `permission_mode` field Claude Code puts in hook payloads) on an existing
- * agents row. Fills a NULL ceiling or lowers an existing one; never raises it.
+ * agents row. Fill-only: it records the mode at registration when nothing is
+ * recorded yet and never changes a recorded value. The one column is both the
+ * session's outgoing ceiling and its protection against being woken, so lowering
+ * it would weaken the second and raising it would weaken the first.
  * `mode` must already be canonical (plan/ask/auto/full).
  */
 export function recordHarnessPermissionMode(db, { name, harness, mode }) {
@@ -91,15 +94,11 @@ export function recordHarnessPermissionMode(db, { name, harness, mode }) {
     if (!row) return { updated: false, reason: "no_row" };
     if (harness && row.harness !== harness) return { updated: false, reason: "harness_mismatch" };
     const current = safeNormalizePermissionMode(row.permission_mode);
-    if (current !== null && PERMISSION_RANK[next] >= PERMISSION_RANK[current]) {
-      return {
-        updated: false,
-        permission_mode: current,
-        reason: next === current ? "unchanged" : "would_raise",
-      };
+    if (row.permission_mode !== null && row.permission_mode !== undefined) {
+      return { updated: false, permission_mode: current, reason: "already_recorded" };
     }
-    db.run("UPDATE agents SET permission_mode = ? WHERE name = ?", next, name);
-    return { updated: true, permission_mode: next, previous: current };
+    db.run("UPDATE agents SET permission_mode = ? WHERE name = ? AND permission_mode IS NULL", next, name);
+    return { updated: true, permission_mode: next };
   });
 }
 

@@ -552,7 +552,7 @@ function getProcessParentMap() {
   }
 }
 
-function resolveHookHandles(candidates) {
+function resolveHookHandles(candidates, { requireAncestry = false } = {}) {
   if (candidates.length === 0) return [];
 
   const pidMap = getProcessParentMap();
@@ -579,6 +579,7 @@ function resolveHookHandles(candidates) {
     }
   }
 
+  if (requireAncestry) return [];
   // Only fall back to cwd matching when unambiguous; never block on a sibling session's unread.
   return candidates.length === 1 ? [candidates[0].name] : [];
 }
@@ -725,12 +726,13 @@ export async function runHook(argv) {
       const session = createInboxSession(db, { autoRegister: false });
 
       let handles;
+      let candidates = [];
       const explicitName = typeof flags.name === "string" && flags.name.trim();
       if (explicitName) {
         handles = [explicitName];
       } else {
         const online = session.listAgents(false);
-        const candidates = online.filter((a) => {
+        candidates = online.filter((a) => {
           if (a.harness !== harness) return false;
           if (!targetCwd) return true;
           return normalizePath(a.cwd) === targetCwd;
@@ -739,12 +741,13 @@ export async function runHook(argv) {
       }
 
       // Claude Code reports the live permission mode on UserPromptSubmit/Stop (not SessionStart).
-      // Record it only for a session matched by process ancestry, never via --name, and only downward.
-      if (harness === "claude" && !explicitName && handles.length === 1) {
-        const harnessMode = normalizeCanonicalCeiling(payload.permission_mode);
-        if (harnessMode) {
+      // Fill-only, and only for a session matched by process ancestry (never the cwd fallback or --name).
+      const harnessMode = harness === "claude" ? normalizeCanonicalCeiling(payload.permission_mode) : null;
+      if (harnessMode && !explicitName) {
+        const owners = resolveHookHandles(candidates, { requireAncestry: true });
+        if (owners.length === 1) {
           try {
-            recordHarnessPermissionMode(db, { name: handles[0], harness: "claude", mode: harnessMode });
+            recordHarnessPermissionMode(db, { name: owners[0], harness: "claude", mode: harnessMode });
           } catch {
             // Fail-open
           }

@@ -2607,6 +2607,7 @@ try {
         branch: null,
         tmuxTarget: null,
         autoRegister: false,
+        permissionMode: null,
         ...opts,
       });
       sess.registerSelf(name, null);
@@ -2659,16 +2660,21 @@ try {
     await claudeHook(namedSess.dir, "UserPromptSubmit", "plan", ["--name", namedSess.name]);
     assert.equal(rowMode(namedSess.name), null);
 
-    // The hook lowers a recorded ceiling but never raises it
-    const lowerSess = mkClaudeSess("lower");
-    await claudeHook(lowerSess.dir, "UserPromptSubmit", "default");
-    assert.equal(rowMode(lowerSess.name), "ask");
-    await claudeHook(lowerSess.dir, "UserPromptSubmit", "bypassPermissions");
-    assert.equal(rowMode(lowerSess.name), "ask");
-    await claudeHook(lowerSess.dir, "UserPromptSubmit", "plan");
-    assert.equal(rowMode(lowerSess.name), "plan");
-    await claudeHook(lowerSess.dir, "Stop", "acceptEdits");
-    assert.equal(rowMode(lowerSess.name), "plan");
+    // A session matched only by the cwd fallback (no process-ancestry link) is never written
+    const unrelatedSess = mkClaudeSess("unrelated", { pid: 1 });
+    await claudeHook(unrelatedSess.dir, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(unrelatedSess.name), null);
+
+    // Fill-only: the first reported mode sticks; later mid-session switches neither raise nor lower it
+    const fillSess = mkClaudeSess("fill");
+    await claudeHook(fillSess.dir, "UserPromptSubmit", "default");
+    assert.equal(rowMode(fillSess.name), "ask");
+    await claudeHook(fillSess.dir, "UserPromptSubmit", "bypassPermissions");
+    assert.equal(rowMode(fillSess.name), "ask");
+    await claudeHook(fillSess.dir, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(fillSess.name), "ask");
+    await claudeHook(fillSess.dir, "Stop", "acceptEdits");
+    assert.equal(rowMode(fillSess.name), "ask");
 
     // The owning session adopts the hook-recorded ceiling: re-register keeps it and cannot raise it
     const staleSess = mkClaudeSess("stale");
@@ -2699,15 +2705,25 @@ try {
       /Permission escalation denied/
     );
 
-    // An env/launcher ceiling is kept when the hook reports a broader mode; explicit args still win downward
+    // An env/launcher ceiling is never changed by the hook; explicit args still win downward
     const envSess = mkClaudeSess("env", { permissionMode: "auto" });
     assert.equal(rowMode(envSess.name), "auto");
     await claudeHook(envSess.dir, "UserPromptSubmit", "bypassPermissions");
     assert.equal(rowMode(envSess.name), "auto");
+    await claudeHook(envSess.dir, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(envSess.name), "auto");
+    assert.throws(
+      () => envSess.sess.registerSelf(envSess.name, "explicit raise", { permissionMode: "full" }),
+      /Permission escalation denied/
+    );
     envSess.sess.registerSelf(envSess.name, "explicit lower", { permissionMode: "plan" });
     assert.equal(rowMode(envSess.name), "plan");
     await claudeHook(envSess.dir, "UserPromptSubmit", "acceptEdits");
     assert.equal(rowMode(envSess.name), "plan");
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: envSess.name, harness: "claude", mode: "plan" }).reason,
+      "already_recorded"
+    );
 
     // Direct API: harness mismatch, unknown mode and missing row are no-ops
     assert.equal(
