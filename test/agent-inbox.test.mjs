@@ -2847,7 +2847,7 @@ try {
       "no_row"
     );
     assert.equal(
-      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", pid: 1, harness: "claude", mode: "plan" })
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", pid: 999998, harness: "claude", mode: "plan" })
         .reason,
       "pid_mismatch"
     );
@@ -2977,6 +2977,18 @@ try {
       recordHarnessPermissionMode(permHookDb, { name: "claude-perm-gone", pid: 999999, harness: "claude", mode: "plan" }).reason,
       "no_row"
     );
+    // ...also when another session has taken the old handle since
+    const squatter = await mkClaudeSess("live-squat", { permissionMode: "plan" });
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: squatter.name, pid: downPid, harness: "claude", mode: "plan" })
+        .live_permission_mode,
+      "plan"
+    );
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    assert.equal(rowLive(squatter.name), null);
+    // Inherited object keys are not permission modes
+    assert.throws(() => normalizePermissionMode("constructor"), /Invalid permission_mode/);
+    assert.throws(() => normalizePermissionMode("__proto__"), /Invalid permission_mode/);
 
     // An invalid stored live mode on the recipient fails closed rather than lowering protection
     permHookDb.run("UPDATE agents SET live_permission_mode = 'bogus' WHERE name = ?", planPeer.name);

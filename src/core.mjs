@@ -51,7 +51,7 @@ export function normalizePermissionMode(mode) {
   if (mode === undefined || mode === null || mode === "") return null;
   const s = String(mode).trim().toLowerCase();
   if (s === "default" || s === "none") return null;
-  if (s in PERMISSION_RANK) return s;
+  if (Object.hasOwn(PERMISSION_RANK, s)) return s;
   throw new Error(
     `Invalid permission_mode "${mode}". Expected one of: ${PERMISSION_MODES.join(", ")}.`
   );
@@ -123,9 +123,12 @@ export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
   const findRow = () => {
     const cols = "id, pid, harness, permission_mode, live_permission_mode";
     const byName = db.get(`SELECT ${cols} FROM agents WHERE name = ?`, name);
-    if (byName || pid === undefined) return byName;
-    const byPid = db.all(`SELECT ${cols} FROM agents WHERE pid = ?`, pid);
-    return byPid.length === 1 ? byPid[0] : null;
+    if (byName && (pid === undefined || byName.pid === pid)) return byName;
+    if (pid !== undefined) {
+      const byPid = db.all(`SELECT ${cols} FROM agents WHERE pid = ?`, pid);
+      if (byPid.length === 1) return byPid[0];
+    }
+    return byName;
   };
   const peek = findRow();
   if (!peek) return { updated: false, reason: "no_row" };
@@ -712,18 +715,19 @@ export function createInboxSession(db, opts = {}) {
       cleanTo === "*"
         ? null
         : db.get(
-            "SELECT name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode FROM agents WHERE name = ?",
+            "SELECT id, name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode FROM agents WHERE name = ?",
             cleanTo
           );
 
     if (cleanDeliverMode !== "passive" && recipientRow) {
       // Read both sides' modes in one statement so the check compares one snapshot.
+      // Match the recipient by row id, so the check is on the session whose pane gets woken.
       let pair = [];
       try {
         pair = db.all(
-          "SELECT id, name, permission_mode, live_permission_mode FROM agents WHERE id = ? OR name = ?",
+          "SELECT id, permission_mode, live_permission_mode FROM agents WHERE id IN (?, ?)",
           sessionId,
-          cleanTo
+          recipientRow.id
         );
       } catch (err) {
         throw new Error(
@@ -731,7 +735,7 @@ export function createInboxSession(db, opts = {}) {
         );
       }
       const ownRow = pair.find((r) => r.id === sessionId) ?? null;
-      const target = pair.find((r) => r.name === cleanTo) ?? recipientRow;
+      const target = pair.find((r) => r.id === recipientRow.id) ?? recipientRow;
       const outgoing = syncPermissionFromDb({ strict: true, ownRow });
       if (outgoing) {
         // The recipient is protected by the broader of its recorded and live modes.
