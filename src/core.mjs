@@ -494,21 +494,18 @@ export function createInboxSession(db, opts = {}) {
     }
   }
 
-  async function sendMessageInternal(
-    {
-      to,
-      body,
-      subject,
-      threadId,
-      priority = "normal",
-      waitForReplySeconds,
-      wake = true,
-      deliverMode,
-      idempotencyKey,
-      requestId,
-    },
-    { bypassCeiling = false } = {}
-  ) {
+  async function sendMessage({
+    to,
+    body,
+    subject,
+    threadId,
+    priority = "normal",
+    waitForReplySeconds,
+    wake = true,
+    deliverMode,
+    idempotencyKey,
+    requestId,
+  }) {
     const cleanTo = to === "*" ? "*" : sanitizeSegment(to, MAX_HANDLE_LEN);
     if (!cleanTo) throw new Error("Recipient 'to' is required (agent handle or '*').");
     if (!body || !String(body).trim()) throw new Error("Message 'body' cannot be empty.");
@@ -563,7 +560,7 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (!bypassCeiling && cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
+    if (cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
       assertPermissionCeiling(
         myPermissionMode,
         recipientRow.permission_mode,
@@ -660,10 +657,6 @@ export function createInboxSession(db, opts = {}) {
     return result;
   }
 
-  async function sendMessage(params) {
-    return sendMessageInternal(params, { bypassCeiling: false });
-  }
-
   async function reportStatus({ state, note, prUrl, workstream, requestId } = {}) {
     if (!VALID_STATES.has(state)) {
       throw new Error(`Invalid state "${state}". Expected one of: ${[...VALID_STATES].join(", ")}.`);
@@ -746,19 +739,14 @@ export function createInboxSession(db, opts = {}) {
         const isBlocker = state === "stuck" || state === "needs_input";
         const priority = isBlocker ? "urgent" : "normal";
         const alertRequestId = cleanRequestId || (isBlocker ? `report:${myName}:${state}` : null);
-        // Exempt builder -> own registered workstream coordinator status reports from the wake ceiling:
-        // the nudge only types fixed text ("Check x-harness inbox") with zero sender content.
-        const sent = await sendMessageInternal(
-          {
-            to: coord.name,
-            subject: `Report: ${myName} (${state})`,
-            body,
-            priority,
-            deliverMode: "wake_idle",
-            requestId: alertRequestId ?? undefined,
-          },
-          { bypassCeiling: true }
-        );
+        const sent = await sendMessage({
+          to: coord.name,
+          subject: `Report: ${myName} (${state})`,
+          body,
+          priority,
+          deliverMode: "wake_idle",
+          requestId: alertRequestId ?? undefined,
+        });
         notified = {
           coordinator: coord.name,
           message_id: sent.message_id,

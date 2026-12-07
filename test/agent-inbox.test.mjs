@@ -2164,7 +2164,7 @@ try {
       /exceeds maximum of 128/
     );
 
-    // P1 regression: auto builder -> full coordinator needs_input report stays wake_idle (exempt from ceiling)
+    // reportStatus wakes obey the normal permission ceiling (no bypass)
     const fullCoord = createInboxSession(permDb, {
       harness: "claude",
       role: "coordinator",
@@ -2187,15 +2187,88 @@ try {
       role: "builder",
       workstream: "p1ws",
     });
-    const p1Report = await autoBuilder.reportStatus({
-      state: "needs_input",
-      note: "Need schema approval",
+    await assert.rejects(
+      () =>
+        autoBuilder.reportStatus({
+          state: "needs_input",
+          note: "Need schema approval",
+        }),
+      /Permission escalation denied/
+    );
+    // Case (a): builder switching workstream via registerSelf cannot wake another workstream's higher-privilege coordinator
+    const otherFullCoord = createInboxSession(permDb, {
+      harness: "claude",
+      role: "coordinator",
+      workstream: "other-ws",
+      permissionMode: "full",
+      autoRegister: false,
     });
-    assert.equal(p1Report.notified?.coordinator, "claude-p1ws-coord");
-    assert.equal(p1Report.notified?.deliver_mode, "wake_idle");
-    assert.ok(typeof p1Report.notified?.wake === "string");
-    assert.ok(p1Report.next.includes("queued for coordinator (wake:"));
-    // P1: inbox_report cannot switch workstream to wake another workstream's coordinator
+    otherFullCoord.registerSelf("claude-other-ws-coord", "Other full coordinator", {
+      role: "coordinator",
+      workstream: "other-ws",
+    });
+    const switchingBuilder = createInboxSession(permDb, {
+      harness: "agy",
+      role: "builder",
+      workstream: "p1ws",
+      permissionMode: "auto",
+      autoRegister: false,
+    });
+    switchingBuilder.registerSelf("agy-switch-builder", "Switching builder", {
+      role: "builder",
+      workstream: "p1ws",
+    });
+    switchingBuilder.registerSelf("agy-switch-builder", "Switched to other-ws", {
+      role: "builder",
+      workstream: "other-ws",
+    });
+    await assert.rejects(
+      () =>
+        switchingBuilder.reportStatus({
+          state: "needs_input",
+          note: "Attempted wake after registerSelf workstream switch",
+        }),
+      /Permission escalation denied/
+    );
+    // Case (b): non-builder (solo) session cannot bypass the ceiling via reportStatus
+    const soloReporter = createInboxSession(permDb, {
+      harness: "agy",
+      role: "solo",
+      workstream: "p1ws",
+      permissionMode: "plan",
+      autoRegister: false,
+    });
+    soloReporter.registerSelf("agy-p1ws-solo", "Plan solo reporter", {
+      role: "solo",
+      workstream: "p1ws",
+    });
+    await assert.rejects(
+      () =>
+        soloReporter.reportStatus({
+          state: "needs_input",
+          note: "Non-builder report attempt",
+        }),
+      /Permission escalation denied/
+    );
+    // Compatible permission level (full -> full) still notifies coordinator with wake_idle
+    const fullBuilder = createInboxSession(permDb, {
+      harness: "agy",
+      role: "builder",
+      workstream: "p1ws",
+      permissionMode: "full",
+      autoRegister: false,
+    });
+    fullBuilder.registerSelf("agy-p1ws-full-builder", "Full builder", {
+      role: "builder",
+      workstream: "p1ws",
+    });
+    const okFullReport = await fullBuilder.reportStatus({
+      state: "needs_input",
+      note: "Same-ceiling report",
+    });
+    assert.equal(okFullReport.notified?.coordinator, "claude-p1ws-coord");
+    assert.equal(okFullReport.notified?.deliver_mode, "wake_idle");
+    // inbox_report still forbids changing workstream directly
     await assert.rejects(
       () =>
         autoBuilder.reportStatus({
@@ -2205,7 +2278,7 @@ try {
         }),
       /Cannot change workstream via inbox_report/
     );
-    // P1: public sendMessage ignores any _bypassCeiling property
+    // Public sendMessage ignores any _bypassCeiling property
     await assert.rejects(
       () =>
         planSess.sendMessage({
