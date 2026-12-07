@@ -4,19 +4,25 @@ Everything below is **opt-in**. You don't need any of it to use `x-harness` for 
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design.
 
-## All 14 MCP Tools
+## All 18 MCP Tools (Role-Scoped by Default)
 
-### Messaging & Presence
+Solo and builder sessions see the 12 core tools upfront (keeping `coord_*` and `orch_*` schemas out of everyday context). Registering as `role: "coordinator"` / `"orchestrator"` or calling `xharness_tool_search` unlocks the rest dynamically via `notifications/tools/list_changed` (set `X_HARNESS_ALL_TOOLS=1` to always list all 18). Any tool can also be called via the shell fallback `x-harness call <tool> '<json>'`.
+
+### Messaging, Delegation & Presence (Core)
 | Tool | Purpose |
 | :--- | :--- |
-| `inbox_whoami` | Show handle, harness, role, workstream, branch, state, and unread count |
-| `inbox_register` | Claim a short handle (e.g. `claude-api`, `agy-review`), summary, role, workstream, or PR URL |
-| `inbox_list_agents` | List live sessions across harnesses with role, workstream emoji, state, and who-owes-whom reply status |
-| `inbox_send` | Direct message or `"*"` broadcast (optional `wait_for_reply_seconds`) |
-| `inbox_check` | Read unread messages (marks read by default) |
+| `inbox_whoami` | Show handle, harness, role, permission_mode, workstream, branch, state, and unread count |
+| `inbox_register` | Claim a short handle (e.g. `claude-api`, `agy-review`), summary, role, permission_mode (`plan`/`ask`/`auto`/`full`), workstream, or PR URL |
+| `inbox_list_agents` | List live sessions across harnesses with role, permission_mode, workstream emoji, state, and who-owes-whom reply status |
+| `inbox_send` | Direct message or `"*"` broadcast with `deliver_mode` (`passive`/`wake_idle`/`interrupt`), `idempotency_key`, `request_id`, anti-polling `next` hint, and optional `wait_for_reply_seconds` |
+| `inbox_check` | Read unread messages (marks read by default; skips already-resolved stale alerts) |
 | `inbox_wait` | Block up to 110s until a new unread message arrives |
-| `inbox_report` | Report builder status (`working`, `idle`, `stuck`, `needs_input`, `done` + PR URL); logs board event & alerts live coordinator |
+| `inbox_report` | Report builder status (`working`, `waiting_for_children`, `idle`, `stuck`, `needs_input`, `done` + PR URL); logs board event, alerts coordinator, and auto-clears stale blocker alerts on recovery |
+| `inbox_delegate` | Spawn a fresh headless one-shot task in another harness/model (`agy`, `claude`, `codex`, `opencode`, `cursor`) with optional `isolation: "worktree"`, monotonic permission ceilings, `idempotency_key`, and `async`/`wait` modes |
+| `inbox_delegate_status` | Inspect one delegated task (marks result delivered) or list recent delegations with `work_state` (`working` / `waiting_for_children` / `result_available`) |
+| `inbox_delegate_cancel` | Stop a running delegated task by `task_id` |
 | `memory_info` | Return canonical memory directory, `MEMORY.md` content, and topic files for the current repo |
+| `xharness_tool_search` | Dynamically load optional `coord_*` / `orch_*` tools on demand |
 
 ### Workstream Coordination & Orchestration
 | Tool | Purpose |

@@ -30,6 +30,7 @@ import {
   updateWorkstreamStatus,
 } from "./coord.mjs";
 import { openDatabase, resolveDbPath } from "./db.mjs";
+import { ALL_TOOLS, createToolDispatcher } from "./mcp-server.mjs";
 import {
   consumeAndFormatHandoffContext,
   evaluateMemoryBudget,
@@ -1800,6 +1801,8 @@ export async function runLaunch(argv) {
     name: typeof flags.name === "string" ? flags.name : nameArg,
     harness: typeof flags.harness === "string" ? flags.harness : "claude",
     role: typeof flags.role === "string" ? flags.role : undefined,
+    permissionMode:
+      typeof flags["permission-mode"] === "string" ? flags["permission-mode"] : undefined,
     workstream:
       typeof flags.workstream === "string"
         ? flags.workstream
@@ -1876,6 +1879,87 @@ export async function runPrWatch(argv) {
       if (!intervalSec || flags.once) break;
       await sleep(intervalSec * 1000);
     } while (true);
+  } finally {
+    db.close();
+  }
+}
+
+export async function runCall(argv) {
+  const flags = parseFlags(argv);
+  const [toolName, rawJson] = flags._;
+
+  if (flags.list || toolName === "--list") {
+    const list = ALL_TOOLS.map((t) => ({ name: t.name, description: t.description }));
+    if (flags.json) {
+      console.log(JSON.stringify({ count: list.length, tools: list }, null, 2));
+    } else {
+      for (const t of list) {
+        console.log(`${t.name}  —  ${t.description}`);
+      }
+    }
+    return;
+  }
+
+  if (!toolName) {
+    console.error(
+      "Usage: x-harness call <tool_name> ['<json_args>'] [--name <handle>] [--harness <h>] [--role <r>] [--permission-mode <m>]\n       x-harness call --list [--json]"
+    );
+    process.exit(2);
+  }
+
+  let jsonText = rawJson;
+  if ((!jsonText || jsonText === "-") && !process.stdin.isTTY) {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    const stdinStr = Buffer.concat(chunks).toString("utf8").trim();
+    if (stdinStr) jsonText = stdinStr;
+  }
+
+  let parsedArgs = {};
+  if (jsonText && jsonText !== "-") {
+    try {
+      parsedArgs = JSON.parse(jsonText);
+    } catch (err) {
+      console.error(`Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
+    }
+    if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+      console.error("Tool arguments must be a JSON object.");
+      process.exit(2);
+    }
+  }
+
+  const db = await openDatabase(resolveDbPath());
+  try {
+    const handle = typeof flags.name === "string" ? flags.name : undefined;
+    const harness =
+      typeof flags.harness === "string"
+        ? flags.harness
+        : process.env.X_HARNESS_HARNESS || "cli";
+    const role = typeof flags.role === "string" ? flags.role : undefined;
+    const permissionMode =
+      typeof flags["permission-mode"] === "string" ? flags["permission-mode"] : undefined;
+    const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd();
+
+    const session = createInboxSession(db, {
+      harness,
+      cwd,
+      role,
+      permissionMode,
+      autoRegister: false,
+    });
+    if (handle) {
+      session.registerSelf(handle, undefined, { role, permissionMode });
+    } else if (role || permissionMode) {
+      session.registerSelf(session.name, undefined, { role, permissionMode });
+    }
+
+    const dispatch = createToolDispatcher(db, session);
+    const result = await dispatch(toolName, parsedArgs);
+    console.log(JSON.stringify(result, null, 2));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
   } finally {
     db.close();
   }

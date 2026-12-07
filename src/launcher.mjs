@@ -187,6 +187,7 @@ export function buildLaunchPlan({
   harness = "claude",
   role,
   workstream,
+  permissionMode,
   cwd = process.cwd(),
   prompt,
   model,
@@ -234,6 +235,7 @@ export function buildLaunchPlan({
     X_HARNESS_HARNESS: harness,
     X_HARNESS_ROLE: resolvedRole,
     ...(resolvedWs ? { X_HARNESS_WORKSTREAM: resolvedWs } : {}),
+    ...(permissionMode ? { X_HARNESS_PERMISSION_MODE: String(permissionMode).trim().toLowerCase() } : {}),
   };
 
   const envPrefix = Object.entries(env)

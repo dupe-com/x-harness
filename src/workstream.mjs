@@ -138,7 +138,7 @@ function sleepSyncMs(ms) {
 export function nudgeIdleTmuxPane(
   tmuxTarget,
   nudgeText = "Check x-harness inbox",
-  { runner = spawnSync, enterDelayMs = runner === spawnSync ? 120 : 0 } = {}
+  { runner = spawnSync, enterDelayMs = runner === spawnSync ? 120 : 0, allowInterrupt = false } = {}
 ) {
   const paneId = extractTmuxPaneId(tmuxTarget);
   if (!paneId) return { nudged: false, reason: "invalid_target" };
@@ -158,8 +158,18 @@ export function nudgeIdleTmuxPane(
       timeout: 800,
     });
     if (capRes.status !== 0) return { nudged: false, reason: "capture_failed" };
-    if (!isPaneIdleForNudge(capRes.stdout || "")) {
-      return { nudged: false, reason: "busy_or_active" };
+    const idle = isPaneIdleForNudge(capRes.stdout || "");
+    if (!idle) {
+      if (!allowInterrupt) {
+        return { nudged: false, reason: "busy_or_active" };
+      }
+      // Explicit interrupt mode: send Escape once to step out of active generation, then wait briefly
+      const escRes = runner("tmux", ["send-keys", "-t", paneId, "Escape"], {
+        encoding: "utf8",
+        timeout: 800,
+      });
+      if (escRes.status !== 0) return { nudged: false, reason: "interrupt_failed" };
+      sleepSyncMs(enterDelayMs);
     }
 
     const sendText = runner("tmux", ["send-keys", "-t", paneId, "-l", nudgeText], {
@@ -178,7 +188,7 @@ export function nudgeIdleTmuxPane(
     });
     if (sendEnter.status !== 0) return { nudged: false, reason: "enter_failed" };
 
-    return { nudged: true, reason: "tmux_nudged", pane_id: paneId };
+    return { nudged: true, reason: idle ? "tmux_nudged" : "tmux_interrupted", pane_id: paneId };
   } catch {
     return { nudged: false, reason: "tmux_error" };
   }
@@ -301,7 +311,7 @@ export function bucketForAgent(agent) {
     return "needs_you";
   }
   if (state === "done") return "done";
-  if (state === "working") return "working";
+  if (state === "working" || state === "waiting_for_children") return "working";
   return "idle";
 }
 
