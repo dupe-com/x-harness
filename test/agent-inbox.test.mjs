@@ -2056,6 +2056,23 @@ try {
   });
   assert.equal(codexLaunch.env.X_HARNESS_PERMISSION_MODE, "auto");
   assert.ok(codexLaunch.args.includes("--sandbox") && codexLaunch.args.includes("workspace-write"));
+  assert.ok(
+    codexLaunch.unset_env.includes("X_HARNESS_DELEGATE_TASK_ID"),
+    "launcher must clear X_HARNESS_DELEGATE_TASK_ID for non-delegated launches"
+  );
+  assert.ok(
+    codexLaunch.shell_command.startsWith("env -u X_HARNESS_DELEGATE_TASK_ID "),
+    "shell_command must unset X_HARNESS_DELEGATE_TASK_ID"
+  );
+  const preserveDelLaunch = buildLaunchPlan({
+    harness: "agy",
+    role: "builder",
+    workstream: "agy",
+    preserveDelegateEnv: true,
+    tmuxSession: null,
+  });
+  assert.deepEqual(preserveDelLaunch.unset_env, []);
+  assert.equal(preserveDelLaunch.shell_command.includes("-u X_HARNESS_DELEGATE_TASK_ID"), false);
 
   const permDb = await openDatabase(DB_PATH);
   try {
