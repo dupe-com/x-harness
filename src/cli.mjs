@@ -585,15 +585,15 @@ function resolveHookHandles(
 }
 
 /**
- * The session whose permission mode a Claude hook may record: a unique match by
- * process ancestry (never the cwd fallback). When Claude exports CLAUDE_PID (its
- * own pid) to hooks, the session's MCP server must be a direct child of that
- * process, so an outer Claude never receives a nested run's mode.
+ * The session whose permission mode a Claude hook may record: the one live claude
+ * row whose MCP server is a direct child of the Claude process that ran the hook
+ * (CLAUDE_PID, which Claude Code exports to hooks). Without CLAUDE_PID nothing is
+ * recorded, so an outer Claude can never receive a nested run's mode.
  */
-function resolvePermissionOwner(matched, env = process.env) {
+function resolvePermissionOwner(agents, pidMap, env = process.env) {
   const claudePid = Number.parseInt(String(env.CLAUDE_PID ?? ""), 10);
-  const owners =
-    Number.isInteger(claudePid) && claudePid > 0 ? matched.filter((m) => m.ppid === claudePid) : matched;
+  if (!pidMap || !Number.isInteger(claudePid) || claudePid <= 1) return null;
+  const owners = agents.filter((a) => a.harness === "claude" && pidMap.get(a.pid) === claudePid);
   return owners.length === 1 ? owners[0] : null;
 }
 
@@ -739,26 +739,28 @@ export async function runHook(argv) {
       const session = createInboxSession(db, { autoRegister: false });
 
       let handles;
-      let matched = [];
+      let online = [];
+      let pidMap = null;
       const explicitName = typeof flags.name === "string" && flags.name.trim();
+      // Claude Code reports the live permission mode on UserPromptSubmit/Stop (not SessionStart).
+      const harnessMode =
+        harness === "claude" && !explicitName ? normalizeCanonicalCeiling(payload.permission_mode) : null;
       if (explicitName) {
         handles = [explicitName];
       } else {
-        const online = session.listAgents(false);
+        online = session.listAgents(false);
         const candidates = online.filter((a) => {
           if (a.harness !== harness) return false;
           if (!targetCwd) return true;
           return normalizePath(a.cwd) === targetCwd;
         });
-        matched = candidates.length > 0 ? matchHookAncestry(candidates, getProcessParentMap()) : [];
-        handles = resolveHookHandles(candidates, matched);
+        if (candidates.length > 0 || harnessMode) pidMap = getProcessParentMap();
+        handles = resolveHookHandles(candidates, matchHookAncestry(candidates, pidMap));
       }
 
-      // Claude Code reports the live permission mode on UserPromptSubmit/Stop (not SessionStart).
-      // Fill-only, and only for the session matched by process ancestry (never the cwd fallback or --name).
-      const harnessMode = harness === "claude" ? normalizeCanonicalCeiling(payload.permission_mode) : null;
-      const owner = harnessMode && !explicitName ? resolvePermissionOwner(matched) : null;
-      if (owner) {
+      // Fill-only, and only for the session owned by this hook's own Claude process (never --name).
+      const owner = harnessMode ? resolvePermissionOwner(online, pidMap) : null;
+      if (owner && owner.permission_mode == null) {
         try {
           recordHarnessPermissionMode(db, { name: owner.name, pid: owner.pid, harness: "claude", mode: harnessMode });
         } catch {

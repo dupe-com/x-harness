@@ -2596,11 +2596,37 @@ try {
 
   const permHookDb = await openDatabase(DB_PATH);
   const permHookDirs = [];
+  const permHookProcs = [];
   try {
-    const mkClaudeSess = (label, opts = {}) => {
+    // Each fake session gets its own stand-in Claude process (a `sh`) with a child `sleep` as the
+    // session's MCP server pid, mirroring a real Claude -> MCP server parent link (CLAUDE_PID).
+    const spawnFakeClaude = () =>
+      new Promise((resolveSpawn, rejectSpawn) => {
+        const proc = spawn("sh", ["-c", "sleep 300 & echo $!; wait"], { stdio: ["ignore", "pipe", "ignore"] });
+        permHookProcs.push(proc);
+        let buf = "";
+        proc.stdout.setEncoding("utf8");
+        proc.stdout.on("data", (d) => {
+          buf += d;
+          const line = buf.split("\n")[0].trim();
+          if (buf.includes("\n") && /^\d+$/.test(line)) {
+            permHookProcs.push({ kill: () => { try { process.kill(Number(line)); } catch {} } });
+            resolveSpawn({ claudePid: proc.pid, mcpPid: Number(line) });
+          }
+        });
+        proc.on("error", rejectSpawn);
+      });
+    const mkClaudeSess = async (label, opts = {}) => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), `xh-perm-${label}-`)));
       permHookDirs.push(dir);
       const name = `claude-perm-${label}`;
+      let pid = opts.pid;
+      let claudePid = null;
+      if (pid === undefined) {
+        const fake = await spawnFakeClaude();
+        pid = fake.mcpPid;
+        claudePid = fake.claudePid;
+      }
       const sess = createInboxSession(permHookDb, {
         harness: "claude",
         cwd: dir,
@@ -2609,27 +2635,23 @@ try {
         autoRegister: false,
         permissionMode: null,
         ...opts,
+        pid,
       });
       sess.registerSelf(name, null);
-      return { sess, dir, name };
+      return { sess, dir, name, claudePid };
     };
     const rowMode = (name) =>
       permHookDb.get("SELECT permission_mode FROM agents WHERE name = ?", name)?.permission_mode ?? null;
-    // In-process sessions use the test's pid, so their "Claude" parent is the test's parent process.
-    const testParentPid = Number(
-      spawnSync("ps", ["-o", "ppid=", "-p", String(process.pid)], { encoding: "utf8" }).stdout.trim()
-    );
-    assert.ok(testParentPid > 0);
-    const claudeHook = (dir, event, mode, extraArgs = [], claudePid = String(testParentPid)) =>
+    const claudeHook = (target, event, mode, { args: extraArgs = [], claudePid = target.claudePid, cwd } = {}) =>
       runHookCmd(
         ["--harness", "claude", "--event", event, "--no-handoff", ...extraArgs],
         {
           session_id: "test-session",
-          cwd: dir,
+          cwd: cwd ?? target.dir,
           hook_event_name: event,
           ...(mode !== undefined ? { permission_mode: mode } : {}),
         },
-        { CLAUDE_PID: claudePid }
+        { CLAUDE_PID: claudePid === null || claudePid === undefined ? "999997" : String(claudePid) }
       );
 
     // Each real Claude Code mode maps to the canonical ceiling
@@ -2641,64 +2663,70 @@ try {
       ["bypassPermissions", "full"],
     ];
     for (const [claudeMode, expected] of claudeModeCases) {
-      const s = mkClaudeSess(`map-${claudeMode.toLowerCase()}`);
+      const s = await mkClaudeSess(`map-${claudeMode.toLowerCase()}`);
       assert.equal(rowMode(s.name), null);
-      const res = await claudeHook(s.dir, "UserPromptSubmit", claudeMode);
+      const res = await claudeHook(s, "UserPromptSubmit", claudeMode);
       assert.equal(res.code, 0);
       assert.equal(rowMode(s.name), expected, `Claude mode ${claudeMode} should record ${expected}`);
       assert.equal(s.sess.permissionMode, expected);
     }
 
     // Stop payloads carry permission_mode too
-    const stopSess = mkClaudeSess("stop");
-    await claudeHook(stopSess.dir, "Stop", "plan");
+    const stopSess = await mkClaudeSess("stop");
+    await claudeHook(stopSess, "Stop", "plan");
     assert.equal(rowMode(stopSess.name), "plan");
 
     // SessionStart has no permission_mode; a missing or unknown mode stays NULL (never invented)
-    const nullSess = mkClaudeSess("null");
-    await claudeHook(nullSess.dir, "SessionStart", undefined);
+    const nullSess = await mkClaudeSess("null");
+    await claudeHook(nullSess, "SessionStart", undefined);
     assert.equal(rowMode(nullSess.name), null);
-    await claudeHook(nullSess.dir, "UserPromptSubmit", undefined);
+    await claudeHook(nullSess, "UserPromptSubmit", undefined);
     assert.equal(rowMode(nullSess.name), null);
-    await claudeHook(nullSess.dir, "UserPromptSubmit", "dontAsk");
+    await claudeHook(nullSess, "UserPromptSubmit", "dontAsk");
     assert.equal(rowMode(nullSess.name), null);
     assert.equal(nullSess.sess.permissionMode, null);
 
     // --name never records a mode (only a session matched by process ancestry does)
-    const namedSess = mkClaudeSess("named");
-    await claudeHook(namedSess.dir, "UserPromptSubmit", "plan", ["--name", namedSess.name]);
+    const namedSess = await mkClaudeSess("named");
+    await claudeHook(namedSess, "UserPromptSubmit", "plan", { args: ["--name", namedSess.name] });
     assert.equal(rowMode(namedSess.name), null);
 
-    // A session matched only by the cwd fallback (no process-ancestry link) is never written
-    const unrelatedSess = mkClaudeSess("unrelated", { pid: 1 });
-    await claudeHook(unrelatedSess.dir, "UserPromptSubmit", "plan");
+    // A session not owned by the hook's Claude process (even if alone in the cwd) is never written
+    const unrelatedSess = await mkClaudeSess("unrelated", { pid: 1 });
+    await claudeHook(unrelatedSess, "UserPromptSubmit", "plan");
     assert.equal(rowMode(unrelatedSess.name), null);
 
     // CLAUDE_PID pins the owner: a hook whose Claude process is not the session's parent records nothing
-    const otherClaudeSess = mkClaudeSess("otherclaude");
-    await claudeHook(otherClaudeSess.dir, "UserPromptSubmit", "plan", [], "999999");
+    const otherClaudeSess = await mkClaudeSess("otherclaude");
+    await claudeHook(otherClaudeSess, "UserPromptSubmit", "plan", { claudePid: "999999" });
     assert.equal(rowMode(otherClaudeSess.name), null);
-    await claudeHook(otherClaudeSess.dir, "UserPromptSubmit", "plan");
+    await claudeHook(otherClaudeSess, "UserPromptSubmit", "plan");
     assert.equal(rowMode(otherClaudeSess.name), "plan");
-    // Without CLAUDE_PID the unique nearest ancestry match is used
-    const noPidSess = mkClaudeSess("nopid");
-    await claudeHook(noPidSess.dir, "UserPromptSubmit", "acceptEdits", [], "");
-    assert.equal(rowMode(noPidSess.name), "auto");
+    // Without CLAUDE_PID the hook cannot identify its own Claude process, so nothing is recorded
+    const noPidSess = await mkClaudeSess("nopid");
+    await claudeHook(noPidSess, "UserPromptSubmit", "acceptEdits", { claudePid: "" });
+    assert.equal(rowMode(noPidSess.name), null);
+    // Ownership does not depend on the hook's cwd matching the MCP server's startup cwd
+    const movedSess = await mkClaudeSess("moved");
+    const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "xh-perm-elsewhere-")));
+    permHookDirs.push(elsewhere);
+    await claudeHook(movedSess, "UserPromptSubmit", "plan", { cwd: elsewhere });
+    assert.equal(rowMode(movedSess.name), "plan");
 
     // Fill-only: the first reported mode sticks; later mid-session switches neither raise nor lower it
-    const fillSess = mkClaudeSess("fill");
-    await claudeHook(fillSess.dir, "UserPromptSubmit", "default");
+    const fillSess = await mkClaudeSess("fill");
+    await claudeHook(fillSess, "UserPromptSubmit", "default");
     assert.equal(rowMode(fillSess.name), "ask");
-    await claudeHook(fillSess.dir, "UserPromptSubmit", "bypassPermissions");
+    await claudeHook(fillSess, "UserPromptSubmit", "bypassPermissions");
     assert.equal(rowMode(fillSess.name), "ask");
-    await claudeHook(fillSess.dir, "UserPromptSubmit", "plan");
+    await claudeHook(fillSess, "UserPromptSubmit", "plan");
     assert.equal(rowMode(fillSess.name), "ask");
-    await claudeHook(fillSess.dir, "Stop", "acceptEdits");
+    await claudeHook(fillSess, "Stop", "acceptEdits");
     assert.equal(rowMode(fillSess.name), "ask");
 
     // The owning session adopts the hook-recorded ceiling: re-register keeps it and cannot raise it
-    const staleSess = mkClaudeSess("stale");
-    await claudeHook(staleSess.dir, "UserPromptSubmit", "plan");
+    const staleSess = await mkClaudeSess("stale");
+    await claudeHook(staleSess, "UserPromptSubmit", "plan");
     staleSess.sess.registerSelf(staleSess.name, "re-register after hook");
     assert.equal(rowMode(staleSess.name), "plan");
     assert.equal(staleSess.sess.whoami().permission_mode, "plan");
@@ -2713,8 +2741,8 @@ try {
     staleSess.sess.registerSelf("claude-perm-stale-renamed", "rename keeps ceiling");
     assert.equal(rowMode("claude-perm-stale-renamed"), "plan");
     // The adopted ceiling also gates wakes from this session
-    const fullTarget = mkClaudeSess("fulltarget");
-    await claudeHook(fullTarget.dir, "UserPromptSubmit", "bypassPermissions");
+    const fullTarget = await mkClaudeSess("fulltarget");
+    await claudeHook(fullTarget, "UserPromptSubmit", "bypassPermissions");
     await assert.rejects(
       () =>
         staleSess.sess.sendMessage({
@@ -2726,11 +2754,11 @@ try {
     );
 
     // An env/launcher ceiling is never changed by the hook; explicit args still win downward
-    const envSess = mkClaudeSess("env", { permissionMode: "auto" });
+    const envSess = await mkClaudeSess("env", { permissionMode: "auto" });
     assert.equal(rowMode(envSess.name), "auto");
-    await claudeHook(envSess.dir, "UserPromptSubmit", "bypassPermissions");
+    await claudeHook(envSess, "UserPromptSubmit", "bypassPermissions");
     assert.equal(rowMode(envSess.name), "auto");
-    await claudeHook(envSess.dir, "UserPromptSubmit", "plan");
+    await claudeHook(envSess, "UserPromptSubmit", "plan");
     assert.equal(rowMode(envSess.name), "auto");
     assert.throws(
       () => envSess.sess.registerSelf(envSess.name, "explicit raise", { permissionMode: "full" }),
@@ -2738,7 +2766,7 @@ try {
     );
     envSess.sess.registerSelf(envSess.name, "explicit lower", { permissionMode: "plan" });
     assert.equal(rowMode(envSess.name), "plan");
-    await claudeHook(envSess.dir, "UserPromptSubmit", "acceptEdits");
+    await claudeHook(envSess, "UserPromptSubmit", "acceptEdits");
     assert.equal(rowMode(envSess.name), "plan");
     assert.equal(
       recordHarnessPermissionMode(permHookDb, { name: envSess.name, harness: "claude", mode: "plan" }).reason,
@@ -2766,6 +2794,7 @@ try {
     assert.equal(rowMode("claude-perm-null"), null);
   } finally {
     permHookDb.close();
+    for (const proc of permHookProcs) proc.kill();
     for (const d of permHookDirs) rmSync(d, { recursive: true, force: true });
   }
 

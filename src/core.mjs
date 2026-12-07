@@ -89,6 +89,11 @@ function safeNormalizePermissionMode(mode) {
 export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
   const next = safeNormalizePermissionMode(mode);
   if (!next || !name) return { updated: false, reason: "unknown_mode" };
+  // Read-only fast path: most hook calls find the mode already recorded and need no write lock.
+  const peek = db.get("SELECT permission_mode FROM agents WHERE name = ?", name);
+  if (peek && peek.permission_mode !== null && peek.permission_mode !== undefined) {
+    return { updated: false, permission_mode: safeNormalizePermissionMode(peek.permission_mode), reason: "already_recorded" };
+  }
   return db.transaction(() => {
     const row = db.get("SELECT id, pid, harness, permission_mode FROM agents WHERE name = ?", name);
     if (!row) return { updated: false, reason: "no_row" };
