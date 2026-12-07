@@ -2680,13 +2680,14 @@ try {
     const rowMode = (name) =>
       permHookDb.get("SELECT permission_mode FROM agents WHERE name = ?", name)?.permission_mode ?? null;
     // Runs the hook from the session's own fake Claude (or from the test runner for sessions without one).
-    const claudeHook = (target, event, mode, { args: extraArgs = [], claudePid, cwd } = {}) => {
+    const claudeHook = (target, event, mode, { args: extraArgs = [], claudePid, cwd, extra = {} } = {}) => {
       const args = ["--harness", "claude", "--event", event, "--no-handoff", ...extraArgs];
       const payload = {
         session_id: "test-session",
         cwd: cwd ?? target.dir,
         hook_event_name: event,
         ...(mode !== undefined ? { permission_mode: mode } : {}),
+        ...extra,
       };
       const env = {
         X_HARNESS_DB: DB_PATH,
@@ -2959,6 +2960,23 @@ try {
     assert.equal(rowMode("claude-perm-live-down2"), "ask");
     assert.equal(rowLive("claude-perm-live-down2"), "full");
     assert.equal(downSess.sess.permissionMode, "ask");
+
+    // A Stop that repeats after a Stop hook asked to continue still records a switch
+    const loopRes = await claudeHook(downSess, "Stop", "plan", { extra: { stop_hook_active: true } });
+    assert.equal(loopRes.code, 0);
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    // A report verified against a session that was renamed meanwhile still lands, by its pid
+    const downPid = permHookDb.get("SELECT pid FROM agents WHERE name = ?", "claude-perm-live-down2").pid;
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-live-down", pid: downPid, harness: "claude", mode: "full" })
+        .live_permission_mode,
+      "full"
+    );
+    assert.equal(rowLive("claude-perm-live-down2"), "full");
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-gone", pid: 999999, harness: "claude", mode: "plan" }).reason,
+      "no_row"
+    );
 
     // An invalid stored live mode on the recipient fails closed rather than lowering protection
     permHookDb.run("UPDATE agents SET live_permission_mode = 'bogus' WHERE name = ?", planPeer.name);

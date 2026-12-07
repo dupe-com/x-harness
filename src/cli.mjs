@@ -609,6 +609,20 @@ function resolvePermissionOwner(agents, pidMap, env = process.env) {
   return owners.length === 1 ? owners[0] : null;
 }
 
+/**
+ * Record the mode Claude reported on the session this hook's own Claude owns:
+ * the recorded mode is filled once, the live mode follows every report.
+ */
+function recordClaudePermission(db, online, pidMap, harnessMode) {
+  const owner = harnessMode ? resolvePermissionOwner(online, pidMap) : null;
+  if (!owner || (owner.permission_mode != null && owner.live_permission_mode === harnessMode)) return;
+  try {
+    recordHarnessPermissionMode(db, { name: owner.name, pid: owner.pid, harness: "claude", mode: harnessMode });
+  } catch {
+    // Fail-open
+  }
+}
+
 function formatUnreadNotice(entries) {
   const sections = [];
   for (const { handle, messages } of entries) {
@@ -683,6 +697,25 @@ export async function runHook(argv) {
     return;
   }
   if (harness === "claude" && event === "Stop" && payload.stop_hook_active === true) {
+    // Skip the inbox notice to avoid a Stop loop, but still record a mode switch.
+    const loopMode = !flags.name ? normalizeCanonicalCeiling(payload.permission_mode) : null;
+    const loopDbPath = loopMode ? resolveDbPath() : null;
+    if (loopDbPath && existsSync(loopDbPath)) {
+      let db;
+      try {
+        db = await openDatabase(loopDbPath);
+        const online = createInboxSession(db, { autoRegister: false }).listAgents(false);
+        recordClaudePermission(db, online, getProcessParentMap(), loopMode);
+      } catch {
+        // Fail-open
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // Ignore
+        }
+      }
+    }
     emptyResponse();
     return;
   }
@@ -771,15 +804,7 @@ export async function runHook(argv) {
       }
 
       // Only for the session owned by this hook's own Claude process (never --name).
-      // The recorded mode is fill-only; the live mode follows every report.
-      const owner = harnessMode ? resolvePermissionOwner(online, pidMap) : null;
-      if (owner && (owner.permission_mode == null || owner.live_permission_mode !== harnessMode)) {
-        try {
-          recordHarnessPermissionMode(db, { name: owner.name, pid: owner.pid, harness: "claude", mode: harnessMode });
-        } catch {
-          // Fail-open
-        }
-      }
+      recordClaudePermission(db, online, pidMap, harnessMode);
 
       const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
       const isStop = event === "Stop";

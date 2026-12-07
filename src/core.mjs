@@ -118,10 +118,16 @@ export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
   if (!next || !name) return { updated: false, reason: "unknown_mode" };
   const hasValue = (v) => v !== null && v !== undefined;
   // Read-only fast path: most hook calls find nothing to change and need no write lock.
-  const peek = db.get(
-    "SELECT pid, harness, permission_mode, live_permission_mode FROM agents WHERE name = ?",
-    name
-  );
+  // Find the row by name; if the session was renamed after the caller matched it,
+  // fall back to its pid (the caller already verified it owns that pid).
+  const findRow = () => {
+    const cols = "id, pid, harness, permission_mode, live_permission_mode";
+    const byName = db.get(`SELECT ${cols} FROM agents WHERE name = ?`, name);
+    if (byName || pid === undefined) return byName;
+    const byPid = db.all(`SELECT ${cols} FROM agents WHERE pid = ?`, pid);
+    return byPid.length === 1 ? byPid[0] : null;
+  };
+  const peek = findRow();
   if (!peek) return { updated: false, reason: "no_row" };
   if (
     (pid === undefined || peek.pid === pid) &&
@@ -137,10 +143,7 @@ export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
     };
   }
   return db.transaction(() => {
-    const row = db.get(
-      "SELECT id, pid, harness, permission_mode, live_permission_mode FROM agents WHERE name = ?",
-      name
-    );
+    const row = findRow();
     if (!row) return { updated: false, reason: "no_row" };
     if (pid !== undefined && row.pid !== pid) return { updated: false, reason: "pid_mismatch" };
     if (harness && row.harness !== harness) return { updated: false, reason: "harness_mismatch" };
@@ -326,12 +329,12 @@ export function createInboxSession(db, opts = {}) {
   // row and sets its live mode. Adopt the recorded one only downward; take live as is.
   // Returns the outgoing ceiling: the narrower of recorded and live.
   // `strict` (used before wake/delegation ceiling checks) fails closed when the row cannot be read.
-  function syncPermissionFromDb({ strict = false } = {}) {
+  function syncPermissionFromDb({ strict = false, ownRow } = {}) {
     try {
-      const row = db.get(
-        "SELECT permission_mode, live_permission_mode FROM agents WHERE id = ?",
-        sessionId
-      );
+      const row =
+        ownRow !== undefined
+          ? ownRow
+          : db.get("SELECT permission_mode, live_permission_mode FROM agents WHERE id = ?", sessionId);
       myPermissionMode = lowerPermissionMode(
         myPermissionMode,
         safeNormalizePermissionMode(row?.permission_mode)
@@ -714,13 +717,28 @@ export function createInboxSession(db, opts = {}) {
           );
 
     if (cleanDeliverMode !== "passive" && recipientRow) {
-      const outgoing = syncPermissionFromDb({ strict: true });
+      // Read both sides' modes in one statement so the check compares one snapshot.
+      let pair = [];
+      try {
+        pair = db.all(
+          "SELECT id, name, permission_mode, live_permission_mode FROM agents WHERE id = ? OR name = ?",
+          sessionId,
+          cleanTo
+        );
+      } catch (err) {
+        throw new Error(
+          `Permission check failed: could not read this session's permission_mode (${err?.message || err}).`
+        );
+      }
+      const ownRow = pair.find((r) => r.id === sessionId) ?? null;
+      const target = pair.find((r) => r.name === cleanTo) ?? recipientRow;
+      const outgoing = syncPermissionFromDb({ strict: true, ownRow });
       if (outgoing) {
         // The recipient is protected by the broader of its recorded and live modes.
         // An invalid stored value throws here rather than lowering the protection.
         assertPermissionCeiling(
           outgoing,
-          wakeProtectionMode(recipientRow.permission_mode, recipientRow.live_permission_mode),
+          wakeProtectionMode(target.permission_mode, target.live_permission_mode),
           `waking "${cleanTo}" (${cleanDeliverMode})`
         );
       }
