@@ -27,16 +27,24 @@ export const PERMISSION_RANK = Object.freeze({
 });
 export const DELIVER_MODES = ["passive", "wake_idle", "interrupt"];
 
-export function normalizeIdempotencyKey(key) {
-  if (key === undefined || key === null) return null;
-  const trimmed = String(key).trim();
+function normalizeBoundedKey(value, fieldName, maxLen = 128) {
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
   if (!trimmed) return null;
-  if (trimmed.length > 128) {
+  if (trimmed.length > maxLen) {
     throw new Error(
-      `Invalid idempotency_key: length ${trimmed.length} exceeds maximum of 128 characters.`
+      `Invalid ${fieldName}: length ${trimmed.length} exceeds maximum of ${maxLen} characters.`
     );
   }
   return trimmed;
+}
+
+export function normalizeIdempotencyKey(key) {
+  return normalizeBoundedKey(key, "idempotency_key", 128);
+}
+
+export function normalizeRequestId(id) {
+  return normalizeBoundedKey(id, "request_id", 128);
 }
 
 export function normalizePermissionMode(mode) {
@@ -497,6 +505,7 @@ export function createInboxSession(db, opts = {}) {
     deliverMode,
     idempotencyKey,
     requestId,
+    _bypassCeiling = false,
   }) {
     const cleanTo = to === "*" ? "*" : sanitizeSegment(to, MAX_HANDLE_LEN);
     if (!cleanTo) throw new Error("Recipient 'to' is required (agent handle or '*').");
@@ -516,10 +525,7 @@ export function createInboxSession(db, opts = {}) {
     }
 
     const cleanIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
-    const cleanRequestId =
-      requestId !== undefined && requestId !== null && String(requestId).trim()
-        ? String(requestId).trim().slice(0, 128)
-        : null;
+    const cleanRequestId = normalizeRequestId(requestId);
 
     if (cleanIdempotencyKey) {
       const existing = db.get(
@@ -555,7 +561,7 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
+    if (!_bypassCeiling && cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
       assertPermissionCeiling(
         myPermissionMode,
         recipientRow.permission_mode,
@@ -659,10 +665,7 @@ export function createInboxSession(db, opts = {}) {
     const cleanNote = note !== undefined && note !== null ? String(note).trim() : null;
     const cleanPr = prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : myPrUrl;
     const ws = workstream ? sanitizeSegment(workstream, 32) : myWorkstream;
-    const cleanRequestId =
-      requestId !== undefined && requestId !== null && String(requestId).trim()
-        ? String(requestId).trim().slice(0, 128)
-        : null;
+    const cleanRequestId = normalizeRequestId(requestId);
     const now = Date.now();
 
     let resolvedAlerts = 0;
@@ -728,31 +731,38 @@ export function createInboxSession(db, opts = {}) {
         const isBlocker = state === "stuck" || state === "needs_input";
         const priority = isBlocker ? "urgent" : "normal";
         const alertRequestId = cleanRequestId || (isBlocker ? `report:${myName}:${state}` : null);
-        const coordMode = normalizePermissionMode(coord.permission_mode);
-        const reportDeliverMode =
-          myPermissionMode && coordMode && PERMISSION_RANK[coordMode] > PERMISSION_RANK[myPermissionMode]
-            ? "passive"
-            : undefined;
+        // Exempt builder -> own coordinator status reports from the wake ceiling:
+        // the nudge only types fixed text ("Check x-harness inbox") with zero sender content.
         const sent = await sendMessage({
           to: coord.name,
           subject: `Report: ${myName} (${state})`,
           body,
           priority,
-          deliverMode: reportDeliverMode,
+          deliverMode: "wake_idle",
           requestId: alertRequestId ?? undefined,
+          _bypassCeiling: true,
         });
         notified = {
           coordinator: coord.name,
           message_id: sent.message_id,
           thread_id: sent.thread_id,
+          deliver_mode: sent.deliver_mode,
+          wake: sent.wake,
           ...(alertRequestId ? { request_id: alertRequestId } : {}),
         };
       }
     }
 
+    const wokeCoord = Boolean(
+      notified && ["watcher", "tmux_nudged", "tmux_interrupted"].includes(notified.wake)
+    );
     const next =
       state === "stuck" || state === "needs_input"
-        ? "Status reported and coordinator alerted. Pause and wait for a reply or user input; do not poll in a loop."
+        ? wokeCoord
+          ? "Status reported and coordinator woken. Pause and wait for a reply or user input; do not poll in a loop."
+          : notified
+            ? `Status reported and queued for coordinator (wake: ${notified.wake}). Pause and wait for a reply or user input; do not poll in a loop.`
+            : "Status reported (no live coordinator found for this workstream). Pause and wait for user input; do not poll in a loop."
         : state === "waiting_for_children"
           ? "Marked as waiting_for_children. End your turn or work on independent items until delegated children report back."
           : "Status updated and logged.";

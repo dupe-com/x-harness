@@ -1856,6 +1856,31 @@ try {
     "must not type nudge text if pane is not idle after Escape"
   );
 
+  // P2 regression: post-Escape polling succeeds when pane redraws on 2nd poll with "Thought for 4s" above empty prompt
+  let thoughtCapCount = 0;
+  const thoughtRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      thoughtCapCount++;
+      if (thoughtCapCount <= 2) {
+        return { status: 0, stdout: "⠋ Thinking... (esc to interrupt)\n", stderr: "" };
+      }
+      return {
+        status: 0,
+        stdout: "✻ Thought for 4s\n────────────────────\n> \n────────────────────\nfooter\n",
+        stderr: "",
+      };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const thoughtInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: thoughtRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(thoughtInt.nudged, true);
+  assert.equal(thoughtInt.reason, "tmux_interrupted");
+  assert.ok(thoughtCapCount >= 3, "should poll capture-pane until input box is idle");
+
   // 16e. Stale alert auto-clear: builder reports needs_input, then resumes working -> coordinator unread alert cleared
   const alertRep = await claude.callTool("inbox_report", {
     state: "needs_input",
@@ -2081,7 +2106,7 @@ try {
         }),
       /Permission escalation denied/
     );
-    // Overlong idempotency_key (>128 chars) is rejected rather than silently truncated
+    // Overlong idempotency_key and request_id (>128 chars) are rejected rather than silently truncated
     await assert.rejects(
       () =>
         fullSess.sendMessage({
@@ -2090,6 +2115,52 @@ try {
           deliverMode: "passive",
           idempotencyKey: "k".repeat(129),
         }),
+      /exceeds maximum of 128/
+    );
+    await assert.rejects(
+      () =>
+        fullSess.sendMessage({
+          to: "agy-plan-only",
+          body: "Long requestId test",
+          deliverMode: "passive",
+          requestId: "r".repeat(129),
+        }),
+      /exceeds maximum of 128/
+    );
+
+    // P1 regression: auto builder -> full coordinator needs_input report stays wake_idle (exempt from ceiling)
+    const fullCoord = createInboxSession(permDb, {
+      harness: "claude",
+      role: "coordinator",
+      workstream: "p1ws",
+      permissionMode: "full",
+      autoRegister: false,
+    });
+    fullCoord.registerSelf("claude-p1ws-coord", "Full coordinator", {
+      role: "coordinator",
+      workstream: "p1ws",
+    });
+    const autoBuilder = createInboxSession(permDb, {
+      harness: "agy",
+      role: "builder",
+      workstream: "p1ws",
+      permissionMode: "auto",
+      autoRegister: false,
+    });
+    autoBuilder.registerSelf("agy-p1ws-builder", "Auto builder", {
+      role: "builder",
+      workstream: "p1ws",
+    });
+    const p1Report = await autoBuilder.reportStatus({
+      state: "needs_input",
+      note: "Need schema approval",
+    });
+    assert.equal(p1Report.notified?.coordinator, "claude-p1ws-coord");
+    assert.equal(p1Report.notified?.deliver_mode, "wake_idle");
+    assert.ok(typeof p1Report.notified?.wake === "string");
+    assert.ok(p1Report.next.includes("queued for coordinator (wake:"));
+    await assert.rejects(
+      () => autoBuilder.reportStatus({ state: "working", requestId: "r".repeat(129) }),
       /exceeds maximum of 128/
     );
     // Reverse direction (full -> plan) is allowed
