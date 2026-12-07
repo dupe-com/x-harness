@@ -56,6 +56,16 @@ Always call `orch_record` **before** taking any action so SQLite enforces hard c
   ```
   This settles all pending offers for that workstream so it will not loop. Stop and surface it in the digest — never ask another session to execute it.
 
-## 5. Human Rollups (`orch_digest`)
+## 5. Fleet Topology & Model Routing
+
+- **Orchestrator & Coordinators:** Default to **Claude Code + Opus 5.5** (`orch_check` zero-token scripts for polling; Haiku 5.5 for cheap summaries).
+- **Cross-Harness Builders:** Coordinators follow the canonical routing table in the `coordinator` skill — using **Sonnet 5.5** (or `agy` `gemini-4-hydrogen-high`) for clear-spec builds, **Opus 5.5** (with `agy` `gemini-4-neon-high` as a strong ~½-cost / separate-quota secondary) for open-ended coding/debugging, **Fable 5.2** for hardest architecture / long autonomous runs, and **Claude (Opus 5.5 / Fable 5.2)** for UI & user-facing copy.
+- **Additive Cross-Family Review & Security Audits:** **Opus 5.5 stays the primary code reviewer and security auditor.** On high-stakes PRs or attack-surface security audits, route an **add-only** second pass to `agy` (`gemini-4-neon-high`, read-only `permission_mode: "plan"`) via `inbox_delegate` (no tmux pane needed; adds findings only — never replaces or vetoes Opus).
+- **Restarting a Dead Coordinator:** After `orch_record(kind: "restart", workstream: "<ws>", ...)`, relaunch with:
+  ```bash
+  x-harness launch --harness claude --role coordinator --workstream <ws> --cwd <repo-path>
+  ```
+
+## 6. Human Rollups (`orch_digest`)
 
 When the human checks in, call `orch_digest(mark_looked: true)` and open with a concise rollup (<= 10 lines): `Waiting` and `Broken` items first, followed by notable actions taken or newly completed items.

@@ -59,7 +59,41 @@ Valid kinds: `note`, `report`, `decision`, `routed`, `answer`, `handback`.
 - **Never fabricate or re-route around a permission denial.** If a tool or harness denies an action, log it on the board and surface it to the human.
 - **Stay out of builder worktrees' uncommitted edits.** Communicate via `inbox_send` and `coord_board`; let each builder own its own branch and commits.
 
-## 6. Going Idle (Auto-Wakeup)
+## 6. Spawning Builders & Model/Harness Routing
+
+- **Stateful multi-turn builder lanes (worktree + tmux pane):** Spawn with `x-harness launch` (auto-detects active `$TMUX` session; `--mode` sets both the harness flag and `X_HARNESS_PERMISSION_MODE`, with `--permission-mode` as alias):
+  ```bash
+  # Spawn an Antigravity (agy) builder on Gemini 4 Neon
+  x-harness launch --harness agy --model gemini-4-neon-high --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
+
+  # Spawn a Claude Code builder on Sonnet or Opus
+  x-harness launch --harness claude --model sonnet --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
+  ```
+- **Stateless one-shot reviews, audits, and plan critiques (no tmux pane needed):** Use `inbox_delegate` (defaults to read-only `permission_mode: "plan"` and delivers findings to your inbox on completion):
+  ```
+  inbox_delegate(harness: "agy", model: "gemini-4-neon-high", permission_mode: "plan", mode: "async", task: "Add-only review of PR #42...")
+  ```
+
+Route jobs using this canonical table:
+
+| Job | Primary | Secondary / Additive |
+| :--- | :--- | :--- |
+| **Coordination** | `claude` + Opus 5.5 | Zero-token `orch_check` scripts; Haiku 5.5 for cheap summaries |
+| **Hardest Architecture / Long Autonomous** | `claude` + Fable 5.2 | Opus 5.5; optional **additive** `agy` `gemini-4-neon-high --mode plan` critique |
+| **Planning** | `claude` + Opus 5.5 | Sonnet 5.5 |
+| **Clear-Spec Building** | `claude` + Sonnet 5.5 | `agy` `gemini-4-hydrogen-high` / Codex `gpt-6.2-sol` |
+| **Open-Ended Coding & Debugging** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high` (strong, ~½ cost, separate quota; verify parity on your repo before treating as equal) |
+| **UI & User-Facing Copy** | `claude` + Opus 5.5 / Fable 5.2 | Keeps taste work on top Claude models (`agy` only for automated visual verification if needed) |
+| **Code Review** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high --mode plan` as an **additive** 2nd pass on high-stakes PRs (never replaces or vetoes Opus) |
+| **Security Audits** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high` as an **add-only** 2nd pass (adds findings, never vetoes; especially useful on attack-surface audits to avoid Opus 4.8 attack-routing) |
+| **Large Docs & Logs (1M ctx)** | `claude` + Sonnet 5.5 | `agy` `gemini-4-hydrogen-high` / Haiku 5.5 |
+
+Review & audit rules:
+- Always run reviewers/auditors in a **fresh, isolated session** (never let the authoring session sign off on its own non-trivial PR).
+- A cross-family second reviewer may only **add** findings (never veto or replace Opus's primary pass).
+- Treat deterministic checks (tests, typecheck, linters) as ground truth over model opinion, and require exact `file:line` proof for blocking findings.
+
+## 7. Going Idle (Auto-Wakeup)
 
 When waiting on builders or human triage answers, arm a background watcher:
 ```bash

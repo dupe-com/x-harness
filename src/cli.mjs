@@ -30,6 +30,7 @@ import {
   updateWorkstreamStatus,
 } from "./coord.mjs";
 import { openDatabase, resolveDbPath } from "./db.mjs";
+import { ALL_TOOLS, createToolDispatcher } from "./mcp-server.mjs";
 import {
   consumeAndFormatHandoffContext,
   evaluateMemoryBudget,
@@ -46,7 +47,7 @@ import {
   tomorrowNine,
 } from "./triage.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
-import { buildLaunchPlan, ensureWorktree, executeLaunch } from "./launcher.mjs";
+import { buildLaunchPlan, ensureWorktree, executeLaunch, shellQuote } from "./launcher.mjs";
 import { emitOsc7501 } from "./osc7501.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
@@ -85,10 +86,6 @@ function getRuntimeInvocation() {
     command: process.execPath,
     args: [BIN_PATH, "serve"],
   };
-}
-
-function shellQuote(arg) {
-  return /[^a-zA-Z0-9_./:-]/.test(arg) ? JSON.stringify(arg) : arg;
 }
 
 function getHookCommand(harness, event) {
@@ -1800,6 +1797,8 @@ export async function runLaunch(argv) {
     name: typeof flags.name === "string" ? flags.name : nameArg,
     harness: typeof flags.harness === "string" ? flags.harness : "claude",
     role: typeof flags.role === "string" ? flags.role : undefined,
+    permissionMode:
+      typeof flags["permission-mode"] === "string" ? flags["permission-mode"] : undefined,
     workstream:
       typeof flags.workstream === "string"
         ? flags.workstream
@@ -1808,7 +1807,14 @@ export async function runLaunch(argv) {
           : undefined,
     cwd: launchCwd,
     prompt: typeof flags.prompt === "string" ? flags.prompt : undefined,
-    tmuxSession: typeof flags["tmux-session"] === "string" ? flags["tmux-session"] : undefined,
+    model: typeof flags.model === "string" ? flags.model : undefined,
+    effort: typeof flags.effort === "string" ? flags.effort : undefined,
+    mode: typeof flags.mode === "string" ? flags.mode : undefined,
+    tmuxSession: flags["no-tmux"]
+      ? null
+      : typeof flags["tmux-session"] === "string"
+        ? flags["tmux-session"]
+        : undefined,
   });
 
   const result = executeLaunch(plan, {
@@ -1819,7 +1825,7 @@ export async function runLaunch(argv) {
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
   } else if (flags["print-cmd"]) {
-    console.log(plan.shell_command);
+    console.log(`cd ${shellQuote(plan.cwd)} && ${plan.shell_command}`);
   } else if (result.dry_run) {
     console.log(`Window:  ${plan.window_title}`);
     console.log(`CWD:     ${plan.cwd}`);
@@ -1869,6 +1875,103 @@ export async function runPrWatch(argv) {
       if (!intervalSec || flags.once) break;
       await sleep(intervalSec * 1000);
     } while (true);
+  } finally {
+    db.close();
+  }
+}
+
+export async function runCall(argv) {
+  const flags = parseFlags(argv);
+  const [toolName, rawJson] = flags._;
+
+  if (flags.list || toolName === "--list") {
+    const list = ALL_TOOLS.map((t) => ({ name: t.name, description: t.description }));
+    if (flags.json) {
+      console.log(JSON.stringify({ count: list.length, tools: list }, null, 2));
+    } else {
+      for (const t of list) {
+        console.log(`${t.name}  —  ${t.description}`);
+      }
+    }
+    return;
+  }
+
+  if (!toolName) {
+    console.error(
+      "Usage: x-harness call <tool_name> ['<json_args>'] [--name <handle>] [--harness <h>] [--role <r>] [--permission-mode <m>]\n       x-harness call --list [--json]"
+    );
+    process.exit(2);
+  }
+
+  let jsonText = rawJson;
+  if ((!jsonText || jsonText === "-") && !process.stdin.isTTY) {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    const stdinStr = Buffer.concat(chunks).toString("utf8").trim();
+    if (stdinStr) jsonText = stdinStr;
+  }
+
+  let parsedArgs = {};
+  if (jsonText && jsonText !== "-") {
+    try {
+      parsedArgs = JSON.parse(jsonText);
+    } catch (err) {
+      console.error(`Invalid JSON arguments: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
+    }
+    if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+      console.error("Tool arguments must be a JSON object.");
+      process.exit(2);
+    }
+  }
+
+  const db = await openDatabase(resolveDbPath());
+  try {
+    const handle = typeof flags.name === "string" ? flags.name : undefined;
+    const harness =
+      typeof flags.harness === "string"
+        ? flags.harness
+        : process.env.X_HARNESS_HARNESS || "cli";
+    const role = typeof flags.role === "string" ? flags.role : undefined;
+    if (flags.mode !== undefined) {
+      console.error(
+        "[x-harness] Warning: --mode is a launch-only flag and is ignored by `x-harness call`. Use --permission-mode for session ceiling or pass mode inside the JSON args."
+      );
+    }
+    const cliPermissionMode =
+      typeof flags["permission-mode"] === "string" ? flags["permission-mode"] : undefined;
+    const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd();
+
+    if (toolName === "inbox_delegate" && String(parsedArgs.mode || "async").toLowerCase() !== "wait") {
+      throw new Error(
+        'One-shot `x-harness call inbox_delegate` closes the database on exit and cannot deliver async results. Pass `"mode": "wait"` (or invoke inbox_delegate via MCP).'
+      );
+    }
+
+    const session = createInboxSession(db, {
+      harness,
+      cwd,
+      role,
+      autoRegister: false,
+    });
+    if (handle || role || cliPermissionMode) {
+      session.registerSelf(handle || session.name, undefined, {
+        role,
+        permissionMode: cliPermissionMode,
+      });
+    }
+
+    const dispatch = createToolDispatcher(db, session, {
+      delegateOpts: { killOnTimeout: true },
+    });
+    const result = await dispatch(toolName, parsedArgs);
+    console.log(JSON.stringify(result, null, 2));
+    if (toolName === "inbox_delegate" && result?.timed_out) {
+      process.exit(1);
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
   } finally {
     db.close();
   }

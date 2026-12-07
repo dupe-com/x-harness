@@ -14,8 +14,10 @@ import { detectGitContext, inferRole, inferWorkstream, workstreamEmoji, worktree
 export const VALID_HARNESSES = ["claude", "agy", "codex", "opencode", "cursor"];
 export const VALID_ROLES = ["solo", "builder", "coordinator", "orchestrator"];
 
-function shellQuote(arg) {
-  return /[^a-zA-Z0-9_./:@=-]/.test(arg) ? JSON.stringify(arg) : arg;
+export function shellQuote(arg) {
+  const s = String(arg ?? "");
+  if (s === "") return "''";
+  return /[^a-zA-Z0-9_./:@=-]/.test(s) ? `'${s.replace(/'/g, "'\\''")}'` : s;
 }
 
 export function buildWindowTitle({ name, role, workstream }) {
@@ -47,39 +49,149 @@ export function buildStarterPrompt({ name, role, workstream, customPrompt }) {
 }
 
 /**
+ * Detect the caller's active tmux session name when running inside tmux.
+ */
+export function detectCurrentTmuxSession(runner = spawnSync) {
+  if (!process.env.TMUX) return null;
+  try {
+    const res = runner("tmux", ["display-message", "-p", "#{session_name}"], {
+      encoding: "utf8",
+      timeout: 800,
+    });
+    if (res.status === 0 && res.stdout && res.stdout.trim()) {
+      return res.stdout.trim();
+    }
+  } catch {
+    // tmux unavailable
+  }
+  return null;
+}
+
+/**
+ * Normalize a CLI mode or permission_mode string to a canonical x-harness ceiling
+ * (`plan` | `ask` | `auto` | `full`), or null if it is not a recognized ceiling.
+ */
+export function normalizeCanonicalCeiling(mode) {
+  if (!mode) return null;
+  const s = String(mode).trim().toLowerCase();
+  if (s === "plan" || s === "read-only") return "plan";
+  if (s === "ask" || s === "default") return "ask";
+  if (s === "auto" || s === "acceptedits" || s === "accept-edits" || s === "workspace-write") return "auto";
+  if (s === "full" || s === "bypasspermissions" || s === "bypass" || s === "danger-full-access") return "full";
+  return null;
+}
+
+/**
+ * Shared mode/permission-mode -> harness CLI flag mapper used by both
+ * interactive `x-harness launch` and headless `inbox_delegate`.
+ */
+export function mapHarnessModeArgs(harness, mode, { headless = false } = {}) {
+  if (!mode) return [];
+  const h = String(harness || "claude").toLowerCase();
+  const raw = String(mode).trim();
+  if (!raw) return [];
+  const rawLower = raw.toLowerCase();
+  const canonical = normalizeCanonicalCeiling(raw);
+
+  switch (h) {
+    case "claude": {
+      if (canonical === "plan") return ["--permission-mode", "plan"];
+      if (canonical === "ask") return ["--permission-mode", "default"];
+      if (canonical === "auto") return ["--permission-mode", "acceptEdits"];
+      if (canonical === "full") return ["--dangerously-skip-permissions"];
+      return ["--permission-mode", raw];
+    }
+    case "agy": {
+      if (rawLower === "accept-edits" || rawLower === "acceptedits") return ["--mode", "accept-edits"];
+      if (canonical === "plan") return ["--mode", "plan"];
+      if (canonical === "ask") return [];
+      if (canonical === "auto") return ["--mode", "auto"];
+      if (canonical === "full") return ["--dangerously-skip-permissions"];
+      return ["--mode", raw];
+    }
+    case "codex": {
+      if (canonical === "plan" || canonical === "ask") return ["--sandbox", "read-only"];
+      if (canonical === "auto") return ["--sandbox", "workspace-write"];
+      if (canonical === "full") return ["--dangerously-bypass-approvals-and-sandbox"];
+      return [];
+    }
+    case "opencode":
+    case "cursor": {
+      if (headless && (canonical === "plan" || canonical === "ask")) {
+        throw new Error(
+          `Harness "${h}" does not enforce restricted permission_mode "${canonical}" in headless delegation. Use agy, claude, or codex for plan/ask runs.`
+        );
+      }
+      return [];
+    }
+    default:
+      return [];
+  }
+}
+
+/**
  * Resolve the harness binary and CLI arguments for launching an interactive session.
  */
-export function buildHarnessCommand({ harness, prompt, extraArgs = [] }) {
+export function buildHarnessCommand({ harness, prompt, model, effort, mode, extraArgs = [] }) {
   const h = String(harness || "claude").toLowerCase();
   if (!VALID_HARNESSES.includes(h)) {
     throw new Error(`Unsupported harness "${harness}". Expected one of: ${VALID_HARNESSES.join(", ")}.`);
   }
 
+  const m = model ? String(model).trim() : "";
+  const eff = effort ? String(effort).trim() : "";
+  const modeArgs = mapHarnessModeArgs(h, mode, { headless: false });
+
   switch (h) {
     case "claude":
       return {
         binary: process.env.X_HARNESS_CLAUDE_BIN || "claude",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...(eff ? ["--effort", eff] : []),
+          ...modeArgs,
+          ...extraArgs,
+          ...(prompt ? [prompt] : []),
+        ],
       };
     case "agy":
       return {
         binary: process.env.X_HARNESS_AGY_BIN || "agy",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...(eff ? ["--effort", eff] : []),
+          ...modeArgs,
+          ...extraArgs,
+          ...(prompt ? ["-i", prompt] : []),
+        ],
       };
     case "codex":
       return {
         binary: process.env.X_HARNESS_CODEX_BIN || "codex",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...modeArgs,
+          ...extraArgs,
+          ...(prompt ? [prompt] : []),
+        ],
       };
     case "opencode":
       return {
         binary: process.env.X_HARNESS_OPENCODE_BIN || "opencode",
-        args: [...extraArgs, ...(prompt ? ["--prompt", prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...extraArgs,
+          ...(prompt ? ["--prompt", prompt] : []),
+        ],
       };
     case "cursor":
       return {
         binary: process.env.X_HARNESS_CURSOR_BIN || "cursor-agent",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...extraArgs,
+          ...(prompt ? [prompt] : []),
+        ],
       };
     default:
       throw new Error(`Unsupported harness "${harness}".`);
@@ -105,9 +217,42 @@ export function resolveWorktreeTarget({ name, cwd = process.cwd() } = {}) {
   };
 }
 
-export function ensureWorktree({ name, cwd = process.cwd(), base = "main", dryRun = false, runner = spawnSync } = {}) {
+const RESERVED_WORKTREE_NAMES = new Set(["main", "master", "head", ".", ".."]);
+
+export function ensureWorktree({
+  name,
+  cwd = process.cwd(),
+  base = "main",
+  dryRun = false,
+  requireFresh = false,
+  runner = spawnSync,
+} = {}) {
+  const rawName = String(name ?? "").trim();
+  if (requireFresh && (rawName.includes("..") || rawName.includes("/") || rawName.includes("\\"))) {
+    return { ok: false, created: false, reused: false, error: `Invalid isolated worktree name "${rawName}".` };
+  }
+  const cleanCheck = sanitizeSegment(rawName, 64);
+  if (requireFresh && (!cleanCheck || RESERVED_WORKTREE_NAMES.has(cleanCheck))) {
+    return {
+      ok: false,
+      created: false,
+      reused: false,
+      error: `Reserved worktree name "${rawName}" is not allowed for isolated delegation.`,
+    };
+  }
   const { repoRoot, worktreeDir, branch } = resolveWorktreeTarget({ name, cwd });
   if (existsSync(worktreeDir)) {
+    if (requireFresh) {
+      return {
+        ok: false,
+        created: false,
+        reused: false,
+        repoRoot,
+        worktreeDir,
+        branch,
+        error: `Isolated worktree directory already exists: ${worktreeDir}`,
+      };
+    }
     return { ok: true, created: false, reused: true, repoRoot, worktreeDir, branch };
   }
   if (dryRun) {
@@ -140,9 +285,14 @@ export function buildLaunchPlan({
   harness = "claude",
   role,
   workstream,
+  permissionMode,
   cwd = process.cwd(),
   prompt,
+  model,
+  effort,
+  mode,
   tmuxSession,
+  detectTmux = true,
   extraArgs = [],
 } = {}) {
   const absCwd = resolve(cwd);
@@ -166,16 +316,27 @@ export function buildLaunchPlan({
     customPrompt: prompt,
   });
 
+  const resolvedModel = model ? String(model).trim() || null : null;
+  const resolvedEffort = effort ? String(effort).trim() || null : null;
+  const resolvedMode =
+    (mode ? String(mode).trim() : "") || (permissionMode ? String(permissionMode).trim() : "") || null;
+  const resolvedCeiling = normalizeCanonicalCeiling(resolvedMode);
+
   const cmd = buildHarnessCommand({
     harness,
     prompt: starterPrompt,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    mode: resolvedMode,
     extraArgs,
   });
 
   const env = {
     X_HARNESS_HARNESS: harness,
+    X_HARNESS_NAME: resolvedName,
     X_HARNESS_ROLE: resolvedRole,
     ...(resolvedWs ? { X_HARNESS_WORKSTREAM: resolvedWs } : {}),
+    ...(resolvedCeiling ? { X_HARNESS_PERMISSION_MODE: resolvedCeiling } : {}),
   };
 
   const envPrefix = Object.entries(env)
@@ -191,7 +352,12 @@ export function buildLaunchPlan({
     workstream: resolvedWs,
   });
 
-  const targetSession = tmuxSession || process.env.X_HARNESS_TMUX_SESSION || process.env.INBOX_SESSION || null;
+  const targetSession =
+    tmuxSession !== undefined
+      ? tmuxSession || null
+      : process.env.X_HARNESS_TMUX_SESSION ||
+        process.env.INBOX_SESSION ||
+        (detectTmux ? detectCurrentTmuxSession() : null);
   const tmuxArgs = targetSession
     ? ["new-window", "-t", targetSession, "-n", windowTitle, "-c", absCwd, shellCommand]
     : null;
@@ -201,6 +367,9 @@ export function buildLaunchPlan({
     harness,
     role: resolvedRole,
     workstream: resolvedWs,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    mode: resolvedMode,
     emoji: resolvedWs ? workstreamEmoji(resolvedWs) : null,
     cwd: absCwd,
     window_title: windowTitle,

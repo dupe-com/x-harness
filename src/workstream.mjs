@@ -85,10 +85,41 @@ export function extractTmuxPaneId(tmuxTarget) {
   return m ? m[1] : null;
 }
 
-const BUSY_OR_MODAL_RE =
-  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|enter to select|do you want to proceed|allow once|question \d+\/\d+|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const MODAL_OR_PROMPT_RE =
+  /enter to select|do you want to (?:proceed|create|edit|run|delete|overwrite|allow|continue)|allow once|question \d+\/\d+/i;
+const GENERATING_RE =
+  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const BUSY_OR_MODAL_RE = new RegExp(`${MODAL_OR_PROMPT_RE.source}|${GENERATING_RE.source}`, "i");
 const DIVIDER_RE = /^[─━-]{10,}$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
+const NON_EMPTY_PROMPT_RE = /^[│┃|]?\s*[❯>›]\s*\S/;
+
+/**
+ * Determine whether a non-idle pane is actively generating (safe to Escape-interrupt)
+ * vs. showing a permission/selection modal or containing user-typed input text.
+ */
+export function isPaneSafeToInterrupt(capturedText) {
+  if (!capturedText || typeof capturedText !== "string") return false;
+  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
+  const tail = lines.slice(-18);
+  const tailJoined = tail.join("\n");
+  if (MODAL_OR_PROMPT_RE.test(tailJoined)) return false;
+  if (!GENERATING_RE.test(tailJoined)) return false;
+  // Never interrupt if the user has typed text into a framed input box anywhere in the 18-line tail
+  for (let i = tail.length - 1; i >= 1; i--) {
+    if (DIVIDER_RE.test(tail[i - 1]) && NON_EMPTY_PROMPT_RE.test(tail[i])) {
+      return false;
+    }
+  }
+  // Also catch boxed `│ > text │` and dividerless `› text` prompts near the bottom
+  const nonEmptyTail = tail.filter((l) => l.trim().length > 0).slice(-6);
+  for (const line of nonEmptyTail) {
+    if (NON_EMPTY_PROMPT_RE.test(line.trim())) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * Determine from `tmux capture-pane -p` text whether an agent TUI pane is sitting
@@ -138,7 +169,7 @@ function sleepSyncMs(ms) {
 export function nudgeIdleTmuxPane(
   tmuxTarget,
   nudgeText = "Check x-harness inbox",
-  { runner = spawnSync, enterDelayMs = runner === spawnSync ? 120 : 0 } = {}
+  { runner = spawnSync, enterDelayMs = runner === spawnSync ? 120 : 0, allowInterrupt = false } = {}
 ) {
   const paneId = extractTmuxPaneId(tmuxTarget);
   if (!paneId) return { nudged: false, reason: "invalid_target" };
@@ -158,8 +189,22 @@ export function nudgeIdleTmuxPane(
       timeout: 800,
     });
     if (capRes.status !== 0) return { nudged: false, reason: "capture_failed" };
-    if (!isPaneIdleForNudge(capRes.stdout || "")) {
-      return { nudged: false, reason: "busy_or_active" };
+    const captured = capRes.stdout || "";
+    const idle = isPaneIdleForNudge(captured);
+    if (!idle) {
+      if (!allowInterrupt) {
+        return { nudged: false, reason: "busy_or_active" };
+      }
+      if (!isPaneSafeToInterrupt(captured)) {
+        return { nudged: false, reason: "unsafe_to_interrupt" };
+      }
+      // Explicit interrupt mode: send Escape once to step out of active generation, then wait briefly
+      const escRes = runner("tmux", ["send-keys", "-t", paneId, "Escape"], {
+        encoding: "utf8",
+        timeout: 800,
+      });
+      if (escRes.status !== 0) return { nudged: false, reason: "interrupt_failed" };
+      sleepSyncMs(enterDelayMs);
     }
 
     const sendText = runner("tmux", ["send-keys", "-t", paneId, "-l", nudgeText], {
@@ -178,7 +223,7 @@ export function nudgeIdleTmuxPane(
     });
     if (sendEnter.status !== 0) return { nudged: false, reason: "enter_failed" };
 
-    return { nudged: true, reason: "tmux_nudged", pane_id: paneId };
+    return { nudged: true, reason: idle ? "tmux_nudged" : "tmux_interrupted", pane_id: paneId };
   } catch {
     return { nudged: false, reason: "tmux_error" };
   }
@@ -301,7 +346,7 @@ export function bucketForAgent(agent) {
     return "needs_you";
   }
   if (state === "done") return "done";
-  if (state === "working") return "working";
+  if (state === "working" || state === "waiting_for_children") return "working";
   return "idle";
 }
 

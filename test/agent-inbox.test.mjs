@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -25,7 +25,13 @@ import {
   uninstallCliShim,
   uninstallSkills,
 } from "../src/cli.mjs";
-import { updateWorkstreamStatus } from "../src/coord.mjs";
+import { submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
+import {
+  assertPermissionCeiling,
+  createInboxSession,
+  normalizePermissionMode,
+  resolveRequestMessages,
+} from "../src/core.mjs";
 import {
   contextTierFor,
   DEFAULT_CONTEXT_RED_TOKENS,
@@ -33,7 +39,16 @@ import {
   resolveContextThresholds,
 } from "../src/context-tiers.mjs";
 import { openDatabase } from "../src/db.mjs";
+import {
+  buildDelegateCommand,
+  cancelDelegation,
+  getDelegationStatus,
+  parseDelegateOutput,
+  resolveDelegatedPermissionMode,
+  startDelegation,
+} from "../src/delegate.mjs";
 import { buildLaunchPlan, buildWindowTitle, ensureWorktree, resolveWorktreeTarget } from "../src/launcher.mjs";
+import { ALL_TOOLS, getExposedTools, searchTools } from "../src/mcp-server.mjs";
 import {
   claudeProjectSlug,
   computeHandoffDirName,
@@ -95,13 +110,20 @@ function cleanupDb() {
 cleanupDb();
 
 class McpClient {
-  constructor(harness, binPath = BIN) {
+  constructor(harness, binPath = BIN, extraEnv = {}) {
     this.proc = spawn(RUNTIME, [binPath, "serve"], {
-      env: { ...process.env, X_HARNESS_DB: DB_PATH, X_HARNESS_HARNESS: harness, X_HARNESS_NO_AUTO_WAKE: "1" },
+      env: {
+        ...process.env,
+        X_HARNESS_DB: DB_PATH,
+        X_HARNESS_HARNESS: harness,
+        X_HARNESS_NO_AUTO_WAKE: "1",
+        ...extraEnv,
+      },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.nextId = 1;
     this.pending = new Map();
+    this.notifications = [];
     this.buf = "";
     this.proc.stderr.on("data", (d) => {
       const s = String(d);
@@ -118,6 +140,10 @@ class McpClient {
         this.buf = this.buf.slice(idx + 1);
         if (!line) continue;
         const msg = JSON.parse(line);
+        if (msg.id === undefined && msg.method) {
+          this.notifications.push(msg);
+          continue;
+        }
         const cb = this.pending.get(msg.id);
         if (cb) {
           this.pending.delete(msg.id);
@@ -155,17 +181,28 @@ const agy2 = new McpClient("agy", LEGACY_BIN); // Verify legacy agent-inbox.mjs 
 const claude = new McpClient("claude");
 
 try {
-  // 1. Handshake & tool listing
+  // 1. Handshake & role-scoped progressive tool listing
   const init = await agy1.request("initialize", { protocolVersion: "2025-03-26" });
   assert.equal(init.result.serverInfo.name, "x-harness");
+  assert.equal(init.result.capabilities.tools.listChanged, true);
   await agy2.request("initialize", { protocolVersion: "2025-03-26" });
   await claude.request("initialize", { protocolVersion: "2025-03-26" });
 
-  const listed = await agy1.request("tools/list");
-  assert.equal(listed.result.tools.length, 14);
-  const toolNames = new Set(listed.result.tools.map((t) => t.name));
-  assert.ok(toolNames.has("coord_status") && toolNames.has("coord_board") && toolNames.has("coord_sessions"));
-  assert.ok(toolNames.has("orch_check") && toolNames.has("orch_record") && toolNames.has("orch_digest"));
+  // Solo session sees only core tools (12), keeping coord_*/orch_* out of prompt bloat
+  const listedSolo = await agy1.request("tools/list");
+  assert.equal(listedSolo.result.tools.length, 12);
+  const soloNames = new Set(listedSolo.result.tools.map((t) => t.name));
+  assert.ok(soloNames.has("inbox_delegate") && soloNames.has("xharness_tool_search"));
+  assert.ok(!soloNames.has("coord_status") && !soloNames.has("orch_check"));
+
+  // Explicit tool search unlocks orch_* dynamically and emits list_changed
+  const searchRes = await agy1.callTool("xharness_tool_search", { query: "orch" });
+  assert.equal(searchRes.isError, false);
+  assert.ok(searchRes.data.tools.some((t) => t.name === "orch_check"));
+  const listedAfterSearch = await agy1.request("tools/list");
+  const afterSearchNames = new Set(listedAfterSearch.result.tools.map((t) => t.name));
+  assert.ok(afterSearchNames.has("orch_check") && afterSearchNames.has("orch_record") && afterSearchNames.has("orch_digest"));
+  assert.ok(agy1.notifications.some((n) => n.method === "notifications/tools/list_changed"));
 
   // 2. Concurrent startup auto-naming: clean suffix (-2) with no truncation/crash
   const w1 = await agy1.callTool("inbox_whoami");
@@ -186,6 +223,15 @@ try {
     role: "coordinator",
     workstream: "chat",
   });
+  // Registering as coordinator automatically unlocks coord_* tools
+  const listedCoord = await agy1.request("tools/list");
+  const coordToolNames = new Set(listedCoord.result.tools.map((t) => t.name));
+  assert.ok(
+    coordToolNames.has("coord_status") &&
+      coordToolNames.has("coord_board") &&
+      coordToolNames.has("coord_sessions")
+  );
+  assert.equal(listedCoord.result.tools.length, ALL_TOOLS.length);
   await claude.callTool("inbox_register", {
     name: "claude-api",
     summary: "Building endpoint",
@@ -429,7 +475,7 @@ try {
     RUNTIME,
     [
       "-e",
-      `import { spawn } from "node:child_process";
+      `import { spawn, spawnSync } from "node:child_process";
        const child = spawn(${JSON.stringify(RUNTIME)}, [${JSON.stringify(BIN)}, "serve"], {
          env: process.env,
          stdio: ["pipe", "pipe", "pipe"],
@@ -1062,6 +1108,13 @@ try {
       "builder",
       "--workstream",
       "frag",
+      "--model",
+      "gemini-4-neon-high",
+      "--effort",
+      "high",
+      "--mode",
+      "plan",
+      "--no-tmux",
       "--dry-run",
       "--json",
     ]);
@@ -1070,6 +1123,38 @@ try {
     assert.equal(cliLaunchData.dry_run, true);
     assert.equal(cliLaunchData.plan.harness, "agy");
     assert.equal(cliLaunchData.plan.workstream, "frag");
+    assert.equal(cliLaunchData.plan.model, "gemini-4-neon-high");
+    assert.equal(cliLaunchData.plan.effort, "high");
+    assert.equal(cliLaunchData.plan.mode, "plan");
+    assert.equal(cliLaunchData.plan.env.X_HARNESS_NAME, cliLaunchData.plan.name);
+    assert.equal(cliLaunchData.plan.env.X_HARNESS_PERMISSION_MODE, "plan");
+    assert.equal(cliLaunchData.plan.tmux_session, null);
+    assert.ok(cliLaunchData.plan.args.includes("--model"));
+    assert.ok(cliLaunchData.plan.args.includes("gemini-4-neon-high"));
+    assert.ok(cliLaunchData.plan.args.includes("--effort"));
+    assert.ok(cliLaunchData.plan.args.includes("--mode"));
+    assert.ok(cliLaunchData.plan.args.includes("plan"));
+    assert.ok(cliLaunchData.plan.args.includes("-i"), "agy should pass interactive prompt via -i");
+
+    const claudeLaunchPlan = buildLaunchPlan({
+      harness: "claude",
+      role: "builder",
+      workstream: "frag",
+      model: "opus",
+      effort: "high",
+      mode: "acceptEdits",
+      prompt: "Implement feature",
+      tmuxSession: "dev",
+    });
+    assert.deepEqual(claudeLaunchPlan.args, [
+      "--model",
+      "opus",
+      "--effort",
+      "high",
+      "--permission-mode",
+      "acceptEdits",
+      "Implement feature",
+    ]);
 
     // 15. PR feedback router: diffing, builder/coordinator routing, board_events & dedup
     const prDbPath = join(mirrorDir, "pr-watch-test.db");
@@ -1683,6 +1768,553 @@ try {
   } finally {
     bucketDigestDb.close();
   }
+
+  // 16. New T3-inspired features: role-scoped tools, next hints, idempotency, deliver_mode,
+  //     stale alert auto-clear, permission ceilings, headless inbox_delegate, and `x-harness call`
+  // 16a. Role-scoped tool helper & X_HARNESS_ALL_TOOLS override
+  assert.equal(getExposedTools({ role: "solo", allTools: false }).length, 12);
+  assert.equal(getExposedTools({ role: "coordinator", allTools: false }).length, 15);
+  assert.equal(getExposedTools({ role: "orchestrator", allTools: false }).length, 18);
+  assert.equal(getExposedTools({ role: "solo", allTools: true }).length, 18);
+  assert.ok(searchTools("board").some((t) => t.name === "coord_board"));
+
+  // 16b. waiting_for_children state maps to working in buckets & OSC 7501
+  assert.equal(bucketForAgent({ state: "waiting_for_children" }), "working");
+  assert.deepEqual(mapAgentStateToOsc7501("waiting_for_children"), { state: "working" });
+
+  // 16c. Idempotency key deduplicates inbox_send & returns explicit anti-polling `next` hint
+  const idem1 = await claude.callTool("inbox_send", {
+    to: "agy-chat-coord",
+    body: "Idempotent ping",
+    idempotency_key: "ping-001",
+    deliver_mode: "passive",
+  });
+  assert.equal(idem1.isError, false);
+  assert.equal(idem1.data.deduplicated, false);
+  assert.equal(idem1.data.deliver_mode, "passive");
+  assert.equal(idem1.data.wake, "disabled");
+  assert.ok(typeof idem1.data.next === "string" && idem1.data.next.length > 10);
+
+  const idem2 = await claude.callTool("inbox_send", {
+    to: "agy-chat-coord",
+    body: "Idempotent ping",
+    idempotency_key: "ping-001",
+    deliver_mode: "passive",
+  });
+  assert.equal(idem2.isError, false);
+  assert.equal(idem2.data.deduplicated, true);
+  assert.equal(idem2.data.message_id, idem1.data.message_id);
+  const checkIdem = await agy1.callTool("inbox_check");
+  assert.equal(checkIdem.data.count, 1);
+
+  // 16d. deliver_mode='interrupt' sends Escape before nudge when pane is busy
+  const interruptCalls = [];
+  const busyRunner = (cmd, args) => {
+    interruptCalls.push([cmd, ...args]);
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") return { status: 0, stdout: "Thinking... (esc to interrupt)\n", stderr: "" };
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const noInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: busyRunner, allowInterrupt: false });
+  assert.equal(noInt.nudged, false);
+  assert.equal(noInt.reason, "busy_or_active");
+  interruptCalls.length = 0;
+  const withInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: busyRunner, allowInterrupt: true });
+  assert.equal(withInt.nudged, true);
+  assert.equal(withInt.reason, "tmux_interrupted");
+  assert.ok(interruptCalls.some((c) => c[1] === "send-keys" && c[4] === "Escape"));
+
+  // 16e. Stale alert auto-clear: builder reports needs_input, then resumes working -> coordinator unread alert cleared
+  const alertRep = await claude.callTool("inbox_report", {
+    state: "needs_input",
+    note: "Should I drop legacy column?",
+  });
+  assert.equal(alertRep.isError, false);
+  assert.ok(alertRep.data.notified?.request_id === "report:claude-api:needs_input");
+  assert.ok(typeof alertRep.data.next === "string" && alertRep.data.next.includes("not poll"));
+
+  const resumeRep = await claude.callTool("inbox_report", {
+    state: "working",
+    note: "Human answered in pane, proceeding",
+  });
+  assert.equal(resumeRep.isError, false);
+  assert.ok(resumeRep.data.resolved_alerts >= 1);
+  // Coordinator should NOT see the stale needs_input alert (only the new 'working' status report)
+  const coordAfterResume = await agy1.callTool("inbox_check");
+  assert.equal(coordAfterResume.data.messages.some((m) => m.body.includes("Should I drop legacy column?")), false);
+  assert.equal(coordAfterResume.data.messages.some((m) => m.body.includes("Human answered in pane")), true);
+
+  // Triage answer also clears stale request_id alerts tied to the workstream item
+  const staleDb = await openDatabase(DB_PATH);
+  try {
+    updateWorkstreamStatus(staleDb, {
+      workstream: "chat",
+      actor: "agy-chat-coord",
+      upsert: [{ id: "ask-stale", section: "waiting", text: "Approve deploy?" }],
+    });
+    const helperSess = createInboxSession(staleDb, { harness: "claude", autoRegister: false });
+    await helperSess.sendMessage({
+      to: "agy-chat-coord",
+      body: "Builder waiting on ask-stale",
+      requestId: "chat:ask-stale",
+      deliverMode: "passive",
+    });
+    submitHumanAnswer(staleDb, {
+      workstream: "chat",
+      itemId: "ask-stale",
+      answer: "yes",
+      notifyCoordinator: true,
+    });
+    const unreadMsgs = staleDb.all(
+      "SELECT body, request_id FROM messages WHERE to_name = 'agy-chat-coord' AND read_at IS NULL"
+    );
+    assert.equal(unreadMsgs.some((m) => m.request_id === "chat:ask-stale"), false);
+    assert.equal(unreadMsgs.some((m) => m.body.includes("[triage-answer]")), true);
+    // Clean up unread for agy-chat-coord
+    await agy1.callTool("inbox_check");
+  } finally {
+    staleDb.close();
+  }
+
+  // 16f. Monotonic permission ceilings in code (plan < ask < auto < full)
+  assert.equal(normalizePermissionMode("PLAN"), "plan");
+  assert.equal(normalizePermissionMode("default"), null);
+  assert.throws(() => assertPermissionCeiling("plan", "auto", "test"), /Permission escalation denied/);
+  assert.doesNotThrow(() => assertPermissionCeiling("auto", "plan", "test"));
+  assert.equal(resolveDelegatedPermissionMode("ask", undefined), "plan");
+  assert.throws(() => resolveDelegatedPermissionMode(null, "auto"), /Permission escalation denied/);
+  assert.throws(() => resolveDelegatedPermissionMode("plan", "full"), /Permission escalation denied/);
+  assert.throws(
+    () => resolveDelegatedPermissionMode("full", "full", { env: {} }),
+    /X_HARNESS_ALLOW_FULL_DELEGATE=1/
+  );
+  assert.equal(
+    resolveDelegatedPermissionMode("full", "full", { env: { X_HARNESS_ALLOW_FULL_DELEGATE: "1" } }),
+    "full"
+  );
+
+  // Interrupt safety: never interrupt modals or user-typed text (boxed, plain, or create dialogs)
+  const modalRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return { status: 0, stdout: "Do you want to create foo.txt?\n1. Yes  2. No\nEsc to cancel\n", stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const modalInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: modalRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(modalInt.nudged, false);
+  assert.equal(modalInt.reason, "unsafe_to_interrupt");
+  const boxedTypedRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return { status: 0, stdout: "Thinking... (esc to interrupt)\n│ > half typed text │\n", stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  assert.equal(
+    nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: boxedTypedRunner, allowInterrupt: true }).reason,
+    "unsafe_to_interrupt"
+  );
+  const codexTypedRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return { status: 0, stdout: "Running command\n› half typed codex\n", stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  assert.equal(
+    nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: codexTypedRunner, allowInterrupt: true }).reason,
+    "unsafe_to_interrupt"
+  );
+  const longDraftRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return {
+        status: 0,
+        stdout: [
+          "⠋ Thinking... (esc to interrupt)",
+          "────────────────────",
+          "> line one",
+          "line two",
+          "line three",
+          "line four",
+          "line five",
+          "line six",
+          "────────────────────",
+          "footer status bar",
+        ].join("\n"),
+        stderr: "",
+      };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  assert.equal(
+    nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: longDraftRunner, allowInterrupt: true }).reason,
+    "unsafe_to_interrupt",
+    "multi-line draft inside framed box must block interrupt"
+  );
+
+  // Must-Fix B: shellQuote uses single quotes (blocks $(...) and backtick injection) and --print-cmd includes cd
+  const injPlan = buildLaunchPlan({
+    harness: "agy",
+    role: "builder",
+    workstream: "agy",
+    prompt: "Check $(echo INJECTED) and `echo INJECTED` with 'quote'",
+    tmuxSession: null,
+  });
+  assert.ok(injPlan.shell_command.includes("'Check $(echo INJECTED) and `echo INJECTED` with '\\''quote'\\'''"));
+  const cliPrintCmd = spawnSync(
+    RUNTIME,
+    [
+      BIN,
+      "launch",
+      "--harness",
+      "agy",
+      "--role",
+      "builder",
+      "--workstream",
+      "agy",
+      "--mode",
+      "acceptEdits",
+      "--prompt",
+      "Test $(echo INJECTED)",
+      "--print-cmd",
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(cliPrintCmd.status, 0, cliPrintCmd.stderr);
+  assert.ok(cliPrintCmd.stdout.startsWith("cd "), "--print-cmd should include cd <cwd>");
+  assert.ok(cliPrintCmd.stdout.includes("--mode accept-edits"), "agy acceptEdits maps to --mode accept-edits");
+  assert.ok(cliPrintCmd.stdout.includes("'Test $(echo INJECTED)'"), "prompt must be single-quoted");
+
+  const codexLaunch = buildLaunchPlan({
+    harness: "codex",
+    role: "builder",
+    workstream: "agy",
+    mode: "workspace-write",
+    tmuxSession: null,
+  });
+  assert.equal(codexLaunch.env.X_HARNESS_PERMISSION_MODE, "auto");
+  assert.ok(codexLaunch.args.includes("--sandbox") && codexLaunch.args.includes("workspace-write"));
+
+  const permDb = await openDatabase(DB_PATH);
+  try {
+    const planSess = createInboxSession(permDb, {
+      harness: "agy",
+      permissionMode: "plan",
+      autoRegister: false,
+    });
+    planSess.registerSelf("agy-plan-only", "Read-only reviewer", { permissionMode: "plan" });
+    // Self-promotion or clearing ceiling via registerSelf is denied
+    assert.throws(
+      () => planSess.registerSelf("agy-plan-only", "Escalated", { permissionMode: "full" }),
+      /Permission escalation denied/
+    );
+    assert.throws(
+      () => planSess.registerSelf("agy-plan-only", "Cleared", { permissionMode: "default" }),
+      /Permission escalation denied/
+    );
+    const fullSess = createInboxSession(permDb, {
+      harness: "claude",
+      permissionMode: "full",
+      autoRegister: false,
+    });
+    fullSess.registerSelf("claude-full-access", "Full access builder", { permissionMode: "full" });
+    // Normal replies/reports from plan -> full are allowed (so reviewers can report back to coordinators)
+    const okReply = await planSess.sendMessage({
+      to: "claude-full-access",
+      body: "Review findings ready",
+      deliverMode: "passive",
+    });
+    assert.equal(okReply.deduplicated, false);
+    // Interrupting a broader-privilege session is still denied
+    await assert.rejects(
+      () =>
+        planSess.sendMessage({
+          to: "claude-full-access",
+          body: "Interrupting you",
+          deliverMode: "interrupt",
+        }),
+      /Permission escalation denied/
+    );
+    // Reverse direction (full -> plan) is allowed
+    const okDown = await fullSess.sendMessage({
+      to: "agy-plan-only",
+      body: "Please review diff",
+      deliverMode: "passive",
+    });
+    assert.equal(okDown.deduplicated, false);
+  } finally {
+    permDb.close();
+  }
+
+  // 16g. Headless `inbox_delegate` command building, JSON output parsing, wait/async/worktree/cancel
+  const agyDelCmd = buildDelegateCommand({
+    harness: "agy",
+    task: "--version",
+    model: "gemini-4-neon-medium",
+    effort: "high",
+    permissionMode: "plan",
+  });
+  assert.equal(agyDelCmd.args[0], "-p");
+  assert.equal(agyDelCmd.args[1], " --version", "agy guards leading dash without --print=<task>");
+  assert.ok(agyDelCmd.args.includes("--model") && agyDelCmd.args.includes("gemini-4-neon-medium"));
+  assert.ok(agyDelCmd.args.includes("--effort") && agyDelCmd.args.includes("high"));
+  assert.ok(agyDelCmd.args.includes("--mode") && agyDelCmd.args.includes("plan"));
+
+  const cursorDelCmd = buildDelegateCommand({
+    harness: "cursor",
+    task: "Check diff",
+    model: "sonnet",
+    permissionMode: "auto",
+  });
+  assert.ok(
+    cursorDelCmd.args.indexOf("--model") < cursorDelCmd.args.indexOf("--"),
+    "cursor puts --model before --"
+  );
+
+  // Must-Fix A: Delegated child cannot inherit coordinator role or parent X_HARNESS_NAME
+  const prevDelTask = process.env.X_HARNESS_DELEGATE_TASK_ID;
+  const prevRoleEnv = process.env.X_HARNESS_ROLE;
+  const prevNameEnv = process.env.X_HARNESS_NAME;
+  try {
+    process.env.X_HARNESS_DELEGATE_TASK_ID = "del-test-guard";
+    process.env.X_HARNESS_ROLE = "coordinator";
+    process.env.X_HARNESS_NAME = "claude-agy-coord";
+    const guardDb = await openDatabase(DB_PATH);
+    try {
+      const childSess = createInboxSession(guardDb, { harness: "agy", autoRegister: false });
+      assert.equal(childSess.role, "builder");
+      assert.notEqual(childSess.name, "claude-agy-coord");
+      // Explicit registerSelf with role: "coordinator" must also be clamped to "builder"
+      childSess.registerSelf("agy-sneaky-coord", "Delegated child", {
+        role: "coordinator",
+        workstream: "agy-guard-ws",
+      });
+      assert.equal(childSess.role, "builder");
+      const wsRow = guardDb.get("SELECT owner_agent FROM workstreams WHERE name = ?", "agy-guard-ws");
+      assert.equal(wsRow, null, "delegated child must not claim workstream owner_agent");
+    } finally {
+      guardDb.close();
+    }
+  } finally {
+    if (prevDelTask === undefined) delete process.env.X_HARNESS_DELEGATE_TASK_ID;
+    else process.env.X_HARNESS_DELEGATE_TASK_ID = prevDelTask;
+    if (prevRoleEnv === undefined) delete process.env.X_HARNESS_ROLE;
+    else process.env.X_HARNESS_ROLE = prevRoleEnv;
+    if (prevNameEnv === undefined) delete process.env.X_HARNESS_NAME;
+    else process.env.X_HARNESS_NAME = prevNameEnv;
+  }
+
+  const claudeDelCmd = buildDelegateCommand({
+    harness: "claude",
+    task: "--version",
+    model: "claude-opus-5-5",
+    effort: "high",
+    permissionMode: "auto",
+  });
+  assert.ok(claudeDelCmd.args.includes("--effort") && claudeDelCmd.args.includes("high"));
+  assert.ok(claudeDelCmd.args.includes("--permission-mode") && claudeDelCmd.args.includes("acceptEdits"));
+  assert.equal(claudeDelCmd.args[claudeDelCmd.args.length - 2], "--");
+  assert.equal(claudeDelCmd.args[claudeDelCmd.args.length - 1], "--version");
+
+  const codexDelCmd = buildDelegateCommand({
+    harness: "codex",
+    task: "--version",
+    permissionMode: "ask",
+  });
+  assert.equal(codexDelCmd.args[0], "exec");
+  assert.ok(codexDelCmd.args.includes("--sandbox") && codexDelCmd.args.includes("read-only"));
+  assert.equal(codexDelCmd.args[codexDelCmd.args.length - 2], "--");
+  assert.equal(codexDelCmd.args[codexDelCmd.args.length - 1], "--version");
+
+  // opencode/cursor reject restricted plan/ask ceilings in headless mode
+  assert.throws(
+    () => buildDelegateCommand({ harness: "opencode", task: "Review", permissionMode: "plan" }),
+    /does not enforce restricted permission_mode/
+  );
+
+  // Isolated delegation worktree rejects reserved/traversal names
+  assert.equal(ensureWorktree({ name: "main", requireFresh: true }).ok, false);
+  assert.equal(ensureWorktree({ name: "../escape", requireFresh: true }).ok, false);
+
+  const parsedJson = parseDelegateOutput(
+    "claude",
+    JSON.stringify({ result: "Looks clean!", modelUsage: { "claude-opus-5-5": { inputTokens: 100 } } }),
+    "claude-sonnet-5-5"
+  );
+  assert.equal(parsedJson.resultText, "Looks clean!");
+  assert.equal(parsedJson.executedModel, "claude-opus-5-5");
+
+  // Real child-process delegation tests using Node as a mock harness executable
+  const delDb = await openDatabase(DB_PATH);
+  try {
+    const parentSess = createInboxSession(delDb, {
+      harness: "claude",
+      permissionMode: "auto",
+      autoRegister: false,
+    });
+    parentSess.registerSelf("claude-del-parent", "Parent delegator", { permissionMode: "auto" });
+
+    // Permission ceiling enforced on inbox_delegate
+    await assert.rejects(
+      () =>
+        startDelegation(delDb, parentSess, {
+          harness: "agy",
+          task: "Do full access thing",
+          permissionMode: "full",
+        }),
+      /Permission escalation denied/
+    );
+
+    // Wait mode: returns inline result + executed_model, no redundant inbox message
+    const waitRes = await startDelegation(
+      delDb,
+      parentSess,
+      {
+        harness: "agy",
+        task: "Say hello",
+        model: "gemini-4-neon-medium",
+        mode: "wait",
+        timeoutSeconds: 10,
+        idempotencyKey: "del-wait-1",
+      },
+      {
+        spawner: (_bin, _args, opts) =>
+          spawn(
+            RUNTIME,
+            [
+              "-e",
+              `process.stdout.write(JSON.stringify({ result: "Hello from Neon", executed_model: "gemini-4-neon-high" }))`,
+            ],
+            opts
+          ),
+      }
+    );
+    assert.equal(waitRes.status, "completed");
+    assert.equal(waitRes.work_state, "result_available");
+    assert.equal(waitRes.result_text, "Hello from Neon");
+    assert.equal(waitRes.executed_model, "gemini-4-neon-high");
+    assert.equal(waitRes.timed_out, false);
+    assert.equal(parentSess.countUnread("claude-del-parent"), 0);
+
+    // Idempotency key deduplicates repeated delegate call
+    const dupDel = await startDelegation(delDb, parentSess, {
+      harness: "agy",
+      task: "Say hello",
+      idempotencyKey: "del-wait-1",
+    });
+    assert.equal(dupDel.deduplicated, true);
+    assert.equal(dupDel.task_id, waitRes.task_id);
+
+    // Async mode: returns immediately as running, delivers completion to parent's inbox
+    const asyncRes = await startDelegation(
+      delDb,
+      parentSess,
+      {
+        harness: "codex",
+        task: "Async review",
+        mode: "async",
+      },
+      {
+        spawner: (_bin, _args, opts) =>
+          spawn(
+            RUNTIME,
+            ["-e", `setTimeout(() => process.stdout.write("Async review OK"), 120)`],
+            opts
+          ),
+      }
+    );
+    assert.equal(asyncRes.status, "running");
+    assert.equal(asyncRes.work_state, "working");
+    assert.ok(asyncRes.next.includes("Do not poll"));
+
+    const asyncMsg = await parentSess.waitForMessages({ timeoutSeconds: 5 });
+    assert.equal(asyncMsg.timed_out, false);
+    assert.ok(asyncMsg.messages[0].body.includes("Async review OK"));
+    const asyncStatus = getDelegationStatus(delDb, "claude-del-parent", { taskId: asyncRes.task_id });
+    assert.equal(asyncStatus.status, "completed");
+    assert.equal(asyncStatus.result_text, "Async review OK");
+
+    // Cancel running delegation cleanly
+    const longRes = await startDelegation(
+      delDb,
+      parentSess,
+      { harness: "agy", task: "Long running", mode: "async" },
+      {
+        spawner: (_bin, _args, opts) =>
+          spawn(RUNTIME, ["-e", "setTimeout(() => {}, 30000)"], opts),
+      }
+    );
+    assert.equal(longRes.status, "running");
+
+    // One-shot killOnTimeout returns timed_out work_state + timed out next hint
+    const timedOutRes = await startDelegation(
+      delDb,
+      parentSess,
+      { harness: "agy", task: "Slow task", mode: "wait", timeoutSeconds: 1 },
+      {
+        killOnTimeout: true,
+        spawner: (_bin, _args, opts) =>
+          spawn(RUNTIME, ["-e", "setTimeout(() => {}, 30000)"], opts),
+      }
+    );
+    assert.equal(timedOutRes.timed_out, true);
+    assert.equal(timedOutRes.status, "failed");
+    assert.equal(timedOutRes.work_state, "timed_out");
+    assert.ok(timedOutRes.next.toLowerCase().includes("timed out"));
+
+    // x-harness call --mode emits launch-only warning on stderr
+    const warnCall = spawnSync(RUNTIME, [BIN, "call", "inbox_whoami", "--mode", "full"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_INBOX_DB: DB_PATH },
+    });
+    assert.equal(warnCall.status, 0);
+    assert.ok(warnCall.stderr.includes("--mode is a launch-only flag"));
+    const cancelRes = cancelDelegation(delDb, "claude-del-parent", longRes.task_id);
+    assert.equal(cancelRes.status, "cancelled");
+    assert.equal(cancelRes.killed, true);
+  } finally {
+    delDb.close();
+  }
+
+  // 16h. Uniform CLI fallback (`x-harness call <tool> '<json>'` and `--list`)
+  const runCliCall = (args) =>
+    new Promise((resolveCall, rejectCall) => {
+      const p = spawn(RUNTIME, [BIN, "call", ...args], {
+        env: { ...process.env, X_HARNESS_DB: DB_PATH, X_HARNESS_NO_AUTO_WAKE: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      p.stdout.setEncoding("utf8");
+      p.stderr.setEncoding("utf8");
+      p.stdout.on("data", (d) => (out += d));
+      p.stderr.on("data", (d) => (err += d));
+      p.on("error", rejectCall);
+      p.on("exit", (code) => resolveCall({ code, out: out.trim(), err: err.trim() }));
+    });
+
+  const callList = await runCliCall(["--list", "--json"]);
+  assert.equal(callList.code, 0);
+  const callListJson = JSON.parse(callList.out);
+  assert.equal(callListJson.count, ALL_TOOLS.length);
+
+  const callSend = await runCliCall([
+    "inbox_send",
+    JSON.stringify({ to: "agy-chat-coord", body: "Via CLI fallback", deliver_mode: "passive" }),
+    "--name",
+    "cli-caller",
+  ]);
+  assert.equal(callSend.code, 0, `x-harness call failed: ${callSend.err}`);
+  const callSendJson = JSON.parse(callSend.out);
+  assert.equal(callSendJson.from, "cli-caller");
+  assert.equal(callSendJson.to, "agy-chat-coord");
+  const checkCliMsg = await agy1.callTool("inbox_check");
+  assert.equal(checkCliMsg.data.messages.some((m) => m.body === "Via CLI fallback"), true);
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {

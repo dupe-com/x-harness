@@ -52,6 +52,7 @@ const SCHEMA_SQL = `
     tmux_target TEXT,
     watcher_pid INTEGER,
     last_nudged_at INTEGER,
+    permission_mode TEXT,
     registered_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
   );
@@ -65,9 +66,13 @@ const SCHEMA_SQL = `
     subject TEXT,
     body TEXT NOT NULL,
     priority TEXT NOT NULL DEFAULT 'normal',
+    deliver_mode TEXT,
+    idempotency_key TEXT,
+    request_id TEXT,
     created_at INTEGER NOT NULL,
     read_at INTEGER,
-    surfaced_at INTEGER
+    surfaced_at INTEGER,
+    resolved_at INTEGER
   );
 
   CREATE INDEX IF NOT EXISTS idx_messages_to_unread
@@ -75,6 +80,34 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_messages_thread
     ON messages (thread_id, id);
+
+  CREATE TABLE IF NOT EXISTS delegations (
+    id TEXT PRIMARY KEY,
+    parent_name TEXT NOT NULL,
+    parent_harness TEXT NOT NULL,
+    thread_id TEXT,
+    idempotency_key TEXT,
+    target_harness TEXT NOT NULL,
+    requested_model TEXT,
+    executed_model TEXT,
+    permission_mode TEXT NOT NULL DEFAULT 'ask',
+    isolation TEXT NOT NULL DEFAULT 'shared',
+    cwd TEXT NOT NULL,
+    worktree_dir TEXT,
+    branch TEXT,
+    task TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    exit_code INTEGER,
+    result_text TEXT,
+    error_text TEXT,
+    pid INTEGER,
+    started_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    delivered_at INTEGER
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_delegations_parent
+    ON delegations (parent_name, started_at DESC);
 
   CREATE TABLE IF NOT EXISTS broadcast_reads (
     message_id INTEGER NOT NULL,
@@ -189,11 +222,24 @@ const AGENT_MIGRATIONS = [
   ["tmux_target", "TEXT"],
   ["watcher_pid", "INTEGER"],
   ["last_nudged_at", "INTEGER"],
+  ["permission_mode", "TEXT"],
 ];
 
-const MESSAGE_MIGRATIONS = [["surfaced_at", "INTEGER"]];
+const MESSAGE_MIGRATIONS = [
+  ["surfaced_at", "INTEGER"],
+  ["deliver_mode", "TEXT"],
+  ["idempotency_key", "TEXT"],
+  ["request_id", "TEXT"],
+  ["resolved_at", "INTEGER"],
+];
+
+const SCHEMA_VERSION = AGENT_MIGRATIONS.length * 100 + MESSAGE_MIGRATIONS.length;
 
 function applyAdditiveMigrations(raw) {
+  const versionRow = raw.prepare("PRAGMA user_version").get();
+  const currentVersion = Number(versionRow?.user_version ?? 0);
+  if (currentVersion >= SCHEMA_VERSION) return;
+
   const addColumnSafe = (table, col, def) => {
     try {
       raw.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
@@ -211,6 +257,18 @@ function applyAdditiveMigrations(raw) {
   for (const [col, def] of MESSAGE_MIGRATIONS) {
     if (!msgCols.has(col)) addColumnSafe("messages", col, def);
   }
+  raw.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency
+      ON messages (from_name, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_messages_request_id
+      ON messages (request_id, read_at)
+      WHERE request_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_delegations_idempotency
+      ON delegations (parent_name, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
+    PRAGMA user_version = ${SCHEMA_VERSION};
+  `);
 }
 
 export async function openDatabase(dbPath = resolveDbPath()) {

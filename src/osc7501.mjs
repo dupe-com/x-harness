@@ -53,7 +53,7 @@ export function isOsc7501Enabled({ env = process.env, home = homedir() } = {}) {
 
 export function mapAgentStateToOsc7501(agentState) {
   const s = String(agentState || "").trim().toLowerCase();
-  if (s === "working") return { state: "working" };
+  if (s === "working" || s === "waiting_for_children") return { state: "working" };
   if (s === "needs_input" || s === "stuck" || s === "blocked") {
     return { state: "blocked", kind: "question" };
   }
