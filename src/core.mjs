@@ -58,6 +58,57 @@ export function normalizePermissionMode(mode) {
 }
 
 /**
+ * Return the more restrictive of two permission ceilings. A null side means
+ * "nothing recorded", so the other side wins.
+ */
+export function lowerPermissionMode(a, b) {
+  const x = normalizePermissionMode(a);
+  const y = normalizePermissionMode(b);
+  if (x === null) return y;
+  if (y === null) return x;
+  return PERMISSION_RANK[y] < PERMISSION_RANK[x] ? y : x;
+}
+
+function safeNormalizePermissionMode(mode) {
+  try {
+    return normalizePermissionMode(mode);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Record a permission ceiling reported by the harness itself (for example the
+ * `permission_mode` field Claude Code puts in hook payloads) on an existing
+ * agents row. Fill-only: it records the mode at registration when nothing is
+ * recorded yet and never changes a recorded value. The one column is both the
+ * session's outgoing ceiling and its protection against being woken, so lowering
+ * it would weaken the second and raising it would weaken the first.
+ * `mode` must already be canonical (plan/ask/auto/full).
+ */
+export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
+  const next = safeNormalizePermissionMode(mode);
+  if (!next || !name) return { updated: false, reason: "unknown_mode" };
+  // Read-only fast path: most hook calls find the mode already recorded and need no write lock.
+  const peek = db.get("SELECT permission_mode FROM agents WHERE name = ?", name);
+  if (peek && peek.permission_mode !== null && peek.permission_mode !== undefined) {
+    return { updated: false, permission_mode: safeNormalizePermissionMode(peek.permission_mode), reason: "already_recorded" };
+  }
+  return db.transaction(() => {
+    const row = db.get("SELECT id, pid, harness, permission_mode FROM agents WHERE name = ?", name);
+    if (!row) return { updated: false, reason: "no_row" };
+    if (pid !== undefined && row.pid !== pid) return { updated: false, reason: "pid_mismatch" };
+    if (harness && row.harness !== harness) return { updated: false, reason: "harness_mismatch" };
+    const current = safeNormalizePermissionMode(row.permission_mode);
+    if (row.permission_mode !== null && row.permission_mode !== undefined) {
+      return { updated: false, permission_mode: current, reason: "already_recorded" };
+    }
+    db.run("UPDATE agents SET permission_mode = ? WHERE id = ? AND permission_mode IS NULL", next, row.id);
+    return { updated: true, permission_mode: next };
+  });
+}
+
+/**
  * Enforce a monotonic permission ceiling: a narrower-privilege session may never
  * delegate to or nudge a strictly broader-privilege session/target.
  */
@@ -211,6 +262,26 @@ export function createInboxSession(db, opts = {}) {
   );
   const sessionStartedAt = Date.now();
 
+  // The ceiling can be lowered on this session's row by another process (the
+  // harness hook records the mode the harness reports). Adopt it, only downward.
+  // `strict` (used before wake/delegation ceiling checks) fails closed when the row cannot be read.
+  function syncPermissionFromDb({ strict = false } = {}) {
+    try {
+      const row = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
+      myPermissionMode = lowerPermissionMode(
+        myPermissionMode,
+        safeNormalizePermissionMode(row?.permission_mode)
+      );
+    } catch (err) {
+      if (strict) {
+        throw new Error(
+          `Permission check failed: could not read this session's permission_mode (${err?.message || err}).`
+        );
+      }
+    }
+    return myPermissionMode;
+  }
+
   function upsertWorkstreamOwner(wsName, ownerName) {
     if (!wsName) return;
     const now = Date.now();
@@ -251,21 +322,26 @@ export function createInboxSession(db, opts = {}) {
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
     const nextStateNote = meta.stateNote !== undefined ? meta.stateNote : myStateNote;
-    let nextPermissionMode = myPermissionMode;
-    if (meta.permissionMode !== undefined) {
-      const requested = normalizePermissionMode(meta.permissionMode);
-      if (myPermissionMode !== null) {
-        if (requested === null) {
+    // Validate an explicit permission_mode against a given ceiling; runs again inside the
+    // transaction against the freshly read row so a concurrent hook write cannot be skipped.
+    const requestedPermissionMode =
+      meta.permissionMode !== undefined ? normalizePermissionMode(meta.permissionMode) : undefined;
+    const resolvePermission = (ceiling) => {
+      if (requestedPermissionMode === undefined) return ceiling;
+      if (ceiling !== null) {
+        if (requestedPermissionMode === null) {
           throw new Error(
-            `Permission escalation denied for inbox_register: cannot clear permission_mode ceiling "${myPermissionMode}".`
+            `Permission escalation denied for inbox_register: cannot clear permission_mode ceiling "${ceiling}".`
           );
         }
-        assertPermissionCeiling(myPermissionMode, requested, "inbox_register");
-      } else if (requested !== null) {
-        assertPermissionCeiling("ask", requested, "inbox_register");
+        assertPermissionCeiling(ceiling, requestedPermissionMode, "inbox_register");
+      } else if (requestedPermissionMode !== null) {
+        assertPermissionCeiling("ask", requestedPermissionMode, "inbox_register");
       }
-      nextPermissionMode = requested;
-    }
+      return requestedPermissionMode;
+    };
+    syncPermissionFromDb();
+    let nextPermissionMode = resolvePermission(myPermissionMode);
 
     const now = Date.now();
     const prevName = myName;
@@ -281,6 +357,10 @@ export function createInboxSession(db, opts = {}) {
         db.run("DELETE FROM agents WHERE id = ?", existing.id);
       }
 
+      const ownRow = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
+      nextPermissionMode = resolvePermission(
+        lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(ownRow?.permission_mode))
+      );
       db.run("DELETE FROM agents WHERE id = ?", sessionId);
       db.run(
         `INSERT INTO agents (
@@ -560,7 +640,7 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
+    if (cleanDeliverMode !== "passive" && recipientRow && syncPermissionFromDb({ strict: true })) {
       assertPermissionCeiling(
         myPermissionMode,
         recipientRow.permission_mode,
@@ -821,6 +901,7 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function whoami() {
+    syncPermissionFromDb();
     return {
       name: myName,
       harness,
@@ -864,7 +945,7 @@ export function createInboxSession(db, opts = {}) {
       return cwd;
     },
     get permissionMode() {
-      return myPermissionMode;
+      return syncPermissionFromDb({ strict: true });
     },
     whoami,
     registerSelf,

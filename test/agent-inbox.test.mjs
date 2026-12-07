@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -29,7 +30,9 @@ import { submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
 import {
   assertPermissionCeiling,
   createInboxSession,
+  lowerPermissionMode,
   normalizePermissionMode,
+  recordHarnessPermissionMode,
   resolveRequestMessages,
 } from "../src/core.mjs";
 import {
@@ -2578,6 +2581,288 @@ try {
   assert.equal(callSendJson.to, "agy-chat-coord");
   const checkCliMsg = await agy1.callTool("inbox_check");
   assert.equal(checkCliMsg.data.messages.some((m) => m.body === "Via CLI fallback"), true);
+
+  // 16i. Harness-reported permission_mode is recorded on the agents row (Claude hook payload)
+  assert.equal(lowerPermissionMode(null, "auto"), "auto");
+  assert.equal(lowerPermissionMode("full", "plan"), "plan");
+  assert.equal(lowerPermissionMode("ask", null), "ask");
+  assert.equal(lowerPermissionMode(null, null), null);
+  const agyModeLaunch = buildLaunchPlan({ harness: "agy", mode: "accept-edits", tmuxSession: null });
+  assert.equal(agyModeLaunch.env.X_HARNESS_PERMISSION_MODE, "auto");
+  const agyPlanLaunch = buildLaunchPlan({ harness: "agy", mode: "plan", tmuxSession: null });
+  assert.equal(agyPlanLaunch.env.X_HARNESS_PERMISSION_MODE, "plan");
+  const agyNoModeLaunch = buildLaunchPlan({ harness: "agy", tmuxSession: null });
+  assert.equal(agyNoModeLaunch.env.X_HARNESS_PERMISSION_MODE, undefined);
+
+  const permHookDb = await openDatabase(DB_PATH);
+  const permHookDirs = [];
+  const permHookProcs = [];
+  try {
+    // Each fake session gets its own stand-in Claude process. It owns a child `sleep` (the session's
+    // MCP server pid) and runs every hook itself, mirroring Claude -> {MCP server, hook} with CLAUDE_PID.
+    const FAKE_CLAUDE_SRC = `
+      const { spawn, spawnSync } = require("node:child_process");
+      const readline = require("node:readline");
+      const mcp = spawn("sleep", ["300"], { stdio: "ignore" });
+      process.stdout.write(JSON.stringify({ mcpPid: mcp.pid }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        const env = { ...process.env, CLAUDE_PID: String(process.pid), ...req.env };
+        const r = spawnSync(req.runtime, [req.bin, "hook", ...req.args], { input: req.input, env, encoding: "utf8" });
+        process.stdout.write(JSON.stringify({ code: r.status }) + "\\n");
+      });
+      const stop = () => { try { mcp.kill(); } catch {} process.exit(0); };
+      process.on("SIGTERM", stop);
+      process.on("exit", () => { try { mcp.kill(); } catch {} });
+      rl.on("close", stop);
+    `;
+    const spawnFakeClaude = () =>
+      new Promise((resolveSpawn, rejectSpawn) => {
+        const proc = spawn(RUNTIME, ["-e", FAKE_CLAUDE_SRC], { stdio: ["pipe", "pipe", "inherit"] });
+        permHookProcs.push(proc);
+        const waiters = [];
+        let buf = "";
+        let ready = false;
+        proc.stdout.setEncoding("utf8");
+        proc.stdout.on("data", (d) => {
+          buf += d;
+          let idx;
+          while ((idx = buf.indexOf("\n")) >= 0) {
+            const msg = JSON.parse(buf.slice(0, idx));
+            buf = buf.slice(idx + 1);
+            if (!ready) {
+              ready = true;
+              resolveSpawn({
+                claudePid: proc.pid,
+                mcpPid: msg.mcpPid,
+                runHook: (args, payload, env = {}) =>
+                  new Promise((resolveHook) => {
+                    waiters.push(resolveHook);
+                    proc.stdin.write(
+                      `${JSON.stringify({ runtime: RUNTIME, bin: BIN, args, input: JSON.stringify(payload), env })}\n`
+                    );
+                  }),
+              });
+            } else {
+              waiters.shift()?.(msg);
+            }
+          }
+        });
+        proc.on("error", rejectSpawn);
+      });
+    const mkClaudeSess = async (label, opts = {}) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), `xh-perm-${label}-`)));
+      permHookDirs.push(dir);
+      const name = `claude-perm-${label}`;
+      let pid = opts.pid;
+      let fake = null;
+      if (pid === undefined) {
+        fake = await spawnFakeClaude();
+        pid = fake.mcpPid;
+      }
+      const sess = createInboxSession(permHookDb, {
+        harness: "claude",
+        cwd: dir,
+        branch: null,
+        tmuxTarget: null,
+        autoRegister: false,
+        permissionMode: null,
+        ...opts,
+        pid,
+      });
+      sess.registerSelf(name, null);
+      return { sess, dir, name, fake };
+    };
+    const rowMode = (name) =>
+      permHookDb.get("SELECT permission_mode FROM agents WHERE name = ?", name)?.permission_mode ?? null;
+    // Runs the hook from the session's own fake Claude (or from the test runner for sessions without one).
+    const claudeHook = (target, event, mode, { args: extraArgs = [], claudePid, cwd } = {}) => {
+      const args = ["--harness", "claude", "--event", event, "--no-handoff", ...extraArgs];
+      const payload = {
+        session_id: "test-session",
+        cwd: cwd ?? target.dir,
+        hook_event_name: event,
+        ...(mode !== undefined ? { permission_mode: mode } : {}),
+      };
+      const env = {
+        X_HARNESS_DB: DB_PATH,
+        X_HARNESS_HANDOFF_DIR: EMPTY_HANDOFF_DIR,
+        ...(claudePid !== undefined ? { CLAUDE_PID: String(claudePid) } : {}),
+      };
+      if (target.fake) return target.fake.runHook(args, payload, env);
+      return runHookCmd(args, payload, { CLAUDE_PID: "999997", ...env });
+    };
+
+    // Each real Claude Code mode maps to the canonical ceiling
+    const claudeModeCases = [
+      ["default", "ask"],
+      ["acceptEdits", "auto"],
+      ["plan", "plan"],
+      ["auto", "auto"],
+      ["bypassPermissions", "full"],
+    ];
+    for (const [claudeMode, expected] of claudeModeCases) {
+      const s = await mkClaudeSess(`map-${claudeMode.toLowerCase()}`);
+      assert.equal(rowMode(s.name), null);
+      const res = await claudeHook(s, "UserPromptSubmit", claudeMode);
+      assert.equal(res.code, 0);
+      assert.equal(rowMode(s.name), expected, `Claude mode ${claudeMode} should record ${expected}`);
+      assert.equal(s.sess.permissionMode, expected);
+    }
+
+    // Stop payloads carry permission_mode too
+    const stopSess = await mkClaudeSess("stop");
+    await claudeHook(stopSess, "Stop", "plan");
+    assert.equal(rowMode(stopSess.name), "plan");
+
+    // SessionStart has no permission_mode; a missing or unknown mode stays NULL (never invented)
+    const nullSess = await mkClaudeSess("null");
+    await claudeHook(nullSess, "SessionStart", undefined);
+    assert.equal(rowMode(nullSess.name), null);
+    await claudeHook(nullSess, "UserPromptSubmit", undefined);
+    assert.equal(rowMode(nullSess.name), null);
+    await claudeHook(nullSess, "UserPromptSubmit", "dontAsk");
+    assert.equal(rowMode(nullSess.name), null);
+    assert.equal(nullSess.sess.permissionMode, null);
+
+    // --name never records a mode (only a session matched by process ancestry does)
+    const namedSess = await mkClaudeSess("named");
+    await claudeHook(namedSess, "UserPromptSubmit", "plan", { args: ["--name", namedSess.name] });
+    assert.equal(rowMode(namedSess.name), null);
+
+    // A session not owned by the hook's Claude process (even if alone in the cwd) is never written
+    const unrelatedSess = await mkClaudeSess("unrelated", { pid: 1 });
+    await claudeHook(unrelatedSess, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(unrelatedSess.name), null);
+
+    // CLAUDE_PID pins the owner: a hook whose Claude process is not the session's parent records nothing
+    const otherClaudeSess = await mkClaudeSess("otherclaude");
+    await claudeHook(otherClaudeSess, "UserPromptSubmit", "plan", { claudePid: "999999" });
+    assert.equal(rowMode(otherClaudeSess.name), null);
+    // ...and a CLAUDE_PID that names a live Claude which is not this hook's ancestor is rejected
+    const victimSess = await mkClaudeSess("victim");
+    await claudeHook(otherClaudeSess, "UserPromptSubmit", "bypassPermissions", { claudePid: victimSess.fake.claudePid });
+    assert.equal(rowMode(victimSess.name), null);
+    await runHookCmd(
+      ["--harness", "claude", "--event", "UserPromptSubmit", "--no-handoff"],
+      { session_id: "s", cwd: victimSess.dir, hook_event_name: "UserPromptSubmit", permission_mode: "plan" },
+      { CLAUDE_PID: String(victimSess.fake.claudePid) }
+    );
+    assert.equal(rowMode(victimSess.name), null);
+    await claudeHook(otherClaudeSess, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(otherClaudeSess.name), "plan");
+    // Without CLAUDE_PID the hook cannot identify its own Claude process, so nothing is recorded
+    const noPidSess = await mkClaudeSess("nopid");
+    await claudeHook(noPidSess, "UserPromptSubmit", "acceptEdits", { claudePid: "" });
+    assert.equal(rowMode(noPidSess.name), null);
+    // Ownership does not depend on the hook's cwd matching the MCP server's startup cwd
+    const movedSess = await mkClaudeSess("moved");
+    const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "xh-perm-elsewhere-")));
+    permHookDirs.push(elsewhere);
+    await claudeHook(movedSess, "UserPromptSubmit", "plan", { cwd: elsewhere });
+    assert.equal(rowMode(movedSess.name), "plan");
+
+    // Fill-only: the first reported mode sticks; later mid-session switches neither raise nor lower it
+    const fillSess = await mkClaudeSess("fill");
+    await claudeHook(fillSess, "UserPromptSubmit", "default");
+    assert.equal(rowMode(fillSess.name), "ask");
+    await claudeHook(fillSess, "UserPromptSubmit", "bypassPermissions");
+    assert.equal(rowMode(fillSess.name), "ask");
+    await claudeHook(fillSess, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(fillSess.name), "ask");
+    await claudeHook(fillSess, "Stop", "acceptEdits");
+    assert.equal(rowMode(fillSess.name), "ask");
+
+    // The owning session adopts the hook-recorded ceiling: re-register keeps it and cannot raise it
+    const staleSess = await mkClaudeSess("stale");
+    await claudeHook(staleSess, "UserPromptSubmit", "plan");
+    staleSess.sess.registerSelf(staleSess.name, "re-register after hook");
+    assert.equal(rowMode(staleSess.name), "plan");
+    assert.equal(staleSess.sess.whoami().permission_mode, "plan");
+    assert.throws(
+      () => staleSess.sess.registerSelf(staleSess.name, "raise", { permissionMode: "ask" }),
+      /Permission escalation denied/
+    );
+    assert.throws(
+      () => staleSess.sess.registerSelf(staleSess.name, "clear", { permissionMode: "default" }),
+      /Permission escalation denied/
+    );
+    staleSess.sess.registerSelf("claude-perm-stale-renamed", "rename keeps ceiling");
+    assert.equal(rowMode("claude-perm-stale-renamed"), "plan");
+    // The adopted ceiling also gates wakes from this session
+    const fullTarget = await mkClaudeSess("fulltarget");
+    await claudeHook(fullTarget, "UserPromptSubmit", "bypassPermissions");
+    await assert.rejects(
+      () =>
+        staleSess.sess.sendMessage({
+          to: fullTarget.name,
+          body: "wake a broader session",
+          deliverMode: "wake_idle",
+        }),
+      /Permission escalation denied/
+    );
+
+    // An env/launcher ceiling is never changed by the hook; explicit args still win downward
+    const envSess = await mkClaudeSess("env", { permissionMode: "auto" });
+    assert.equal(rowMode(envSess.name), "auto");
+    await claudeHook(envSess, "UserPromptSubmit", "bypassPermissions");
+    assert.equal(rowMode(envSess.name), "auto");
+    await claudeHook(envSess, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(envSess.name), "auto");
+    assert.throws(
+      () => envSess.sess.registerSelf(envSess.name, "explicit raise", { permissionMode: "full" }),
+      /Permission escalation denied/
+    );
+    envSess.sess.registerSelf(envSess.name, "explicit lower", { permissionMode: "plan" });
+    assert.equal(rowMode(envSess.name), "plan");
+    await claudeHook(envSess, "UserPromptSubmit", "acceptEdits");
+    assert.equal(rowMode(envSess.name), "plan");
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: envSess.name, harness: "claude", mode: "plan" }).reason,
+      "already_recorded"
+    );
+
+    // Direct API: harness mismatch, unknown mode and missing row are no-ops
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", harness: "agy", mode: "plan" }).reason,
+      "harness_mismatch"
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", harness: "claude", mode: "bogus" }).reason,
+      "unknown_mode"
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "no-such-agent", harness: "claude", mode: "plan" }).reason,
+      "no_row"
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", pid: 1, harness: "claude", mode: "plan" })
+        .reason,
+      "pid_mismatch"
+    );
+    assert.equal(rowMode("claude-perm-null"), null);
+  } finally {
+    permHookDb.close();
+    await Promise.all(
+      permHookProcs.map(
+        (proc) =>
+          new Promise((resolveExit) => {
+            if (proc.exitCode !== null) return resolveExit();
+            const t = setTimeout(() => {
+              proc.kill();
+              resolveExit();
+            }, 2000);
+            proc.on("exit", () => {
+              clearTimeout(t);
+              resolveExit();
+            });
+            proc.stdin.end();
+          })
+      )
+    );
+    for (const d of permHookDirs) rmSync(d, { recursive: true, force: true });
+  }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {
