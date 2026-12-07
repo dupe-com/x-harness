@@ -87,8 +87,9 @@ export function extractTmuxPaneId(tmuxTarget) {
 
 const MODAL_OR_PROMPT_RE =
   /enter to select|do you want to (?:proceed|create|edit|run|delete|overwrite|allow|continue)|allow once|question \d+\/\d+/i;
-const GENERATING_RE =
-  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const ACTIVE_GENERATING_RE =
+  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking(?:\.\.\.|…)|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const GENERATING_RE = new RegExp(`${ACTIVE_GENERATING_RE.source}|thought for \\d`, "i");
 const BUSY_OR_MODAL_RE = new RegExp(`${MODAL_OR_PROMPT_RE.source}|${GENERATING_RE.source}`, "i");
 const DIVIDER_RE = /^[─━-]{10,}$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
@@ -166,10 +167,55 @@ function sleepSyncMs(ms) {
   }
 }
 
+/**
+ * Determine whether the input box is idle and empty after an Escape interrupt:
+ * - Blocks on any modal/permission dialog.
+ * - Blocks if active generation (e.g. "✻ Thinking… (esc to interrupt)", spinners)
+ *   appears in the 3 lines immediately above the prompt's top divider OR below the prompt.
+ * - Allows historical completed lines like "✻ Thought for 4s" above the divider.
+ */
+export function isInputBoxIdle(capturedText) {
+  if (!capturedText || typeof capturedText !== "string") return false;
+  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
+  const tail = lines.slice(-18);
+  if (MODAL_OR_PROMPT_RE.test(tail.join("\n"))) return false;
+
+  // 1. Framed TUI input box: check from the last divider containing a prompt
+  for (let i = tail.length - 1; i >= 1; i--) {
+    if (DIVIDER_RE.test(tail[i - 1])) {
+      if (!EMPTY_PROMPT_RE.test(tail[i])) {
+        if (NON_EMPTY_PROMPT_RE.test(tail[i])) return false;
+        continue;
+      }
+      const justAbove = tail.slice(Math.max(0, i - 4), i - 1);
+      if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
+      const afterPrompt = tail.slice(i + 1);
+      const next = afterPrompt[0] ?? "";
+      if (next && !DIVIDER_RE.test(next)) return false;
+      if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
+      return true;
+    }
+  }
+
+  // 2. Plain/unframed bottom prompt line
+  const nonEmpty = tail.filter((l) => l.length > 0);
+  const last = nonEmpty[nonEmpty.length - 1] ?? "";
+  if (!EMPTY_PROMPT_RE.test(last)) return false;
+  const justAbove = nonEmpty.slice(Math.max(0, nonEmpty.length - 4), nonEmpty.length - 1);
+  if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
+  return true;
+}
+
 export function nudgeIdleTmuxPane(
   tmuxTarget,
   nudgeText = "Check x-harness inbox",
-  { runner = spawnSync, enterDelayMs = runner === spawnSync ? 120 : 0, allowInterrupt = false } = {}
+  {
+    runner = spawnSync,
+    enterDelayMs = runner === spawnSync ? 120 : 0,
+    allowInterrupt = false,
+    interruptPollAttempts = 5,
+    interruptPollMs = runner === spawnSync ? 200 : 0,
+  } = {}
 ) {
   const paneId = extractTmuxPaneId(tmuxTarget);
   if (!paneId) return { nudged: false, reason: "invalid_target" };
@@ -198,13 +244,29 @@ export function nudgeIdleTmuxPane(
       if (!isPaneSafeToInterrupt(captured)) {
         return { nudged: false, reason: "unsafe_to_interrupt" };
       }
-      // Explicit interrupt mode: send Escape once to step out of active generation, then wait briefly
+      // Explicit interrupt mode: send Escape once to step out of active generation,
+      // then poll capture-pane up to ~1s until the input box is confirmed idle and empty.
       const escRes = runner("tmux", ["send-keys", "-t", paneId, "Escape"], {
         encoding: "utf8",
         timeout: 800,
       });
       if (escRes.status !== 0) return { nudged: false, reason: "interrupt_failed" };
-      sleepSyncMs(enterDelayMs);
+      let idleAfterEsc = false;
+      const attempts = Math.max(1, Number(interruptPollAttempts) || 5);
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        sleepSyncMs(attempt === 0 ? Math.max(enterDelayMs, interruptPollMs) : interruptPollMs);
+        const postEscCap = runner("tmux", ["capture-pane", "-p", "-t", paneId, "-S", "-20"], {
+          encoding: "utf8",
+          timeout: 800,
+        });
+        if (postEscCap.status === 0 && isInputBoxIdle(postEscCap.stdout || "")) {
+          idleAfterEsc = true;
+          break;
+        }
+      }
+      if (!idleAfterEsc) {
+        return { nudged: false, reason: "interrupt_not_idle" };
+      }
     }
 
     const sendText = runner("tmux", ["send-keys", "-t", paneId, "-l", nudgeText], {

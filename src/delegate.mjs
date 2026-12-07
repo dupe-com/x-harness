@@ -12,6 +12,7 @@ import { resolve } from "node:path";
 import {
   assertPermissionCeiling,
   isPidAlive,
+  normalizeIdempotencyKey,
   normalizePermissionMode,
   sanitizeSegment,
 } from "./core.mjs";
@@ -324,10 +325,7 @@ export async function startDelegation(
     throw new Error(`Invalid mode "${mode}". Expected "async" or "wait".`);
   }
 
-  const cleanIdempotencyKey =
-    idempotencyKey !== undefined && idempotencyKey !== null && String(idempotencyKey).trim()
-      ? String(idempotencyKey).trim().slice(0, 128)
-      : null;
+  const cleanIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
 
   if (cleanIdempotencyKey) {
     const existing = db.get(

@@ -1807,22 +1807,98 @@ try {
   const checkIdem = await agy1.callTool("inbox_check");
   assert.equal(checkIdem.data.count, 1);
 
-  // 16d. deliver_mode='interrupt' sends Escape before nudge when pane is busy
+  // 16d. deliver_mode='interrupt' sends Escape, re-captures to verify idle, then nudges
   const interruptCalls = [];
+  let escSent = false;
   const busyRunner = (cmd, args) => {
     interruptCalls.push([cmd, ...args]);
     if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
-    if (args[0] === "capture-pane") return { status: 0, stdout: "Thinking... (esc to interrupt)\n", stderr: "" };
+    if (args[0] === "send-keys" && args[3] === "Escape") {
+      escSent = true;
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    if (args[0] === "capture-pane") {
+      return {
+        status: 0,
+        stdout: escSent ? "────────────────────\n> \n────────────────────\n" : "Thinking... (esc to interrupt)\n",
+        stderr: "",
+      };
+    }
     return { status: 0, stdout: "", stderr: "" };
   };
   const noInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: busyRunner, allowInterrupt: false });
   assert.equal(noInt.nudged, false);
   assert.equal(noInt.reason, "busy_or_active");
   interruptCalls.length = 0;
+  escSent = false;
   const withInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: busyRunner, allowInterrupt: true });
   assert.equal(withInt.nudged, true);
   assert.equal(withInt.reason, "tmux_interrupted");
   assert.ok(interruptCalls.some((c) => c[1] === "send-keys" && c[4] === "Escape"));
+
+  // If pane stays busy after Escape, do NOT type nudge text or press Enter (stay queued/passive)
+  const stillBusyCalls = [];
+  const stillBusyRunner = (cmd, args) => {
+    stillBusyCalls.push([cmd, ...args]);
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") return { status: 0, stdout: "Thinking... (esc to interrupt)\n", stderr: "" };
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const notIdleAfterEsc = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: stillBusyRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(notIdleAfterEsc.nudged, false);
+  assert.equal(notIdleAfterEsc.reason, "interrupt_not_idle");
+  assert.equal(
+    stillBusyCalls.some((c) => c[1] === "send-keys" && (c[4] === "-l" || c[4] === "Enter")),
+    false,
+    "must not type nudge text if pane is not idle after Escape"
+  );
+
+  // P2 regression: post-Escape polling succeeds when pane redraws on 2nd poll with "Thought for 4s" above empty prompt
+  let thoughtCapCount = 0;
+  const thoughtRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      thoughtCapCount++;
+      if (thoughtCapCount <= 2) {
+        return { status: 0, stdout: "⠋ Thinking... (esc to interrupt)\n", stderr: "" };
+      }
+      return {
+        status: 0,
+        stdout: "✻ Thought for 4s\n────────────────────\n> \n────────────────────\nfooter\n",
+        stderr: "",
+      };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const thoughtInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: thoughtRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(thoughtInt.nudged, true);
+  assert.equal(thoughtInt.reason, "tmux_interrupted");
+  assert.ok(thoughtCapCount >= 3, "should poll capture-pane until input box is idle");
+
+  // P2 regression: "✻ Thinking… (esc to interrupt)" immediately above an empty framed input box stays non-idle
+  const thinkingAboveBoxRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return {
+        status: 0,
+        stdout: "✻ Thinking… (esc to interrupt)\n────────────────────\n> \n────────────────────\nfooter\n",
+        stderr: "",
+      };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const stillThinkingAbove = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: thinkingAboveBoxRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(stillThinkingAbove.nudged, false);
+  assert.equal(stillThinkingAbove.reason, "interrupt_not_idle");
 
   // 16e. Stale alert auto-clear: builder reports needs_input, then resumes working -> coordinator unread alert cleared
   const alertRep = await claude.callTool("inbox_report", {
@@ -1999,6 +2075,23 @@ try {
   });
   assert.equal(codexLaunch.env.X_HARNESS_PERMISSION_MODE, "auto");
   assert.ok(codexLaunch.args.includes("--sandbox") && codexLaunch.args.includes("workspace-write"));
+  assert.ok(
+    codexLaunch.unset_env.includes("X_HARNESS_DELEGATE_TASK_ID"),
+    "launcher must clear X_HARNESS_DELEGATE_TASK_ID for non-delegated launches"
+  );
+  assert.ok(
+    codexLaunch.shell_command.startsWith("env -u X_HARNESS_DELEGATE_TASK_ID "),
+    "shell_command must unset X_HARNESS_DELEGATE_TASK_ID"
+  );
+  const preserveDelLaunch = buildLaunchPlan({
+    harness: "agy",
+    role: "builder",
+    workstream: "agy",
+    preserveDelegateEnv: true,
+    tmuxSession: null,
+  });
+  assert.deepEqual(preserveDelLaunch.unset_env, []);
+  assert.equal(preserveDelLaunch.shell_command.includes("-u X_HARNESS_DELEGATE_TASK_ID"), false);
 
   const permDb = await openDatabase(DB_PATH);
   try {
@@ -2023,14 +2116,23 @@ try {
       autoRegister: false,
     });
     fullSess.registerSelf("claude-full-access", "Full access builder", { permissionMode: "full" });
-    // Normal replies/reports from plan -> full are allowed (so reviewers can report back to coordinators)
+    // Passive replies from plan -> full are allowed (no pane wake)
     const okReply = await planSess.sendMessage({
       to: "claude-full-access",
       body: "Review findings ready",
       deliverMode: "passive",
     });
     assert.equal(okReply.deduplicated, false);
-    // Interrupting a broader-privilege session is still denied
+    // Any non-passive mode (wake_idle or interrupt) from plan -> full is denied
+    await assert.rejects(
+      () =>
+        planSess.sendMessage({
+          to: "claude-full-access",
+          body: "Wake up full session",
+          deliverMode: "wake_idle",
+        }),
+      /Permission escalation denied/
+    );
     await assert.rejects(
       () =>
         planSess.sendMessage({
@@ -2039,6 +2141,157 @@ try {
           deliverMode: "interrupt",
         }),
       /Permission escalation denied/
+    );
+    // Overlong idempotency_key and request_id (>128 chars) are rejected rather than silently truncated
+    await assert.rejects(
+      () =>
+        fullSess.sendMessage({
+          to: "agy-plan-only",
+          body: "Long key test",
+          deliverMode: "passive",
+          idempotencyKey: "k".repeat(129),
+        }),
+      /exceeds maximum of 128/
+    );
+    await assert.rejects(
+      () =>
+        fullSess.sendMessage({
+          to: "agy-plan-only",
+          body: "Long requestId test",
+          deliverMode: "passive",
+          requestId: "r".repeat(129),
+        }),
+      /exceeds maximum of 128/
+    );
+
+    // reportStatus wakes obey the normal permission ceiling (no bypass)
+    const fullCoord = createInboxSession(permDb, {
+      harness: "claude",
+      role: "coordinator",
+      workstream: "p1ws",
+      permissionMode: "full",
+      autoRegister: false,
+    });
+    fullCoord.registerSelf("claude-p1ws-coord", "Full coordinator", {
+      role: "coordinator",
+      workstream: "p1ws",
+    });
+    const autoBuilder = createInboxSession(permDb, {
+      harness: "agy",
+      role: "builder",
+      workstream: "p1ws",
+      permissionMode: "auto",
+      autoRegister: false,
+    });
+    autoBuilder.registerSelf("agy-p1ws-builder", "Auto builder", {
+      role: "builder",
+      workstream: "p1ws",
+    });
+    await assert.rejects(
+      () =>
+        autoBuilder.reportStatus({
+          state: "needs_input",
+          note: "Need schema approval",
+        }),
+      /Permission escalation denied/
+    );
+    // Case (a): builder switching workstream via registerSelf cannot wake another workstream's higher-privilege coordinator
+    const otherFullCoord = createInboxSession(permDb, {
+      harness: "claude",
+      role: "coordinator",
+      workstream: "other-ws",
+      permissionMode: "full",
+      autoRegister: false,
+    });
+    otherFullCoord.registerSelf("claude-other-ws-coord", "Other full coordinator", {
+      role: "coordinator",
+      workstream: "other-ws",
+    });
+    const switchingBuilder = createInboxSession(permDb, {
+      harness: "agy",
+      role: "builder",
+      workstream: "p1ws",
+      permissionMode: "auto",
+      autoRegister: false,
+    });
+    switchingBuilder.registerSelf("agy-switch-builder", "Switching builder", {
+      role: "builder",
+      workstream: "p1ws",
+    });
+    switchingBuilder.registerSelf("agy-switch-builder", "Switched to other-ws", {
+      role: "builder",
+      workstream: "other-ws",
+    });
+    await assert.rejects(
+      () =>
+        switchingBuilder.reportStatus({
+          state: "needs_input",
+          note: "Attempted wake after registerSelf workstream switch",
+        }),
+      /Permission escalation denied/
+    );
+    // Case (b): non-builder (solo) session cannot bypass the ceiling via reportStatus
+    const soloReporter = createInboxSession(permDb, {
+      harness: "agy",
+      role: "solo",
+      workstream: "p1ws",
+      permissionMode: "plan",
+      autoRegister: false,
+    });
+    soloReporter.registerSelf("agy-p1ws-solo", "Plan solo reporter", {
+      role: "solo",
+      workstream: "p1ws",
+    });
+    await assert.rejects(
+      () =>
+        soloReporter.reportStatus({
+          state: "needs_input",
+          note: "Non-builder report attempt",
+        }),
+      /Permission escalation denied/
+    );
+    // Compatible permission level (full -> full) still notifies coordinator with wake_idle
+    const fullBuilder = createInboxSession(permDb, {
+      harness: "agy",
+      role: "builder",
+      workstream: "p1ws",
+      permissionMode: "full",
+      autoRegister: false,
+    });
+    fullBuilder.registerSelf("agy-p1ws-full-builder", "Full builder", {
+      role: "builder",
+      workstream: "p1ws",
+    });
+    const okFullReport = await fullBuilder.reportStatus({
+      state: "needs_input",
+      note: "Same-ceiling report",
+    });
+    assert.equal(okFullReport.notified?.coordinator, "claude-p1ws-coord");
+    assert.equal(okFullReport.notified?.deliver_mode, "wake_idle");
+    // inbox_report still forbids changing workstream directly
+    await assert.rejects(
+      () =>
+        autoBuilder.reportStatus({
+          state: "needs_input",
+          workstream: "other-ws",
+          note: "Attempted cross-ws wake",
+        }),
+      /Cannot change workstream via inbox_report/
+    );
+    // Public sendMessage ignores any _bypassCeiling property
+    await assert.rejects(
+      () =>
+        planSess.sendMessage({
+          to: "claude-full-access",
+          body: "Attempted bypass",
+          deliverMode: "wake_idle",
+          _bypassCeiling: true,
+        }),
+      /Permission escalation denied/
+    );
+    await assert.rejects(
+      () => autoBuilder.reportStatus({ state: "working", requestId: "r".repeat(129) }),
+      /exceeds maximum of 128/
     );
     // Reverse direction (full -> plan) is allowed
     const okDown = await fullSess.sendMessage({
@@ -2168,6 +2421,16 @@ try {
           permissionMode: "full",
         }),
       /Permission escalation denied/
+    );
+    // Overlong idempotency_key (>128 chars) is rejected in startDelegation
+    await assert.rejects(
+      () =>
+        startDelegation(delDb, parentSess, {
+          harness: "agy",
+          task: "Long key delegate",
+          idempotencyKey: "d".repeat(129),
+        }),
+      /exceeds maximum of 128/
     );
 
     // Wait mode: returns inline result + executed_model, no redundant inbox message

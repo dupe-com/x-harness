@@ -27,6 +27,26 @@ export const PERMISSION_RANK = Object.freeze({
 });
 export const DELIVER_MODES = ["passive", "wake_idle", "interrupt"];
 
+function normalizeBoundedKey(value, fieldName, maxLen = 128) {
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (trimmed.length > maxLen) {
+    throw new Error(
+      `Invalid ${fieldName}: length ${trimmed.length} exceeds maximum of ${maxLen} characters.`
+    );
+  }
+  return trimmed;
+}
+
+export function normalizeIdempotencyKey(key) {
+  return normalizeBoundedKey(key, "idempotency_key", 128);
+}
+
+export function normalizeRequestId(id) {
+  return normalizeBoundedKey(id, "request_id", 128);
+}
+
 export function normalizePermissionMode(mode) {
   if (mode === undefined || mode === null || mode === "") return null;
   const s = String(mode).trim().toLowerCase();
@@ -503,14 +523,8 @@ export function createInboxSession(db, opts = {}) {
       );
     }
 
-    const cleanIdempotencyKey =
-      idempotencyKey !== undefined && idempotencyKey !== null && String(idempotencyKey).trim()
-        ? String(idempotencyKey).trim().slice(0, 128)
-        : null;
-    const cleanRequestId =
-      requestId !== undefined && requestId !== null && String(requestId).trim()
-        ? String(requestId).trim().slice(0, 128)
-        : null;
+    const cleanIdempotencyKey = normalizeIdempotencyKey(idempotencyKey);
+    const cleanRequestId = normalizeRequestId(requestId);
 
     if (cleanIdempotencyKey) {
       const existing = db.get(
@@ -546,8 +560,12 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (cleanDeliverMode === "interrupt" && recipientRow && myPermissionMode) {
-      assertPermissionCeiling(myPermissionMode, recipientRow.permission_mode, `interrupting "${cleanTo}"`);
+    if (cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
+      assertPermissionCeiling(
+        myPermissionMode,
+        recipientRow.permission_mode,
+        `waking "${cleanTo}" (${cleanDeliverMode})`
+      );
     }
 
     const now = Date.now();
@@ -645,23 +663,30 @@ export function createInboxSession(db, opts = {}) {
     }
     const cleanNote = note !== undefined && note !== null ? String(note).trim() : null;
     const cleanPr = prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : myPrUrl;
-    const ws = workstream ? sanitizeSegment(workstream, 32) : myWorkstream;
-    const cleanRequestId =
-      requestId !== undefined && requestId !== null && String(requestId).trim()
-        ? String(requestId).trim().slice(0, 128)
+    const dbRow = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId);
+    const registeredWs = dbRow ? dbRow.workstream || null : myWorkstream;
+    const requestedWs =
+      workstream !== undefined && workstream !== null && String(workstream).trim()
+        ? sanitizeSegment(workstream, 32)
         : null;
+    if (requestedWs && requestedWs !== registeredWs) {
+      throw new Error(
+        `Cannot change workstream via inbox_report (registered: "${registeredWs || "none"}", requested: "${requestedWs}"). Use inbox_register to change workstream.`
+      );
+    }
+    const ws = registeredWs;
+    const cleanRequestId = normalizeRequestId(requestId);
     const now = Date.now();
 
     let resolvedAlerts = 0;
     db.transaction(() => {
       db.run(
         `UPDATE agents
-         SET state = ?, state_note = ?, pr_url = ?, workstream = ?, last_seen_at = ?
+         SET state = ?, state_note = ?, pr_url = ?, last_seen_at = ?
          WHERE id = ?`,
         state,
         cleanNote,
         cleanPr,
-        ws,
         now,
         sessionId
       );
@@ -690,7 +715,6 @@ export function createInboxSession(db, opts = {}) {
     myState = state;
     myStateNote = cleanNote;
     myPrUrl = cleanPr;
-    if (ws) myWorkstream = ws;
 
     const oscMapped = mapAgentStateToOsc7501(state);
     emitOsc7501({
@@ -700,7 +724,7 @@ export function createInboxSession(db, opts = {}) {
       msg: cleanNote || undefined,
     });
 
-    // Notify live coordinator for this workstream (if any and not self)
+    // Notify live coordinator for this session's registered workstream (if any and not self)
     let notified = null;
     if (ws) {
       const coord = db.get(
@@ -720,20 +744,30 @@ export function createInboxSession(db, opts = {}) {
           subject: `Report: ${myName} (${state})`,
           body,
           priority,
+          deliverMode: "wake_idle",
           requestId: alertRequestId ?? undefined,
         });
         notified = {
           coordinator: coord.name,
           message_id: sent.message_id,
           thread_id: sent.thread_id,
+          deliver_mode: sent.deliver_mode,
+          wake: sent.wake,
           ...(alertRequestId ? { request_id: alertRequestId } : {}),
         };
       }
     }
 
+    const wokeCoord = Boolean(
+      notified && ["watcher", "tmux_nudged", "tmux_interrupted"].includes(notified.wake)
+    );
     const next =
       state === "stuck" || state === "needs_input"
-        ? "Status reported and coordinator alerted. Pause and wait for a reply or user input; do not poll in a loop."
+        ? wokeCoord
+          ? "Status reported and coordinator woken. Pause and wait for a reply or user input; do not poll in a loop."
+          : notified
+            ? `Status reported and queued for coordinator (wake: ${notified.wake}). Pause and wait for a reply or user input; do not poll in a loop.`
+            : "Status reported (no live coordinator found for this workstream). Pause and wait for user input; do not poll in a loop."
         : state === "waiting_for_children"
           ? "Marked as waiting_for_children. End your turn or work on independent items until delegated children report back."
           : "Status updated and logged.";

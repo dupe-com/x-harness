@@ -280,6 +280,12 @@ export function ensureWorktree({
   return { ok: true, created: true, reused: false, repoRoot, worktreeDir, branch };
 }
 
+export const DELEGATE_ENV_KEYS = [
+  "X_HARNESS_DELEGATE_TASK_ID",
+  "X_HARNESS_DELEGATE_DEPTH",
+  "X_HARNESS_PARENT_AGENT",
+];
+
 export function buildLaunchPlan({
   name,
   harness = "claude",
@@ -293,6 +299,7 @@ export function buildLaunchPlan({
   mode,
   tmuxSession,
   detectTmux = true,
+  preserveDelegateEnv = false,
   extraArgs = [],
 } = {}) {
   const absCwd = resolve(cwd);
@@ -339,10 +346,12 @@ export function buildLaunchPlan({
     ...(resolvedCeiling ? { X_HARNESS_PERMISSION_MODE: resolvedCeiling } : {}),
   };
 
+  const unsetEnv = preserveDelegateEnv ? [] : [...DELEGATE_ENV_KEYS];
+  const unsetPrefix = unsetEnv.length ? `env ${unsetEnv.map((k) => `-u ${k}`).join(" ")} ` : "";
   const envPrefix = Object.entries(env)
     .map(([k, v]) => `${k}=${shellQuote(v)}`)
     .join(" ");
-  const shellCommand = `${envPrefix} ${shellQuote(cmd.binary)}${
+  const shellCommand = `${unsetPrefix}${envPrefix} ${shellQuote(cmd.binary)}${
     cmd.args.length ? ` ${cmd.args.map(shellQuote).join(" ")}` : ""
   }`;
 
@@ -374,6 +383,7 @@ export function buildLaunchPlan({
     cwd: absCwd,
     window_title: windowTitle,
     env,
+    unset_env: unsetEnv,
     binary: cmd.binary,
     args: cmd.args,
     shell_command: shellCommand,
@@ -416,9 +426,13 @@ export function executeLaunch(plan, { dryRun = false, useTmux = Boolean(plan.tmu
     return { ok: true, dry_run: false, launched: true, mode: "tmux", plan };
   }
 
+  const directEnv = { ...process.env, ...plan.env };
+  for (const key of plan.unset_env || []) {
+    delete directEnv[key];
+  }
   const res = spawnSync(plan.binary, plan.args, {
     cwd: plan.cwd,
-    env: { ...process.env, ...plan.env },
+    env: directEnv,
     stdio: "inherit",
   });
   return {
