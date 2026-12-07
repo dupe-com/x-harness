@@ -587,12 +587,24 @@ function resolveHookHandles(
 /**
  * The session whose permission mode a Claude hook may record: the one live claude
  * row whose MCP server is a direct child of the Claude process that ran the hook
- * (CLAUDE_PID, which Claude Code exports to hooks). Without CLAUDE_PID nothing is
- * recorded, so an outer Claude can never receive a nested run's mode.
+ * (CLAUDE_PID, which Claude Code exports to hooks), and CLAUDE_PID must be an
+ * ancestor of the hook itself. Without a verified CLAUDE_PID nothing is recorded,
+ * so an outer Claude can never receive a nested run's mode.
  */
 function resolvePermissionOwner(agents, pidMap, env = process.env) {
   const claudePid = Number.parseInt(String(env.CLAUDE_PID ?? ""), 10);
   if (!pidMap || !Number.isInteger(claudePid) || claudePid <= 1) return null;
+  // CLAUDE_PID must be an ancestor of this hook process, not just any live Claude.
+  let cur = process.pid;
+  let isAncestor = false;
+  for (let depth = 0; depth <= 12 && cur > 1; depth++) {
+    if (cur === claudePid) {
+      isAncestor = true;
+      break;
+    }
+    cur = pidMap.get(cur) ?? 0;
+  }
+  if (!isAncestor) return null;
   const owners = agents.filter((a) => a.harness === "claude" && pidMap.get(a.pid) === claudePid);
   return owners.length === 1 ? owners[0] : null;
 }

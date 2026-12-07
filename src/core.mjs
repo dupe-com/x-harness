@@ -264,15 +264,20 @@ export function createInboxSession(db, opts = {}) {
 
   // The ceiling can be lowered on this session's row by another process (the
   // harness hook records the mode the harness reports). Adopt it, only downward.
-  function syncPermissionFromDb() {
+  // `strict` (used before wake/delegation ceiling checks) fails closed when the row cannot be read.
+  function syncPermissionFromDb({ strict = false } = {}) {
     try {
       const row = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
       myPermissionMode = lowerPermissionMode(
         myPermissionMode,
         safeNormalizePermissionMode(row?.permission_mode)
       );
-    } catch {
-      // Non-fatal: keep the in-memory ceiling
+    } catch (err) {
+      if (strict) {
+        throw new Error(
+          `Permission check failed: could not read this session's permission_mode (${err?.message || err}).`
+        );
+      }
     }
     return myPermissionMode;
   }
@@ -317,22 +322,26 @@ export function createInboxSession(db, opts = {}) {
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
     const nextStateNote = meta.stateNote !== undefined ? meta.stateNote : myStateNote;
-    syncPermissionFromDb();
-    let nextPermissionMode = myPermissionMode;
-    if (meta.permissionMode !== undefined) {
-      const requested = normalizePermissionMode(meta.permissionMode);
-      if (myPermissionMode !== null) {
-        if (requested === null) {
+    // Validate an explicit permission_mode against a given ceiling; runs again inside the
+    // transaction against the freshly read row so a concurrent hook write cannot be skipped.
+    const requestedPermissionMode =
+      meta.permissionMode !== undefined ? normalizePermissionMode(meta.permissionMode) : undefined;
+    const resolvePermission = (ceiling) => {
+      if (requestedPermissionMode === undefined) return ceiling;
+      if (ceiling !== null) {
+        if (requestedPermissionMode === null) {
           throw new Error(
-            `Permission escalation denied for inbox_register: cannot clear permission_mode ceiling "${myPermissionMode}".`
+            `Permission escalation denied for inbox_register: cannot clear permission_mode ceiling "${ceiling}".`
           );
         }
-        assertPermissionCeiling(myPermissionMode, requested, "inbox_register");
-      } else if (requested !== null) {
-        assertPermissionCeiling("ask", requested, "inbox_register");
+        assertPermissionCeiling(ceiling, requestedPermissionMode, "inbox_register");
+      } else if (requestedPermissionMode !== null) {
+        assertPermissionCeiling("ask", requestedPermissionMode, "inbox_register");
       }
-      nextPermissionMode = requested;
-    }
+      return requestedPermissionMode;
+    };
+    syncPermissionFromDb();
+    let nextPermissionMode = resolvePermission(myPermissionMode);
 
     const now = Date.now();
     const prevName = myName;
@@ -349,9 +358,8 @@ export function createInboxSession(db, opts = {}) {
       }
 
       const ownRow = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
-      nextPermissionMode = lowerPermissionMode(
-        nextPermissionMode,
-        safeNormalizePermissionMode(ownRow?.permission_mode)
+      nextPermissionMode = resolvePermission(
+        lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(ownRow?.permission_mode))
       );
       db.run("DELETE FROM agents WHERE id = ?", sessionId);
       db.run(
@@ -632,7 +640,7 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (cleanDeliverMode !== "passive" && recipientRow && syncPermissionFromDb()) {
+    if (cleanDeliverMode !== "passive" && recipientRow && syncPermissionFromDb({ strict: true })) {
       assertPermissionCeiling(
         myPermissionMode,
         recipientRow.permission_mode,
@@ -937,7 +945,7 @@ export function createInboxSession(db, opts = {}) {
       return cwd;
     },
     get permissionMode() {
-      return syncPermissionFromDb();
+      return syncPermissionFromDb({ strict: true });
     },
     whoami,
     registerSelf,
