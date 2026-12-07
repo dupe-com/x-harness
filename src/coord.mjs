@@ -10,7 +10,7 @@
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { isPidAlive, sanitizeSegment } from "./core.mjs";
+import { isPidAlive, resolveRequestMessages, sanitizeSegment } from "./core.mjs";
 import { computeWaitingStatus, workstreamEmoji } from "./workstream.mjs";
 
 export const VALID_SECTIONS = ["waiting", "broken", "in_flight", "queued", "done"];
@@ -394,7 +394,7 @@ export function updateWorkstreamStatus(
       } else {
         db.run("DELETE FROM workstream_items WHERE workstream = ? AND id = ?", ws, id);
       }
-      // Removing a waiting/broken item implies any pending human answers for it were handled.
+      // Removing a waiting/broken item implies any pending human answers and stale alerts for it were handled.
       if (!section || section === "waiting" || section === "broken") {
         db.run(
           "UPDATE human_answers SET handled_at = ? WHERE workstream = ? AND item_id = ? AND handled_at IS NULL",
@@ -402,6 +402,7 @@ export function updateWorkstreamStatus(
           ws,
           id
         );
+        resolveRequestMessages(db, [`triage:${ws}:${id}`, `${ws}:${id}`], { resolvedAt: now });
       }
     }
 
@@ -741,6 +742,9 @@ export function submitHumanAnswer(
       summaryBody,
       now
     );
+
+    // Clear any stale unread alerts tied to this question before sending the human's answer.
+    resolveRequestMessages(db, [`triage:${ws}:${id}`, `${ws}:${id}`], { resolvedAt: now });
 
     if (coord?.name) {
       const threadId = `triage-${ws}-${id}-${randomBytes(2).toString("hex")}`;

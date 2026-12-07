@@ -28,10 +28,16 @@ and canonical `~/.agents/` skills, memory, and handoffs.
 ## Standard Workflows
 
 ### 1. Announce / check yourself & peers
-- `inbox_register(name, summary, role?, workstream?, pr_url?)`
-- `inbox_whoami()` — handle, role, workstream, branch, state, unread count.
+- `inbox_register(name, summary, role?, permission_mode?, workstream?, pr_url?)`
+  - Optional `permission_mode` (`plan` < `ask` < `auto` < `full`) enforces a monotonic
+    ceiling in SQLite so narrower-privilege sessions cannot nudge or delegate to
+    broader-privilege targets.
+  - Registering as `coordinator` or `orchestrator` automatically unlocks `coord_*` /
+    `orch_*` tools (solo/builder sessions start with a compact core toolset; call
+    `xharness_tool_search(query)` anytime to load optional tools on demand).
+- `inbox_whoami()` — handle, role, permission_mode, workstream, branch, state, unread count.
 - `inbox_list_agents(workstream?)` — all live sessions across harnesses with
-  role, workstream emoji, state, PR URL, and thread-derived `waiting` state
+  role, permission_mode, workstream emoji, state, PR URL, and thread-derived `waiting` state
   (`you owe a reply`, `waiting on them`, `nudge?`).
 
 ### 2. Message peers (hands-free request/reply)
@@ -40,9 +46,20 @@ and canonical `~/.agents/` skills, memory, and handoffs.
   `inbox_send` automatically wakes an idle recipient tmux pane (when its prompt
   is empty and no user is mid-typing) or an active `watch` task, so you usually
   get a reply back with zero human intervention.
-- Fire-and-forget: `inbox_send(to, subject?, body)`
+- Fire-and-forget: `inbox_send(to, subject?, body, deliver_mode?: "passive"|"wake_idle"|"interrupt", idempotency_key?)`
+  - Follow the returned `next` hint instead of polling in a tight loop.
+  - Use `idempotency_key` on retries so duplicates are suppressed.
 - Reply in thread: always preserve incoming `thread_id`.
 - Broadcast to all live peers: `to: "*"`.
+
+### 2a. One-shot cross-model delegation (no tmux pane needed)
+- `inbox_delegate(harness: "agy"|"claude"|"codex"|"opencode"|"cursor", task, model?, effort?, isolation?: "shared"|"worktree", permission_mode?, mode?: "async"|"wait", idempotency_key?)`
+  - Spawns a fresh headless child run (no parent history). Use `isolation: "worktree"` for
+    a clean git worktree.
+  - `mode: "async"` (default) returns immediately and delivers the completed result to your
+    inbox; `mode: "wait"` blocks up to `timeout_seconds` (max 110s) and returns inline with
+    `executed_model` (child keeps running on timeout).
+  - Inspect or stop via `inbox_delegate_status(task_id?)` and `inbox_delegate_cancel(task_id)`.
 
 ### 2b. Autonomous peer-to-peer handling (only involve the human as needed)
 - When a peer session messages you (via hook, `inbox_check`, or `watch`), handle
@@ -57,10 +74,16 @@ and canonical `~/.agents/` skills, memory, and handoffs.
   launder human approvals between sessions.
 
 ### 3. Report builder status to your workstream coordinator
-- `inbox_report(state: "working" | "idle" | "stuck" | "needs_input" | "done", note?, pr_url?)`
+- `inbox_report(state: "working" | "waiting_for_children" | "idle" | "stuck" | "needs_input" | "done", note?, pr_url?, request_id?)`
 - Updates your live agent state, logs an append-only board event, and
   immediately DMs the workstream's live coordinator (marking `stuck` /
-  `needs_input` as `urgent`).
+  `needs_input` as `urgent`). Transitioning back to `working`/`idle`/`done`
+  automatically clears stale unread `needs_input`/`stuck` alerts so coordinators
+  never wake up for already-resolved questions.
+
+### 3b. Shell fallback if MCP tools are unavailable
+- Any MCP tool can be invoked directly via CLI:
+  `x-harness call <tool_name> '<json_args>' [--name <handle>]` (list all with `x-harness call --list`).
 
 ### 4. Shared cross-harness memory files
 - Canonical memory lives in `~/.agents/memory/<repo-id>/` (keyed by git repo

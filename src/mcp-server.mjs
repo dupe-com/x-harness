@@ -7,16 +7,37 @@ import {
   renderStatusMarkdown,
   updateWorkstreamStatus,
 } from "./coord.mjs";
-import { createInboxSession } from "./core.mjs";
+import { createInboxSession, DELIVER_MODES, PERMISSION_MODES } from "./core.mjs";
 import { openDatabase } from "./db.mjs";
+import { cancelDelegation, getDelegationStatus, startDelegation } from "./delegate.mjs";
+import { VALID_HARNESSES } from "./launcher.mjs";
 import { getMemoryInfo } from "./memory.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
 
-const TOOLS = [
+export const CORE_TOOL_NAMES = new Set([
+  "inbox_whoami",
+  "inbox_register",
+  "inbox_list_agents",
+  "inbox_send",
+  "inbox_check",
+  "inbox_wait",
+  "inbox_report",
+  "inbox_delegate",
+  "inbox_delegate_status",
+  "inbox_delegate_cancel",
+  "memory_info",
+  "xharness_tool_search",
+]);
+
+export const COORD_TOOL_NAMES = new Set(["coord_status", "coord_board", "coord_sessions"]);
+
+export const ORCH_TOOL_NAMES = new Set(["orch_check", "orch_record", "orch_digest"]);
+
+export const ALL_TOOLS = [
   {
     name: "inbox_whoami",
     description:
-      "Show this session's current x-harness handle, harness (agy/claude/codex/opencode/cursor), role, workstream, repo branch, state, and unread message count.",
+      "Show this session's current x-harness handle, harness (agy/claude/codex/opencode/cursor), role, permission_mode, workstream, repo branch, state, and unread message count.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -26,7 +47,7 @@ const TOOLS = [
   {
     name: "inbox_register",
     description:
-      "Claim or rename this session's handle (e.g. 'agy-review', 'claude-api', 'codex-tests') and optionally set summary, role (solo/builder/coordinator/orchestrator), workstream, or pr_url.",
+      "Claim or rename this session's handle (e.g. 'agy-review', 'claude-api', 'codex-tests') and optionally set summary, role (solo/builder/coordinator/orchestrator), permission_mode (plan/ask/auto/full), workstream, or pr_url. Changing role to coordinator/orchestrator automatically unlocks workstream tools.",
     inputSchema: {
       type: "object",
       properties: {
@@ -42,6 +63,12 @@ const TOOLS = [
           type: "string",
           enum: ["solo", "builder", "coordinator", "orchestrator"],
           description: "Optional role for this session.",
+        },
+        permission_mode: {
+          type: "string",
+          enum: PERMISSION_MODES,
+          description:
+            "Optional permission ceiling for this session (plan < ask < auto < full). Prevents delegating to or nudging broader-privilege targets.",
         },
         workstream: {
           type: "string",
@@ -59,7 +86,7 @@ const TOOLS = [
   {
     name: "inbox_list_agents",
     description:
-      "List active agent sessions across all harnesses (Antigravity, Claude Code, Codex, OpenCode, Cursor), including role, workstream, status, and who-owes-whom reply state.",
+      "List active agent sessions across all harnesses (Antigravity, Claude Code, Codex, OpenCode, Cursor), including role, permission_mode, workstream, status, and who-owes-whom reply state.",
     inputSchema: {
       type: "object",
       properties: {
@@ -78,7 +105,7 @@ const TOOLS = [
   {
     name: "inbox_send",
     description:
-      "Send a message to another agent session by handle (or '*' to broadcast to all online agents). Automatically wakes an idle recipient pane in tmux (or an active `watch` task) when safe. Set wait_for_reply_seconds (e.g. 60-90) when asking a question and waiting for a reply in one call.",
+      "Send a message to another agent session by handle (or '*' to broadcast). Follow the returned `next` hint instead of polling in a loop. Supports deliver_mode (passive/wake_idle/interrupt), idempotency_key (dedupes retries), request_id (auto-clears stale alerts when resolved), and wait_for_reply_seconds.",
     inputSchema: {
       type: "object",
       properties: {
@@ -111,7 +138,23 @@ const TOOLS = [
         wake: {
           type: "boolean",
           description:
-            "Optional: auto-wake an idle recipient tmux pane if safe (default true).",
+            "Optional legacy flag: auto-wake an idle recipient tmux pane if safe (default true). Prefer deliver_mode.",
+        },
+        deliver_mode: {
+          type: "string",
+          enum: DELIVER_MODES,
+          description:
+            "How to wake the recipient: 'passive' (queue only), 'wake_idle' (default: nudge if idle), or 'interrupt' (send Escape then nudge).",
+        },
+        idempotency_key: {
+          type: "string",
+          description:
+            "Optional stable key (<=128 chars) so retried tool calls never send duplicate messages.",
+        },
+        request_id: {
+          type: "string",
+          description:
+            "Optional correlation ID for blocker/question alerts (auto-cleared when resolved).",
         },
       },
       required: ["to", "body"],
@@ -121,7 +164,7 @@ const TOOLS = [
   {
     name: "inbox_check",
     description:
-      "Read unread (or recent) messages addressed to this session. Marks returned messages as read by default.",
+      "Read unread (or recent) messages addressed to this session. Marks returned messages as read by default. Automatically excludes stale alerts that were already resolved.",
     inputSchema: {
       type: "object",
       properties: {
@@ -175,13 +218,13 @@ const TOOLS = [
   {
     name: "inbox_report",
     description:
-      "Report this session's structured status (working, idle, stuck, needs_input, done) with an optional note and pr_url. Logs a board event and immediately notifies the workstream's live coordinator if present.",
+      "Report this session's structured status (working, waiting_for_children, idle, stuck, needs_input, done) with an optional note and pr_url. Logs a board event, notifies the workstream's live coordinator, and auto-clears stale needs_input/stuck alerts when resuming or finishing.",
     inputSchema: {
       type: "object",
       properties: {
         state: {
           type: "string",
-          enum: ["working", "idle", "stuck", "needs_input", "done"],
+          enum: ["working", "waiting_for_children", "idle", "stuck", "needs_input", "done"],
           description: "Current builder/session state.",
         },
         note: {
@@ -196,8 +239,120 @@ const TOOLS = [
           type: "string",
           description: "Optional workstream override.",
         },
+        request_id: {
+          type: "string",
+          description: "Optional alert correlation ID (for linking/clearing specific questions).",
+        },
       },
       required: ["state"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "inbox_delegate",
+    description:
+      "Spawn a fresh, headless one-shot task in another harness/model (agy, claude, codex, opencode, cursor) without needing a pre-opened tmux pane. Supports isolated git worktrees (isolation='worktree'), monotonic permission ceilings, idempotency_key, and async (default: delivers completion to inbox) or wait mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        harness: {
+          type: "string",
+          enum: VALID_HARNESSES,
+          description: "Target harness to run the task in.",
+        },
+        task: {
+          type: "string",
+          description: "Self-contained prompt for the delegated child (no parent history).",
+        },
+        model: {
+          type: "string",
+          description: "Optional target model slug (e.g. 'gemini-4-neon-medium', 'claude-opus-5-5').",
+        },
+        effort: {
+          type: "string",
+          description: "Optional reasoning effort level (e.g. 'low', 'medium', 'high', 'xhigh', for agy).",
+        },
+        isolation: {
+          type: "string",
+          enum: ["shared", "worktree"],
+          description: "'shared' (default: current checkout) or 'worktree' (clean isolated git worktree).",
+        },
+        worktree_name: {
+          type: "string",
+          description: "Optional branch/worktree folder slug when isolation='worktree'.",
+        },
+        base: {
+          type: "string",
+          description: "Optional git base ref when creating a worktree (default 'HEAD').",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional working directory (defaults to this session's cwd).",
+        },
+        permission_mode: {
+          type: "string",
+          enum: PERMISSION_MODES,
+          description:
+            "Child permission ceiling (plan < ask < auto < full). Defaults to caller's mode (or 'ask'); cannot exceed caller's ceiling.",
+        },
+        mode: {
+          type: "string",
+          enum: ["async", "wait"],
+          description:
+            "'async' (default: return immediately, wake via inbox on completion) or 'wait' (block up to timeout_seconds; child keeps running on timeout).",
+        },
+        timeout_seconds: {
+          type: "number",
+          description: "Mode 'wait' only: max seconds to wait before returning (default 45, max 110).",
+        },
+        idempotency_key: {
+          type: "string",
+          description: "Optional stable key (<=128 chars) so retries never spawn duplicate children.",
+        },
+        thread_id: {
+          type: "string",
+          description: "Optional thread ID for the completion message.",
+        },
+      },
+      required: ["harness", "task"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "inbox_delegate_status",
+    description:
+      "Inspect one delegated task by task_id (marks terminal results delivered) or list recent delegated tasks with work_state (working | waiting_for_children | result_available). Do not poll in a loop while running.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_id: {
+          type: "string",
+          description: "Specific delegation task_id to inspect (omit to list recent delegations).",
+        },
+        include_output: {
+          type: "boolean",
+          description: "Include result_text and error_text (default true).",
+        },
+        limit: {
+          type: "integer",
+          description: "Max tasks to list when task_id is omitted (default 20, max 100).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "inbox_delegate_cancel",
+    description: "Stop a running delegated task by task_id (sends SIGTERM and marks it cancelled).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task_id: {
+          type: "string",
+          description: "Delegation task_id to cancel.",
+        },
+      },
+      required: ["task_id"],
       additionalProperties: false,
     },
   },
@@ -213,6 +368,22 @@ const TOOLS = [
           description: "Optional directory inside a git repo (defaults to this session's cwd).",
         },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "xharness_tool_search",
+    description:
+      "Load optional x-harness workstream/orchestration tools not yet listed for this session (e.g. 'coord', 'board', 'orch', 'digest', or exact tool names), then call them directly.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Search query by tool name or purpose (e.g. 'coord', 'orchestrator', 'digest').",
+        },
+      },
+      required: ["query"],
       additionalProperties: false,
     },
   },
@@ -256,7 +427,7 @@ const TOOLS = [
         },
         remove: {
           type: "array",
-          description: "Items to remove from the workstream status (also marks pending triage answers for those ids as handled).",
+          description: "Items to remove from the workstream status (also marks pending triage answers and stale alerts as handled).",
           items: {
             type: "object",
             properties: {
@@ -401,29 +572,79 @@ const TOOLS = [
   },
 ];
 
-function writeResponse(payload) {
-  process.stdout.write(`${JSON.stringify(payload)}\n`);
+export function getExposedTools({
+  role = "solo",
+  unlockedTools = new Set(),
+  allTools = process.env.X_HARNESS_ALL_TOOLS === "1",
+} = {}) {
+  if (allTools) return ALL_TOOLS;
+  return ALL_TOOLS.filter((tool) => {
+    if (CORE_TOOL_NAMES.has(tool.name)) return true;
+    if (unlockedTools.has(tool.name)) return true;
+    if (role === "coordinator" && COORD_TOOL_NAMES.has(tool.name)) return true;
+    if (role === "orchestrator" && (COORD_TOOL_NAMES.has(tool.name) || ORCH_TOOL_NAMES.has(tool.name))) {
+      return true;
+    }
+    return false;
+  });
 }
 
-export async function startMcpServer() {
-  const db = await openDatabase();
-  const session = createInboxSession(db);
+export function searchTools(query) {
+  const terms = String(query ?? "")
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/u)
+    .filter(Boolean);
+  if (terms.length === 0) {
+    return ALL_TOOLS.filter((t) => t.name !== "xharness_tool_search");
+  }
+  return ALL_TOOLS.filter((t) => t.name !== "xharness_tool_search")
+    .map((tool) => {
+      const name = tool.name.toLowerCase();
+      const desc = tool.description.toLowerCase();
+      let score = 0;
+      for (const term of terms) {
+        if (term === name) score += 100;
+        else if (name.includes(term)) score += 10;
+        else if (desc.includes(term)) score += 2;
+      }
+      return { tool, score };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10)
+    .map((entry) => entry.tool);
+}
 
-  async function handleToolCall(name, args) {
+/**
+ * Shared tool dispatcher used by both the stdio MCP server and the
+ * `x-harness call <tool> '<json>'` CLI fallback.
+ */
+export function createToolDispatcher(
+  db,
+  session,
+  { unlockedTools = new Set(), onToolsChanged = () => {}, delegateOpts = {} } = {}
+) {
+  return async function handleToolCall(name, args = {}) {
     session.touchSelf();
     switch (name) {
       case "inbox_whoami":
         return session.whoami();
       case "inbox_register": {
+        const prevRole = session.role;
         const res = session.registerSelf(
           String(args.name ?? ""),
           args.summary !== undefined ? String(args.summary) : undefined,
           {
             role: args.role !== undefined ? String(args.role) : undefined,
+            permissionMode:
+              args.permission_mode !== undefined ? String(args.permission_mode) : undefined,
             workstream: args.workstream !== undefined ? String(args.workstream) : undefined,
             prUrl: args.pr_url !== undefined ? String(args.pr_url) : undefined,
           }
         );
+        if (session.role !== prevRole) {
+          onToolsChanged();
+        }
         return {
           ...res,
           ...session.whoami(),
@@ -448,6 +669,10 @@ export async function startMcpServer() {
               ? Number(args.wait_for_reply_seconds)
               : undefined,
           wake: args.wake !== undefined ? Boolean(args.wake) : true,
+          deliverMode: args.deliver_mode !== undefined ? String(args.deliver_mode) : undefined,
+          idempotencyKey:
+            args.idempotency_key !== undefined ? String(args.idempotency_key) : undefined,
+          requestId: args.request_id !== undefined ? String(args.request_id) : undefined,
         });
       case "inbox_check": {
         const messages = session.fetchMessages({
@@ -471,9 +696,60 @@ export async function startMcpServer() {
           note: args.note !== undefined ? String(args.note) : undefined,
           prUrl: args.pr_url !== undefined ? String(args.pr_url) : undefined,
           workstream: args.workstream !== undefined ? String(args.workstream) : undefined,
+          requestId: args.request_id !== undefined ? String(args.request_id) : undefined,
         });
+      case "inbox_delegate":
+        return await startDelegation(
+          db,
+          session,
+          {
+            harness: args.harness !== undefined ? String(args.harness) : "",
+            task: args.task !== undefined ? String(args.task) : "",
+            model: args.model !== undefined ? String(args.model) : undefined,
+            effort: args.effort !== undefined ? String(args.effort) : undefined,
+            isolation: args.isolation !== undefined ? String(args.isolation) : "shared",
+            worktreeName: args.worktree_name !== undefined ? String(args.worktree_name) : undefined,
+            base: args.base !== undefined ? String(args.base) : "HEAD",
+            cwd: args.cwd !== undefined ? String(args.cwd) : undefined,
+            permissionMode:
+              args.permission_mode !== undefined ? String(args.permission_mode) : undefined,
+            mode: args.mode !== undefined ? String(args.mode) : "async",
+            timeoutSeconds:
+              args.timeout_seconds !== undefined ? Number(args.timeout_seconds) : undefined,
+            idempotencyKey:
+              args.idempotency_key !== undefined ? String(args.idempotency_key) : undefined,
+            threadId: args.thread_id !== undefined ? String(args.thread_id) : undefined,
+          },
+          delegateOpts
+        );
+      case "inbox_delegate_status":
+        return getDelegationStatus(db, session.name, {
+          taskId: args.task_id !== undefined ? String(args.task_id) : undefined,
+          includeOutput: args.include_output !== undefined ? Boolean(args.include_output) : true,
+          limit: args.limit !== undefined ? Number(args.limit) : 20,
+        });
+      case "inbox_delegate_cancel":
+        return cancelDelegation(db, session.name, String(args.task_id ?? ""));
       case "memory_info":
         return getMemoryInfo({ cwd: args.cwd ? String(args.cwd) : process.cwd() });
+      case "xharness_tool_search": {
+        const matches = searchTools(args.query);
+        let added = false;
+        for (const t of matches) {
+          if (!unlockedTools.has(t.name)) {
+            unlockedTools.add(t.name);
+            added = true;
+          }
+        }
+        if (added) {
+          onToolsChanged();
+        }
+        return {
+          query: String(args.query ?? ""),
+          count: matches.length,
+          tools: matches.map((t) => ({ name: t.name, description: t.description })),
+        };
+      }
       case "coord_status": {
         const me = session.whoami();
         const ws = args.workstream !== undefined ? String(args.workstream) : me.workstream;
@@ -558,7 +834,29 @@ export async function startMcpServer() {
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
-  }
+  };
+}
+
+function writeResponse(payload) {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+}
+
+export async function startMcpServer() {
+  const db = await openDatabase();
+  const session = createInboxSession(db);
+  const unlockedTools = new Set();
+
+  const notifyToolsChanged = () => {
+    writeResponse({
+      jsonrpc: "2.0",
+      method: "notifications/tools/list_changed",
+    });
+  };
+
+  const handleToolCall = createToolDispatcher(db, session, {
+    unlockedTools,
+    onToolsChanged: notifyToolsChanged,
+  });
 
   async function handleRequest(req) {
     if (req.id === undefined) return; // Notification
@@ -573,7 +871,7 @@ export async function startMcpServer() {
           id: req.id,
           result: {
             protocolVersion,
-            capabilities: { tools: {} },
+            capabilities: { tools: { listChanged: true } },
             serverInfo: { name: "x-harness", version: "0.5.0" },
           },
         });
@@ -586,7 +884,11 @@ export async function startMcpServer() {
       }
 
       if (req.method === "tools/list") {
-        writeResponse({ jsonrpc: "2.0", id: req.id, result: { tools: TOOLS } });
+        const tools = getExposedTools({
+          role: session.role,
+          unlockedTools,
+        });
+        writeResponse({ jsonrpc: "2.0", id: req.id, result: { tools } });
         return;
       }
 

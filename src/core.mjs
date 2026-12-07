@@ -16,7 +16,91 @@ const MAX_HANDLE_LEN = 40;
 const DEFAULT_READ_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const DEFAULT_OFFLINE_AGENT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const VALID_ROLES = new Set(["solo", "builder", "coordinator", "orchestrator"]);
-const VALID_STATES = new Set(["working", "idle", "stuck", "needs_input", "done"]);
+const VALID_STATES = new Set(["working", "waiting_for_children", "idle", "stuck", "needs_input", "done"]);
+
+export const PERMISSION_MODES = ["plan", "ask", "auto", "full"];
+export const PERMISSION_RANK = Object.freeze({
+  plan: 0,
+  ask: 1,
+  auto: 2,
+  full: 3,
+});
+export const DELIVER_MODES = ["passive", "wake_idle", "interrupt"];
+
+export function normalizePermissionMode(mode) {
+  if (mode === undefined || mode === null || mode === "") return null;
+  const s = String(mode).trim().toLowerCase();
+  if (s === "default" || s === "none") return null;
+  if (s in PERMISSION_RANK) return s;
+  throw new Error(
+    `Invalid permission_mode "${mode}". Expected one of: ${PERMISSION_MODES.join(", ")}.`
+  );
+}
+
+/**
+ * Enforce a monotonic permission ceiling: a narrower-privilege session may never
+ * delegate to or nudge a strictly broader-privilege session/target.
+ */
+export function assertPermissionCeiling(callerMode, targetMode, action = "action") {
+  const caller = normalizePermissionMode(callerMode);
+  const target = normalizePermissionMode(targetMode);
+  if (caller === null || target === null) return;
+  if (PERMISSION_RANK[target] > PERMISSION_RANK[caller]) {
+    throw new Error(
+      `Permission escalation denied for ${action}: target permission_mode "${target}" exceeds caller ceiling "${caller}".`
+    );
+  }
+}
+
+/**
+ * Auto-clear unread alert messages tied to one or more resolved request IDs so
+ * coordinators/parents never wake up for a question the human already answered.
+ */
+export function resolveRequestMessages(db, requestIds, { resolvedAt = Date.now() } = {}) {
+  const ids = (Array.isArray(requestIds) ? requestIds : [requestIds])
+    .map((x) => (x === undefined || x === null ? "" : String(x).trim()))
+    .filter(Boolean);
+  if (ids.length === 0) return { resolved_count: 0 };
+
+  let total = 0;
+  for (const rid of ids) {
+    const res = db.run(
+      `UPDATE messages
+       SET read_at = COALESCE(read_at, ?), resolved_at = COALESCE(resolved_at, ?)
+       WHERE request_id = ? AND read_at IS NULL`,
+      resolvedAt,
+      resolvedAt,
+      rid
+    );
+    total += res.changes;
+  }
+  return { resolved_count: total };
+}
+
+export function computeSendNextHint({ to, wakeStatus, recipientOnline, reply, deliverMode }) {
+  if (reply) {
+    if (reply.count > 0) {
+      return "Reply received in thread. Process it and continue.";
+    }
+    return "No reply arrived before timeout. Do not poll in a tight loop; continue other work or end your turn and let hooks/watch wake you.";
+  }
+  if (to === "*") {
+    return "Broadcast queued for online peers. Continue other work; replies arrive via inbox_check/hooks.";
+  }
+  if (wakeStatus === "watcher" || wakeStatus === "tmux_nudged" || wakeStatus === "tmux_interrupted") {
+    return "Recipient was woken automatically. Do not poll inbox_check or inbox_wait in a loop; continue other work or end your turn.";
+  }
+  if (recipientOnline && (wakeStatus === "busy_or_active" || wakeStatus === "rate_limited")) {
+    return "Recipient is active and will see this message on its next hook/check. Do not poll in a loop.";
+  }
+  if (deliverMode === "passive") {
+    return "Message queued passively (auto-wake disabled). Recipient will see it on next inbox_check or hook.";
+  }
+  if (!recipientOnline) {
+    return "Message queued for offline/unregistered recipient. It will be delivered on next SessionStart or inbox_check.";
+  }
+  return "Message queued. Continue other work or end your turn; avoid tight polling loops.";
+}
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -80,6 +164,9 @@ export function createInboxSession(db, opts = {}) {
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
+  let myPermissionMode = normalizePermissionMode(
+    opts.permissionMode !== undefined ? opts.permissionMode : process.env.X_HARNESS_PERMISSION_MODE
+  );
   const sessionStartedAt = Date.now();
 
   function upsertWorkstreamOwner(wsName, ownerName) {
@@ -119,6 +206,10 @@ export function createInboxSession(db, opts = {}) {
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
     const nextStateNote = meta.stateNote !== undefined ? meta.stateNote : myStateNote;
+    const nextPermissionMode =
+      meta.permissionMode !== undefined
+        ? normalizePermissionMode(meta.permissionMode)
+        : myPermissionMode;
 
     const now = Date.now();
     const prevName = myName;
@@ -139,9 +230,9 @@ export function createInboxSession(db, opts = {}) {
         `INSERT INTO agents (
            id, name, harness, cwd, branch, pid, summary,
            role, workstream, worktree_root, state, state_note, pr_url, tmux_target,
-           registered_at, last_seen_at
+           permission_mode, registered_at, last_seen_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         sessionId,
         clean,
         harness,
@@ -156,6 +247,7 @@ export function createInboxSession(db, opts = {}) {
         nextStateNote,
         nextPrUrl,
         tmuxTarget,
+        nextPermissionMode,
         sessionStartedAt,
         now
       );
@@ -172,6 +264,7 @@ export function createInboxSession(db, opts = {}) {
     myPrUrl = nextPrUrl;
     myState = nextState;
     myStateNote = nextStateNote;
+    myPermissionMode = nextPermissionMode;
     return { name: myName, previous_name: prevName };
   }
 
@@ -266,7 +359,8 @@ export function createInboxSession(db, opts = {}) {
 
     const rows = db.all(
       `SELECT m.id, m.thread_id, m.from_name, m.from_harness, m.to_name,
-              m.subject, m.body, m.priority, m.created_at, m.read_at, m.surfaced_at
+              m.subject, m.body, m.priority, m.deliver_mode, m.idempotency_key,
+              m.request_id, m.created_at, m.read_at, m.surfaced_at, m.resolved_at
        FROM messages m
        WHERE ${clauses.join(" AND ")}
        ORDER BY m.id ASC
@@ -352,18 +446,83 @@ export function createInboxSession(db, opts = {}) {
     priority = "normal",
     waitForReplySeconds,
     wake = true,
+    deliverMode,
+    idempotencyKey,
+    requestId,
   }) {
     const cleanTo = to === "*" ? "*" : sanitizeSegment(to, MAX_HANDLE_LEN);
     if (!cleanTo) throw new Error("Recipient 'to' is required (agent handle or '*').");
     if (!body || !String(body).trim()) throw new Error("Message 'body' cannot be empty.");
 
     const cleanPriority = ["low", "normal", "urgent"].includes(priority) ? priority : "normal";
+    const cleanDeliverMode =
+      deliverMode !== undefined && deliverMode !== null && deliverMode !== ""
+        ? String(deliverMode).trim().toLowerCase()
+        : wake === false
+          ? "passive"
+          : "wake_idle";
+    if (!DELIVER_MODES.includes(cleanDeliverMode)) {
+      throw new Error(
+        `Invalid deliver_mode "${deliverMode}". Expected one of: ${DELIVER_MODES.join(", ")}.`
+      );
+    }
+
+    const cleanIdempotencyKey =
+      idempotencyKey !== undefined && idempotencyKey !== null && String(idempotencyKey).trim()
+        ? String(idempotencyKey).trim().slice(0, 128)
+        : null;
+    const cleanRequestId =
+      requestId !== undefined && requestId !== null && String(requestId).trim()
+        ? String(requestId).trim().slice(0, 128)
+        : null;
+
+    if (cleanIdempotencyKey) {
+      const existing = db.get(
+        `SELECT id, thread_id, from_name, to_name, priority, deliver_mode, request_id
+         FROM messages
+         WHERE from_name = ? AND idempotency_key = ?
+         LIMIT 1`,
+        myName,
+        cleanIdempotencyKey
+      );
+      if (existing) {
+        return {
+          message_id: existing.id,
+          thread_id: existing.thread_id,
+          from: existing.from_name,
+          to: existing.to_name,
+          priority: existing.priority,
+          deliver_mode: existing.deliver_mode || cleanDeliverMode,
+          ...(existing.request_id ? { request_id: existing.request_id } : {}),
+          deduplicated: true,
+          recipient_status: "deduplicated",
+          wake: "none",
+          next: "Duplicate send suppressed via idempotency_key. Do not retry; continue other work.",
+        };
+      }
+    }
+
+    const recipientRow =
+      cleanTo === "*"
+        ? null
+        : db.get(
+            "SELECT name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode FROM agents WHERE name = ?",
+            cleanTo
+          );
+
+    if (recipientRow && myPermissionMode) {
+      assertPermissionCeiling(myPermissionMode, recipientRow.permission_mode, `messaging "${cleanTo}"`);
+    }
+
     const now = Date.now();
     const resolvedThreadId = threadId?.trim() || `thread-${randomBytes(4).toString("hex")}`;
 
     const info = db.run(
-      `INSERT INTO messages (thread_id, from_name, from_harness, to_name, subject, body, priority, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO messages (
+         thread_id, from_name, from_harness, to_name, subject, body, priority,
+         deliver_mode, idempotency_key, request_id, created_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       resolvedThreadId,
       myName,
       harness,
@@ -371,32 +530,33 @@ export function createInboxSession(db, opts = {}) {
       subject ?? null,
       String(body),
       cleanPriority,
+      cleanDeliverMode,
+      cleanIdempotencyKey,
+      cleanRequestId,
       now
     );
-
-    const recipientRow =
-      cleanTo === "*"
-        ? null
-        : db.get(
-            "SELECT name, harness, pid, tmux_target, watcher_pid, last_nudged_at FROM agents WHERE name = ?",
-            cleanTo
-          );
 
     const recipientOnline = Boolean(recipientRow && isPidAlive(recipientRow.pid));
     let wakeStatus = "none";
     if (cleanTo !== "*" && recipientOnline) {
       if (recipientRow.watcher_pid && isPidAlive(recipientRow.watcher_pid)) {
         wakeStatus = "watcher";
-      } else if (!wake || process.env.X_HARNESS_NO_AUTO_WAKE === "1") {
+      } else if (cleanDeliverMode === "passive" || process.env.X_HARNESS_NO_AUTO_WAKE === "1") {
         wakeStatus = "disabled";
       } else if (!recipientRow.tmux_target) {
         wakeStatus = "no_tmux";
       } else if (tmuxTarget && recipientRow.tmux_target === tmuxTarget) {
         wakeStatus = "same_pane";
-      } else if (recipientRow.last_nudged_at && now - recipientRow.last_nudged_at < 5000) {
+      } else if (
+        cleanDeliverMode !== "interrupt" &&
+        recipientRow.last_nudged_at &&
+        now - recipientRow.last_nudged_at < 5000
+      ) {
         wakeStatus = "rate_limited";
       } else {
-        const nudge = nudgeIdleTmuxPane(recipientRow.tmux_target, "Check x-harness inbox");
+        const nudge = nudgeIdleTmuxPane(recipientRow.tmux_target, "Check x-harness inbox", {
+          allowInterrupt: cleanDeliverMode === "interrupt",
+        });
         wakeStatus = nudge.reason;
         if (nudge.nudged) {
           db.run("UPDATE agents SET last_nudged_at = ? WHERE name = ?", now, cleanTo);
@@ -410,6 +570,10 @@ export function createInboxSession(db, opts = {}) {
       from: myName,
       to: cleanTo,
       priority: cleanPriority,
+      deliver_mode: cleanDeliverMode,
+      ...(cleanRequestId ? { request_id: cleanRequestId } : {}),
+      ...(cleanIdempotencyKey ? { idempotency_key: cleanIdempotencyKey } : {}),
+      deduplicated: false,
       recipient_status:
         cleanTo === "*"
           ? "broadcast"
@@ -429,18 +593,31 @@ export function createInboxSession(db, opts = {}) {
       result.reply = reply;
     }
 
+    result.next = computeSendNextHint({
+      to: cleanTo,
+      wakeStatus,
+      recipientOnline,
+      reply: result.reply,
+      deliverMode: cleanDeliverMode,
+    });
+
     return result;
   }
 
-  async function reportStatus({ state, note, prUrl, workstream } = {}) {
+  async function reportStatus({ state, note, prUrl, workstream, requestId } = {}) {
     if (!VALID_STATES.has(state)) {
       throw new Error(`Invalid state "${state}". Expected one of: ${[...VALID_STATES].join(", ")}.`);
     }
     const cleanNote = note !== undefined && note !== null ? String(note).trim() : null;
     const cleanPr = prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : myPrUrl;
     const ws = workstream ? sanitizeSegment(workstream, 32) : myWorkstream;
+    const cleanRequestId =
+      requestId !== undefined && requestId !== null && String(requestId).trim()
+        ? String(requestId).trim().slice(0, 128)
+        : null;
     const now = Date.now();
 
+    let resolvedAlerts = 0;
     db.transaction(() => {
       db.run(
         `UPDATE agents
@@ -463,6 +640,15 @@ export function createInboxSession(db, opts = {}) {
           line,
           now
         );
+      }
+      // Auto-clear stale unread blocker/input alerts when the builder resumes or finishes.
+      if (state === "working" || state === "waiting_for_children" || state === "idle" || state === "done") {
+        const toResolve = [
+          `report:${myName}:needs_input`,
+          `report:${myName}:stuck`,
+          ...(cleanRequestId ? [cleanRequestId] : []),
+        ];
+        resolvedAlerts = resolveRequestMessages(db, toResolve, { resolvedAt: now }).resolved_count;
       }
     });
 
@@ -491,16 +677,31 @@ export function createInboxSession(db, opts = {}) {
       );
       if (coord && isPidAlive(coord.pid)) {
         const body = `[report] ${myName}: ${state}${cleanPr ? ` ${cleanPr}` : ""}${cleanNote ? ` — ${cleanNote}` : ""}`;
-        const priority = state === "stuck" || state === "needs_input" ? "urgent" : "normal";
+        const isBlocker = state === "stuck" || state === "needs_input";
+        const priority = isBlocker ? "urgent" : "normal";
+        const alertRequestId = cleanRequestId || (isBlocker ? `report:${myName}:${state}` : null);
         const sent = await sendMessage({
           to: coord.name,
           subject: `Report: ${myName} (${state})`,
           body,
           priority,
+          requestId: alertRequestId ?? undefined,
         });
-        notified = { coordinator: coord.name, message_id: sent.message_id, thread_id: sent.thread_id };
+        notified = {
+          coordinator: coord.name,
+          message_id: sent.message_id,
+          thread_id: sent.thread_id,
+          ...(alertRequestId ? { request_id: alertRequestId } : {}),
+        };
       }
     }
+
+    const next =
+      state === "stuck" || state === "needs_input"
+        ? "Status reported and coordinator alerted. Pause and wait for a reply or user input; do not poll in a loop."
+        : state === "waiting_for_children"
+          ? "Marked as waiting_for_children. End your turn or work on independent items until delegated children report back."
+          : "Status updated and logged.";
 
     return {
       name: myName,
@@ -509,6 +710,8 @@ export function createInboxSession(db, opts = {}) {
       state_note: myStateNote,
       pr_url: myPrUrl,
       notified,
+      ...(resolvedAlerts > 0 ? { resolved_alerts: resolvedAlerts } : {}),
+      next,
     };
   }
 
@@ -536,6 +739,7 @@ export function createInboxSession(db, opts = {}) {
           state_note: r.state_note || null,
           pr_url: r.pr_url || null,
           tmux_target: r.tmux_target || null,
+          permission_mode: r.permission_mode || null,
           unread_count: countUnread(r.name),
           last_seen_iso: new Date(r.last_seen_at).toISOString(),
         };
@@ -552,6 +756,7 @@ export function createInboxSession(db, opts = {}) {
       name: myName,
       harness,
       role: myRole,
+      permission_mode: myPermissionMode,
       workstream: myWorkstream,
       workstream_emoji: myWorkstream ? workstreamEmoji(myWorkstream) : null,
       cwd,
@@ -579,6 +784,18 @@ export function createInboxSession(db, opts = {}) {
   return {
     get name() {
       return myName;
+    },
+    get role() {
+      return myRole;
+    },
+    get harness() {
+      return harness;
+    },
+    get cwd() {
+      return cwd;
+    },
+    get permissionMode() {
+      return myPermissionMode;
     },
     whoami,
     registerSelf,
