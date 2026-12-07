@@ -233,7 +233,13 @@ const MESSAGE_MIGRATIONS = [
   ["resolved_at", "INTEGER"],
 ];
 
+const SCHEMA_VERSION = 2;
+
 function applyAdditiveMigrations(raw) {
+  const versionRow = raw.prepare("PRAGMA user_version").get();
+  const currentVersion = Number(versionRow?.user_version ?? 0);
+  if (currentVersion >= SCHEMA_VERSION) return;
+
   const addColumnSafe = (table, col, def) => {
     try {
       raw.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def};`);
@@ -261,6 +267,7 @@ function applyAdditiveMigrations(raw) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_delegations_idempotency
       ON delegations (parent_name, idempotency_key)
       WHERE idempotency_key IS NOT NULL;
+    PRAGMA user_version = ${SCHEMA_VERSION};
   `);
 }
 

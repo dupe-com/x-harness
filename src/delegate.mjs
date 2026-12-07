@@ -15,12 +15,41 @@ import {
   normalizePermissionMode,
   sanitizeSegment,
 } from "./core.mjs";
-import { ensureWorktree, VALID_HARNESSES } from "./launcher.mjs";
+import { ensureWorktree, mapHarnessModeArgs, VALID_HARNESSES } from "./launcher.mjs";
 import { nudgeIdleTmuxPane } from "./workstream.mjs";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_WAIT_SECONDS = 110;
 const DEFAULT_WAIT_SECONDS = 45;
+const DEFAULT_MAX_CONCURRENT_DELEGATES = 4;
+const DEFAULT_MAX_DELEGATE_DEPTH = 1;
+
+const activeChildPids = new Set();
+
+function killChildTree(pid, signal = "SIGTERM") {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return true;
+    } catch {
+      // Fallback to direct PID if child is not a process group leader
+    }
+  }
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function cleanupActiveDelegations() {
+  for (const pid of [...activeChildPids]) {
+    killChildTree(pid, "SIGTERM");
+    activeChildPids.delete(pid);
+  }
+}
 
 export const DELEGATE_RUNNING_NEXT =
   "Completion will deliver the result to your inbox and wake you. Do not poll inbox_delegate_status in a loop; continue other work or end your turn.";
@@ -29,15 +58,21 @@ export const DELEGATE_DONE_NEXT =
   "Delegated task finished and result is delivered. Review the output and continue.";
 
 /**
- * Resolve effective child permission_mode: inherits caller ceiling when omitted,
- * and rejects any request strictly broader than the caller's ceiling.
+ * Resolve effective child permission_mode:
+ * - Unset caller ceiling defaults to 'ask' (never unrestricted).
+ * - Omitted requestedMode defaults to 'plan' (safe read-only for headless runs).
+ * - Rejects any request strictly broader than caller's ceiling.
+ * - Requires explicit X_HARNESS_ALLOW_FULL_DELEGATE=1 env opt-in for 'full'.
  */
-export function resolveDelegatedPermissionMode(callerMode, requestedMode) {
-  const caller = normalizePermissionMode(callerMode);
+export function resolveDelegatedPermissionMode(callerMode, requestedMode, { env = process.env } = {}) {
+  const caller = normalizePermissionMode(callerMode) ?? "ask";
   const requested = normalizePermissionMode(requestedMode);
-  const effective = requested ?? caller ?? "ask";
-  if (caller !== null) {
-    assertPermissionCeiling(caller, effective, "inbox_delegate");
+  const effective = requested ?? "plan";
+  assertPermissionCeiling(caller, effective, "inbox_delegate");
+  if (effective === "full" && env?.X_HARNESS_ALLOW_FULL_DELEGATE !== "1") {
+    throw new Error(
+      'Permission escalation denied for inbox_delegate: permission_mode "full" requires explicit X_HARNESS_ALLOW_FULL_DELEGATE=1 opt-in.'
+    );
   }
   return effective;
 }
@@ -50,7 +85,7 @@ export function buildDelegateCommand({
   task,
   model,
   effort,
-  permissionMode = "ask",
+  permissionMode = "plan",
   extraArgs = [],
 } = {}) {
   const h = String(harness || "").trim().toLowerCase();
@@ -63,48 +98,40 @@ export function buildDelegateCommand({
   if (!cleanTask) {
     throw new Error("Delegated 'task' prompt cannot be empty.");
   }
-  const mode = normalizePermissionMode(permissionMode) ?? "ask";
+  const mode = normalizePermissionMode(permissionMode) ?? "plan";
   const cleanModel = model ? String(model).trim() : null;
   const cleanEffort = effort ? String(effort).trim() : null;
+  const modeArgs = mapHarnessModeArgs(h, mode, { headless: true });
 
   switch (h) {
     case "agy": {
-      const args = ["-p", cleanTask, "--output-format", "json"];
+      const args = [`--print=${cleanTask}`, "--output-format", "json"];
       if (cleanModel) args.push("--model", cleanModel);
       if (cleanEffort) args.push("--effort", cleanEffort);
-      if (mode === "plan") args.push("--mode", "plan");
-      else if (mode === "auto") args.push("--mode", "auto");
-      else if (mode === "full") args.push("--dangerously-skip-permissions");
-      args.push(...extraArgs);
+      args.push(...modeArgs, ...extraArgs);
       return { binary: process.env.X_HARNESS_AGY_BIN || "agy", args };
     }
     case "claude": {
-      const args = ["-p", cleanTask, "--output-format", "json"];
+      const args = ["-p", "--output-format", "json"];
       if (cleanModel) args.push("--model", cleanModel);
-      if (mode === "plan") args.push("--permission-mode", "plan");
-      else if (mode === "ask") args.push("--permission-mode", "default");
-      else if (mode === "auto") args.push("--permission-mode", "acceptEdits");
-      else if (mode === "full") args.push("--dangerously-skip-permissions");
-      args.push(...extraArgs);
+      if (cleanEffort) args.push("--effort", cleanEffort);
+      args.push(...modeArgs, ...extraArgs, "--", cleanTask);
       return { binary: process.env.X_HARNESS_CLAUDE_BIN || "claude", args };
     }
     case "codex": {
       const args = ["exec"];
       if (cleanModel) args.push("--model", cleanModel);
-      if (mode === "plan" || mode === "ask") args.push("--sandbox", "read-only");
-      else if (mode === "auto") args.push("--sandbox", "workspace-write");
-      else if (mode === "full") args.push("--dangerously-bypass-approvals-and-sandbox");
-      args.push(...extraArgs, cleanTask);
+      args.push(...modeArgs, ...extraArgs, "--", cleanTask);
       return { binary: process.env.X_HARNESS_CODEX_BIN || "codex", args };
     }
     case "opencode": {
       const args = ["run"];
       if (cleanModel) args.push("--model", cleanModel);
-      args.push(...extraArgs, cleanTask);
+      args.push(...extraArgs, "--", cleanTask);
       return { binary: process.env.X_HARNESS_OPENCODE_BIN || "opencode", args };
     }
     case "cursor": {
-      const args = ["-p", cleanTask];
+      const args = ["-p", "--", cleanTask];
       if (cleanModel) args.push("--model", cleanModel);
       args.push(...extraArgs);
       return { binary: process.env.X_HARNESS_CURSOR_BIN || "cursor-agent", args };
@@ -314,8 +341,34 @@ export async function startDelegation(
     }
   }
 
+  // Enforce nesting depth guard (prevents recursive delegation fork-bombs)
+  const currentDepth = Number(
+    process.env.X_HARNESS_DELEGATE_DEPTH ?? (process.env.X_HARNESS_DELEGATE_TASK_ID ? 1 : 0)
+  );
+  const maxDepth = Number(process.env.X_HARNESS_MAX_DELEGATE_DEPTH ?? DEFAULT_MAX_DELEGATE_DEPTH);
+  if (Number.isFinite(currentDepth) && Number.isFinite(maxDepth) && currentDepth >= maxDepth) {
+    throw new Error(
+      `Nested delegation denied: current depth ${currentDepth} reached max allowed depth ${maxDepth}.`
+    );
+  }
+
   // Enforce monotonic permission ceiling before creating any worktree or spawning anything
   const effectivePermission = resolveDelegatedPermissionMode(session.permissionMode, permissionMode);
+
+  // Enforce per-session concurrent running delegation cap (reconciling stale PIDs first)
+  const maxConcurrent = Math.max(
+    1,
+    Number(process.env.X_HARNESS_MAX_CONCURRENT_DELEGATES || DEFAULT_MAX_CONCURRENT_DELEGATES)
+  );
+  const runningRows = db
+    .all("SELECT * FROM delegations WHERE parent_name = ? AND status = 'running'", session.name)
+    .map((r) => reconcileRunningRow(db, r))
+    .filter((r) => r && r.status === "running");
+  if (runningRows.length >= maxConcurrent) {
+    throw new Error(
+      `Concurrent delegation limit reached (${runningRows.length}/${maxConcurrent} running for "${session.name}"). Wait for running tasks or cancel one via inbox_delegate_cancel.`
+    );
+  }
 
   // Validate command construction early so invalid harness/empty task fails cleanly
   const cmd = buildDelegateCommand({
@@ -341,6 +394,7 @@ export async function startDelegation(
       name: wtSlug,
       cwd: baseCwd,
       base,
+      requireFresh: true,
       runner: worktreeRunner,
     });
     if (!wt.ok) {
@@ -380,6 +434,7 @@ export async function startDelegation(
     X_HARNESS_HARNESS: cleanHarness,
     X_HARNESS_PERMISSION_MODE: effectivePermission,
     X_HARNESS_DELEGATE_TASK_ID: taskId,
+    X_HARNESS_DELEGATE_DEPTH: String(currentDepth + 1),
     X_HARNESS_PARENT_AGENT: session.name,
   };
 
@@ -388,6 +443,7 @@ export async function startDelegation(
     child = spawner(cmd.binary, cmd.args, {
       cwd: runCwd,
       env: childEnv,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (err) {
@@ -403,6 +459,7 @@ export async function startDelegation(
   }
 
   if (child.pid) {
+    activeChildPids.add(child.pid);
     db.run("UPDATE delegations SET pid = ? WHERE id = ?", child.pid, taskId);
   }
 
@@ -421,6 +478,7 @@ export async function startDelegation(
     const finalize = (exitCode, spawnErr = null) => {
       if (settled) return;
       settled = true;
+      if (child.pid) activeChildPids.delete(child.pid);
       try {
         const doneAt = Date.now();
         const parsed = parseDelegateOutput(cleanHarness, stdoutBuf.text, model ? String(model).trim() : null);
@@ -547,6 +605,9 @@ export function getDelegationStatus(
     if (!row) {
       throw new Error(`Delegated task "${cleanId}" not found.`);
     }
+    if (parentName && row.parent_name !== parentName) {
+      throw new Error(`Delegated task "${cleanId}" belongs to "${row.parent_name}", not "${parentName}".`);
+    }
     row = reconcileRunningRow(db, row);
     if (row.status !== "running" && !row.delivered_at) {
       const now = Date.now();
@@ -597,12 +658,8 @@ export function cancelDelegation(db, parentName, taskId) {
 
   let killed = false;
   if (row.pid && isPidAlive(row.pid)) {
-    try {
-      process.kill(row.pid, "SIGTERM");
-      killed = true;
-    } catch {
-      // Process may have exited concurrently
-    }
+    killed = killChildTree(row.pid, "SIGTERM");
+    activeChildPids.delete(row.pid);
   }
 
   const now = Date.now();

@@ -1879,8 +1879,32 @@ try {
   assert.equal(normalizePermissionMode("default"), null);
   assert.throws(() => assertPermissionCeiling("plan", "auto", "test"), /Permission escalation denied/);
   assert.doesNotThrow(() => assertPermissionCeiling("auto", "plan", "test"));
-  assert.equal(resolveDelegatedPermissionMode("ask", undefined), "ask");
+  assert.equal(resolveDelegatedPermissionMode("ask", undefined), "plan");
+  assert.throws(() => resolveDelegatedPermissionMode(null, "auto"), /Permission escalation denied/);
   assert.throws(() => resolveDelegatedPermissionMode("plan", "full"), /Permission escalation denied/);
+  assert.throws(
+    () => resolveDelegatedPermissionMode("full", "full", { env: {} }),
+    /X_HARNESS_ALLOW_FULL_DELEGATE=1/
+  );
+  assert.equal(
+    resolveDelegatedPermissionMode("full", "full", { env: { X_HARNESS_ALLOW_FULL_DELEGATE: "1" } }),
+    "full"
+  );
+
+  // Interrupt safety: never interrupt modals or user-typed text
+  const modalRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return { status: 0, stdout: "Do you want to proceed?\n1. Yes  2. No\nEnter to select\n", stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const modalInt = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: modalRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(modalInt.nudged, false);
+  assert.equal(modalInt.reason, "unsafe_to_interrupt");
 
   const permDb = await openDatabase(DB_PATH);
   try {
@@ -1890,14 +1914,36 @@ try {
       autoRegister: false,
     });
     planSess.registerSelf("agy-plan-only", "Read-only reviewer", { permissionMode: "plan" });
+    // Self-promotion or clearing ceiling via registerSelf is denied
+    assert.throws(
+      () => planSess.registerSelf("agy-plan-only", "Escalated", { permissionMode: "full" }),
+      /Permission escalation denied/
+    );
+    assert.throws(
+      () => planSess.registerSelf("agy-plan-only", "Cleared", { permissionMode: "default" }),
+      /Permission escalation denied/
+    );
     const fullSess = createInboxSession(permDb, {
       harness: "claude",
       permissionMode: "full",
       autoRegister: false,
     });
     fullSess.registerSelf("claude-full-access", "Full access builder", { permissionMode: "full" });
+    // Normal replies/reports from plan -> full are allowed (so reviewers can report back to coordinators)
+    const okReply = await planSess.sendMessage({
+      to: "claude-full-access",
+      body: "Review findings ready",
+      deliverMode: "passive",
+    });
+    assert.equal(okReply.deduplicated, false);
+    // Interrupting a broader-privilege session is still denied
     await assert.rejects(
-      () => planSess.sendMessage({ to: "claude-full-access", body: "Please run deploy" }),
+      () =>
+        planSess.sendMessage({
+          to: "claude-full-access",
+          body: "Interrupting you",
+          deliverMode: "interrupt",
+        }),
       /Permission escalation denied/
     );
     // Reverse direction (full -> plan) is allowed
@@ -1914,30 +1960,47 @@ try {
   // 16g. Headless `inbox_delegate` command building, JSON output parsing, wait/async/worktree/cancel
   const agyDelCmd = buildDelegateCommand({
     harness: "agy",
-    task: "Review PR",
+    task: "--version",
     model: "gemini-4-neon-medium",
     effort: "high",
     permissionMode: "plan",
   });
+  assert.ok(agyDelCmd.args.includes("--print=--version"), "agy --print=<task> guards leading dash");
   assert.ok(agyDelCmd.args.includes("--model") && agyDelCmd.args.includes("gemini-4-neon-medium"));
   assert.ok(agyDelCmd.args.includes("--effort") && agyDelCmd.args.includes("high"));
   assert.ok(agyDelCmd.args.includes("--mode") && agyDelCmd.args.includes("plan"));
 
   const claudeDelCmd = buildDelegateCommand({
     harness: "claude",
-    task: "Check tests",
+    task: "--version",
     model: "claude-opus-5-5",
+    effort: "high",
     permissionMode: "auto",
   });
+  assert.ok(claudeDelCmd.args.includes("--effort") && claudeDelCmd.args.includes("high"));
   assert.ok(claudeDelCmd.args.includes("--permission-mode") && claudeDelCmd.args.includes("acceptEdits"));
+  assert.equal(claudeDelCmd.args[claudeDelCmd.args.length - 2], "--");
+  assert.equal(claudeDelCmd.args[claudeDelCmd.args.length - 1], "--version");
 
   const codexDelCmd = buildDelegateCommand({
     harness: "codex",
-    task: "Audit SQL",
+    task: "--version",
     permissionMode: "ask",
   });
   assert.equal(codexDelCmd.args[0], "exec");
   assert.ok(codexDelCmd.args.includes("--sandbox") && codexDelCmd.args.includes("read-only"));
+  assert.equal(codexDelCmd.args[codexDelCmd.args.length - 2], "--");
+  assert.equal(codexDelCmd.args[codexDelCmd.args.length - 1], "--version");
+
+  // opencode/cursor reject restricted plan/ask ceilings in headless mode
+  assert.throws(
+    () => buildDelegateCommand({ harness: "opencode", task: "Review", permissionMode: "plan" }),
+    /does not enforce restricted permission_mode/
+  );
+
+  // Isolated delegation worktree rejects reserved/traversal names
+  assert.equal(ensureWorktree({ name: "main", requireFresh: true }).ok, false);
+  assert.equal(ensureWorktree({ name: "../escape", requireFresh: true }).ok, false);
 
   const parsedJson = parseDelegateOutput(
     "claude",

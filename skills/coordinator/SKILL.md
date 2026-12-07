@@ -61,15 +61,18 @@ Valid kinds: `note`, `report`, `decision`, `routed`, `answer`, `handback`.
 
 ## 6. Spawning Builders & Model/Harness Routing
 
-Spawn new lanes in tmux with `x-harness launch` (it auto-detects your active `$TMUX` session, or pass `--tmux-session <name>`):
+- **Stateful multi-turn builder lanes (worktree + tmux pane):** Spawn with `x-harness launch` (auto-detects active `$TMUX` session; `--mode` sets both the harness flag and `X_HARNESS_PERMISSION_MODE`, with `--permission-mode` as alias):
+  ```bash
+  # Spawn an Antigravity (agy) builder on Gemini 4 Neon
+  x-harness launch --harness agy --model gemini-4-neon-high --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
 
-```bash
-# Spawn an Antigravity (agy) builder/reviewer on Gemini 4 Neon
-x-harness launch --harness agy --model gemini-4-neon-high --worktree <ws>-<task> --role builder --prompt "<brief>"
-
-# Spawn a Claude Code builder on Opus or Sonnet
-x-harness launch --harness claude --model sonnet --worktree <ws>-<task> --role builder --prompt "<brief>"
-```
+  # Spawn a Claude Code builder on Sonnet or Opus
+  x-harness launch --harness claude --model sonnet --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
+  ```
+- **Stateless one-shot reviews, audits, and plan critiques (no tmux pane needed):** Use `inbox_delegate` (defaults to read-only `permission_mode: "plan"` and delivers findings to your inbox on completion):
+  ```
+  inbox_delegate(harness: "agy", model: "gemini-4-neon-high", permission_mode: "plan", mode: "async", task: "Add-only review of PR #42...")
+  ```
 
 Route jobs using this canonical table:
 

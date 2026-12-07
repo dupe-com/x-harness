@@ -9,7 +9,7 @@ import {
 } from "./coord.mjs";
 import { createInboxSession, DELIVER_MODES, PERMISSION_MODES } from "./core.mjs";
 import { openDatabase } from "./db.mjs";
-import { cancelDelegation, getDelegationStatus, startDelegation } from "./delegate.mjs";
+import { cancelDelegation, cleanupActiveDelegations, getDelegationStatus, startDelegation } from "./delegate.mjs";
 import { VALID_HARNESSES } from "./launcher.mjs";
 import { getMemoryInfo } from "./memory.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
@@ -251,7 +251,7 @@ export const ALL_TOOLS = [
   {
     name: "inbox_delegate",
     description:
-      "Spawn a fresh, headless one-shot task in another harness/model (agy, claude, codex, opencode, cursor) without needing a pre-opened tmux pane. Supports isolated git worktrees (isolation='worktree'), monotonic permission ceilings, idempotency_key, and async (default: delivers completion to inbox) or wait mode.",
+      "Spawn a fresh, headless one-shot task in another harness/model (agy, claude, codex, opencode, cursor) without needing a pre-opened tmux pane. Defaults to read-only permission_mode='plan' (monotonic ceiling; 'full' requires X_HARNESS_ALLOW_FULL_DELEGATE=1). Routing: use Opus 5.5 as primary reviewer/auditor, `agy` `gemini-4-neon-high` with permission_mode='plan' as an add-only second pass on high-stakes PRs/audits, and keep UI & user-facing copy on Claude.",
     inputSchema: {
       type: "object",
       properties: {
@@ -293,7 +293,7 @@ export const ALL_TOOLS = [
           type: "string",
           enum: PERMISSION_MODES,
           description:
-            "Child permission ceiling (plan < ask < auto < full). Defaults to caller's mode (or 'ask'); cannot exceed caller's ceiling.",
+            "Child permission ceiling (plan < ask < auto < full). Defaults to 'plan' (read-only); cannot exceed caller's ceiling; 'full' requires X_HARNESS_ALLOW_FULL_DELEGATE=1.",
         },
         mode: {
           type: "string",
@@ -953,8 +953,17 @@ export async function startMcpServer() {
     }
   });
 
-  process.stdin.on("end", () => {
-    db.close();
+  const shutdown = () => {
+    cleanupActiveDelegations();
+    try {
+      db.close();
+    } catch {
+      // Ignore already-closed DB
+    }
     process.exit(0);
-  });
+  };
+
+  process.stdin.on("end", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
 }

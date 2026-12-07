@@ -85,10 +85,33 @@ export function extractTmuxPaneId(tmuxTarget) {
   return m ? m[1] : null;
 }
 
-const BUSY_OR_MODAL_RE =
-  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|enter to select|do you want to proceed|allow once|question \d+\/\d+|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const MODAL_OR_PROMPT_RE = /enter to select|do you want to proceed|allow once|question \d+\/\d+/i;
+const GENERATING_RE =
+  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const BUSY_OR_MODAL_RE = new RegExp(`${MODAL_OR_PROMPT_RE.source}|${GENERATING_RE.source}`, "i");
 const DIVIDER_RE = /^[─━-]{10,}$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
+const NON_EMPTY_PROMPT_RE = /^[❯>›]\s*\S/;
+
+/**
+ * Determine whether a non-idle pane is actively generating (safe to Escape-interrupt)
+ * vs. showing a permission/selection modal or containing user-typed input text.
+ */
+export function isPaneSafeToInterrupt(capturedText) {
+  if (!capturedText || typeof capturedText !== "string") return false;
+  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
+  const tail = lines.slice(-18);
+  const tailJoined = tail.join("\n");
+  if (MODAL_OR_PROMPT_RE.test(tailJoined)) return false;
+  if (!GENERATING_RE.test(tailJoined)) return false;
+  // Never interrupt if the user has typed text into the input box
+  for (let i = tail.length - 1; i >= 1; i--) {
+    if (DIVIDER_RE.test(tail[i - 1]) && NON_EMPTY_PROMPT_RE.test(tail[i])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
  * Determine from `tmux capture-pane -p` text whether an agent TUI pane is sitting
@@ -158,10 +181,14 @@ export function nudgeIdleTmuxPane(
       timeout: 800,
     });
     if (capRes.status !== 0) return { nudged: false, reason: "capture_failed" };
-    const idle = isPaneIdleForNudge(capRes.stdout || "");
+    const captured = capRes.stdout || "";
+    const idle = isPaneIdleForNudge(captured);
     if (!idle) {
       if (!allowInterrupt) {
         return { nudged: false, reason: "busy_or_active" };
+      }
+      if (!isPaneSafeToInterrupt(captured)) {
+        return { nudged: false, reason: "unsafe_to_interrupt" };
       }
       // Explicit interrupt mode: send Escape once to step out of active generation, then wait briefly
       const escRes = runner("tmux", ["send-keys", "-t", paneId, "Escape"], {

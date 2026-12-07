@@ -1937,21 +1937,31 @@ export async function runCall(argv) {
         ? flags.harness
         : process.env.X_HARNESS_HARNESS || "cli";
     const role = typeof flags.role === "string" ? flags.role : undefined;
-    const permissionMode =
-      typeof flags["permission-mode"] === "string" ? flags["permission-mode"] : undefined;
+    const cliPermissionMode =
+      typeof flags["permission-mode"] === "string"
+        ? flags["permission-mode"]
+        : typeof flags.mode === "string"
+          ? flags.mode
+          : undefined;
     const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd();
+
+    if (toolName === "inbox_delegate" && String(parsedArgs.mode || "async").toLowerCase() !== "wait") {
+      throw new Error(
+        'One-shot `x-harness call inbox_delegate` closes the database on exit and cannot deliver async results. Pass `"mode": "wait"` (or invoke inbox_delegate via MCP).'
+      );
+    }
 
     const session = createInboxSession(db, {
       harness,
       cwd,
       role,
-      permissionMode,
       autoRegister: false,
     });
-    if (handle) {
-      session.registerSelf(handle, undefined, { role, permissionMode });
-    } else if (role || permissionMode) {
-      session.registerSelf(session.name, undefined, { role, permissionMode });
+    if (handle || role || cliPermissionMode) {
+      session.registerSelf(handle || session.name, undefined, {
+        role,
+        permissionMode: cliPermissionMode,
+      });
     }
 
     const dispatch = createToolDispatcher(db, session);

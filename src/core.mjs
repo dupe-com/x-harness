@@ -159,8 +159,18 @@ export function createInboxSession(db, opts = {}) {
 
   let myName = baseDefault;
   let mySummary = null;
-  let myRole = opts.role && VALID_ROLES.has(opts.role) ? opts.role : inferRole(cwd);
-  let myWorkstream = opts.workstream !== undefined ? opts.workstream : inferWorkstream(cwd);
+  const envRole = process.env.X_HARNESS_ROLE ? String(process.env.X_HARNESS_ROLE).trim().toLowerCase() : null;
+  let myRole =
+    opts.role && VALID_ROLES.has(opts.role)
+      ? opts.role
+      : envRole && VALID_ROLES.has(envRole)
+        ? envRole
+        : inferRole(cwd);
+  const envWs = process.env.X_HARNESS_WORKSTREAM
+    ? sanitizeSegment(process.env.X_HARNESS_WORKSTREAM, 32) || null
+    : null;
+  let myWorkstream =
+    opts.workstream !== undefined ? opts.workstream : envWs ?? inferWorkstream(cwd);
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -206,10 +216,21 @@ export function createInboxSession(db, opts = {}) {
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
     const nextStateNote = meta.stateNote !== undefined ? meta.stateNote : myStateNote;
-    const nextPermissionMode =
-      meta.permissionMode !== undefined
-        ? normalizePermissionMode(meta.permissionMode)
-        : myPermissionMode;
+    let nextPermissionMode = myPermissionMode;
+    if (meta.permissionMode !== undefined) {
+      const requested = normalizePermissionMode(meta.permissionMode);
+      if (myPermissionMode !== null) {
+        if (requested === null) {
+          throw new Error(
+            `Permission escalation denied for inbox_register: cannot clear permission_mode ceiling "${myPermissionMode}".`
+          );
+        }
+        assertPermissionCeiling(myPermissionMode, requested, "inbox_register");
+      } else if (requested !== null) {
+        assertPermissionCeiling("ask", requested, "inbox_register");
+      }
+      nextPermissionMode = requested;
+    }
 
     const now = Date.now();
     const prevName = myName;
@@ -510,8 +531,8 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (recipientRow && myPermissionMode) {
-      assertPermissionCeiling(myPermissionMode, recipientRow.permission_mode, `messaging "${cleanTo}"`);
+    if (cleanDeliverMode === "interrupt" && recipientRow && myPermissionMode) {
+      assertPermissionCeiling(myPermissionMode, recipientRow.permission_mode, `interrupting "${cleanTo}"`);
     }
 
     const now = Date.now();
@@ -548,7 +569,6 @@ export function createInboxSession(db, opts = {}) {
       } else if (tmuxTarget && recipientRow.tmux_target === tmuxTarget) {
         wakeStatus = "same_pane";
       } else if (
-        cleanDeliverMode !== "interrupt" &&
         recipientRow.last_nudged_at &&
         now - recipientRow.last_nudged_at < 5000
       ) {
@@ -641,8 +661,8 @@ export function createInboxSession(db, opts = {}) {
           now
         );
       }
-      // Auto-clear stale unread blocker/input alerts when the builder resumes or finishes.
-      if (state === "working" || state === "waiting_for_children" || state === "idle" || state === "done") {
+      // Auto-clear stale unread blocker/input alerts when the builder actively resumes or finishes.
+      if (state === "working" || state === "waiting_for_children" || state === "done") {
         const toResolve = [
           `report:${myName}:needs_input`,
           `report:${myName}:stuck`,
