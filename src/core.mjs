@@ -125,7 +125,9 @@ export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
     const byName = db.get(`SELECT ${cols} FROM agents WHERE name = ?`, name);
     if (byName && (pid === undefined || byName.pid === pid)) return byName;
     if (pid !== undefined) {
-      const byPid = db.all(`SELECT ${cols} FROM agents WHERE pid = ?`, pid);
+      const byPid = harness
+        ? db.all(`SELECT ${cols} FROM agents WHERE pid = ? AND harness = ?`, pid, harness)
+        : db.all(`SELECT ${cols} FROM agents WHERE pid = ?`, pid);
       if (byPid.length === 1) return byPid[0];
     }
     return byName;

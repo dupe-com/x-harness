@@ -2986,6 +2986,20 @@ try {
     );
     assert.equal(rowLive("claude-perm-live-down2"), "plan");
     assert.equal(rowLive(squatter.name), null);
+    // ...and a stale row of another harness on the same pid does not block the fallback
+    permHookDb.run(
+      `INSERT INTO agents (id, name, harness, cwd, pid, registered_at, last_seen_at)
+       VALUES ('stale-codex-row', 'codex-stale-samepid', 'codex', '/tmp', ?, 1, 1)`,
+      downPid
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-live-down", pid: downPid, harness: "claude", mode: "full" })
+        .live_permission_mode,
+      "full"
+    );
+    assert.equal(rowLive("claude-perm-live-down2"), "full");
+    assert.equal(rowLive("codex-stale-samepid"), null);
+    permHookDb.run("DELETE FROM agents WHERE id = 'stale-codex-row'");
     // Inherited object keys are not permission modes
     assert.throws(() => normalizePermissionMode("constructor"), /Invalid permission_mode/);
     assert.throws(() => normalizePermissionMode("__proto__"), /Invalid permission_mode/);
