@@ -509,19 +509,21 @@ export function createInboxSession(db, opts = {}) {
     }
   }
 
-  async function sendMessage({
-    to,
-    body,
-    subject,
-    threadId,
-    priority = "normal",
-    waitForReplySeconds,
-    wake = true,
-    deliverMode,
-    idempotencyKey,
-    requestId,
-    _bypassCeiling = false,
-  }) {
+  async function sendMessageInternal(
+    {
+      to,
+      body,
+      subject,
+      threadId,
+      priority = "normal",
+      waitForReplySeconds,
+      wake = true,
+      deliverMode,
+      idempotencyKey,
+      requestId,
+    },
+    { bypassCeiling = false } = {}
+  ) {
     const cleanTo = to === "*" ? "*" : sanitizeSegment(to, MAX_HANDLE_LEN);
     if (!cleanTo) throw new Error("Recipient 'to' is required (agent handle or '*').");
     if (!body || !String(body).trim()) throw new Error("Message 'body' cannot be empty.");
@@ -576,7 +578,7 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (!_bypassCeiling && cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
+    if (!bypassCeiling && cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
       assertPermissionCeiling(
         myPermissionMode,
         recipientRow.permission_mode,
@@ -673,13 +675,28 @@ export function createInboxSession(db, opts = {}) {
     return result;
   }
 
+  async function sendMessage(params) {
+    return sendMessageInternal(params, { bypassCeiling: false });
+  }
+
   async function reportStatus({ state, note, prUrl, workstream, requestId } = {}) {
     if (!VALID_STATES.has(state)) {
       throw new Error(`Invalid state "${state}". Expected one of: ${[...VALID_STATES].join(", ")}.`);
     }
     const cleanNote = note !== undefined && note !== null ? String(note).trim() : null;
     const cleanPr = prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : myPrUrl;
-    const ws = workstream ? sanitizeSegment(workstream, 32) : myWorkstream;
+    const dbRow = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId);
+    const registeredWs = dbRow ? dbRow.workstream || null : myWorkstream;
+    const requestedWs =
+      workstream !== undefined && workstream !== null && String(workstream).trim()
+        ? sanitizeSegment(workstream, 32)
+        : null;
+    if (requestedWs && requestedWs !== registeredWs) {
+      throw new Error(
+        `Cannot change workstream via inbox_report (registered: "${registeredWs || "none"}", requested: "${requestedWs}"). Use inbox_register to change workstream.`
+      );
+    }
+    const ws = registeredWs;
     const cleanRequestId = normalizeRequestId(requestId);
     const now = Date.now();
 
@@ -687,12 +704,11 @@ export function createInboxSession(db, opts = {}) {
     db.transaction(() => {
       db.run(
         `UPDATE agents
-         SET state = ?, state_note = ?, pr_url = ?, workstream = ?, last_seen_at = ?
+         SET state = ?, state_note = ?, pr_url = ?, last_seen_at = ?
          WHERE id = ?`,
         state,
         cleanNote,
         cleanPr,
-        ws,
         now,
         sessionId
       );
@@ -721,7 +737,6 @@ export function createInboxSession(db, opts = {}) {
     myState = state;
     myStateNote = cleanNote;
     myPrUrl = cleanPr;
-    if (ws) myWorkstream = ws;
 
     const oscMapped = mapAgentStateToOsc7501(state);
     emitOsc7501({
@@ -731,11 +746,11 @@ export function createInboxSession(db, opts = {}) {
       msg: cleanNote || undefined,
     });
 
-    // Notify live coordinator for this workstream (if any and not self)
+    // Notify live coordinator for this session's registered workstream (if any and not self)
     let notified = null;
     if (ws) {
       const coord = db.get(
-        `SELECT name, pid, permission_mode FROM agents
+        `SELECT name, pid FROM agents
          WHERE role = 'coordinator' AND workstream = ? AND name != ?
          ORDER BY last_seen_at DESC LIMIT 1`,
         ws,
@@ -746,17 +761,19 @@ export function createInboxSession(db, opts = {}) {
         const isBlocker = state === "stuck" || state === "needs_input";
         const priority = isBlocker ? "urgent" : "normal";
         const alertRequestId = cleanRequestId || (isBlocker ? `report:${myName}:${state}` : null);
-        // Exempt builder -> own coordinator status reports from the wake ceiling:
+        // Exempt builder -> own registered workstream coordinator status reports from the wake ceiling:
         // the nudge only types fixed text ("Check x-harness inbox") with zero sender content.
-        const sent = await sendMessage({
-          to: coord.name,
-          subject: `Report: ${myName} (${state})`,
-          body,
-          priority,
-          deliverMode: "wake_idle",
-          requestId: alertRequestId ?? undefined,
-          _bypassCeiling: true,
-        });
+        const sent = await sendMessageInternal(
+          {
+            to: coord.name,
+            subject: `Report: ${myName} (${state})`,
+            body,
+            priority,
+            deliverMode: "wake_idle",
+            requestId: alertRequestId ?? undefined,
+          },
+          { bypassCeiling: true }
+        );
         notified = {
           coordinator: coord.name,
           message_id: sent.message_id,

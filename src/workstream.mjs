@@ -87,8 +87,9 @@ export function extractTmuxPaneId(tmuxTarget) {
 
 const MODAL_OR_PROMPT_RE =
   /enter to select|do you want to (?:proceed|create|edit|run|delete|overwrite|allow|continue)|allow once|question \d+\/\d+/i;
-const GENERATING_RE =
-  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const ACTIVE_GENERATING_RE =
+  /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking(?:\.\.\.|…)|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
+const GENERATING_RE = new RegExp(`${ACTIVE_GENERATING_RE.source}|thought for \\d`, "i");
 const BUSY_OR_MODAL_RE = new RegExp(`${MODAL_OR_PROMPT_RE.source}|${GENERATING_RE.source}`, "i");
 const DIVIDER_RE = /^[─━-]{10,}$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
@@ -167,10 +168,11 @@ function sleepSyncMs(ms) {
 }
 
 /**
- * Determine whether the input box (below the last divider, or bottom prompt if unframed)
- * is idle and empty after an Escape interrupt — ignoring historical lines like
- * "✻ Thought for 4s" above the input box while still blocking on modals or active
- * spinners/interrupt banners below the prompt.
+ * Determine whether the input box is idle and empty after an Escape interrupt:
+ * - Blocks on any modal/permission dialog.
+ * - Blocks if active generation (e.g. "✻ Thinking… (esc to interrupt)", spinners)
+ *   appears in the 3 lines immediately above the prompt's top divider OR below the prompt.
+ * - Allows historical completed lines like "✻ Thought for 4s" above the divider.
  */
 export function isInputBoxIdle(capturedText) {
   if (!capturedText || typeof capturedText !== "string") return false;
@@ -178,18 +180,19 @@ export function isInputBoxIdle(capturedText) {
   const tail = lines.slice(-18);
   if (MODAL_OR_PROMPT_RE.test(tail.join("\n"))) return false;
 
-  // 1. Framed TUI input box: check from the last divider containing a prompt downward
+  // 1. Framed TUI input box: check from the last divider containing a prompt
   for (let i = tail.length - 1; i >= 1; i--) {
     if (DIVIDER_RE.test(tail[i - 1])) {
       if (!EMPTY_PROMPT_RE.test(tail[i])) {
-        // Bottom-most divider followed by footer/status; keep scanning upward for the prompt divider
         if (NON_EMPTY_PROMPT_RE.test(tail[i])) return false;
         continue;
       }
+      const justAbove = tail.slice(Math.max(0, i - 4), i - 1);
+      if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
       const afterPrompt = tail.slice(i + 1);
       const next = afterPrompt[0] ?? "";
       if (next && !DIVIDER_RE.test(next)) return false;
-      if (GENERATING_RE.test(afterPrompt.join("\n"))) return false;
+      if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
       return true;
     }
   }
@@ -198,8 +201,8 @@ export function isInputBoxIdle(capturedText) {
   const nonEmpty = tail.filter((l) => l.length > 0);
   const last = nonEmpty[nonEmpty.length - 1] ?? "";
   if (!EMPTY_PROMPT_RE.test(last)) return false;
-  const prev = nonEmpty[nonEmpty.length - 2] ?? "";
-  if (GENERATING_RE.test(prev) && !/thought for \d/i.test(prev)) return false;
+  const justAbove = nonEmpty.slice(Math.max(0, nonEmpty.length - 4), nonEmpty.length - 1);
+  if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
   return true;
 }
 

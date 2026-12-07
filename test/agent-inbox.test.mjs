@@ -1881,6 +1881,25 @@ try {
   assert.equal(thoughtInt.reason, "tmux_interrupted");
   assert.ok(thoughtCapCount >= 3, "should poll capture-pane until input box is idle");
 
+  // P2 regression: "✻ Thinking… (esc to interrupt)" immediately above an empty framed input box stays non-idle
+  const thinkingAboveBoxRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return {
+        status: 0,
+        stdout: "✻ Thinking… (esc to interrupt)\n────────────────────\n> \n────────────────────\nfooter\n",
+        stderr: "",
+      };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const stillThinkingAbove = nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", {
+    runner: thinkingAboveBoxRunner,
+    allowInterrupt: true,
+  });
+  assert.equal(stillThinkingAbove.nudged, false);
+  assert.equal(stillThinkingAbove.reason, "interrupt_not_idle");
+
   // 16e. Stale alert auto-clear: builder reports needs_input, then resumes working -> coordinator unread alert cleared
   const alertRep = await claude.callTool("inbox_report", {
     state: "needs_input",
@@ -2176,6 +2195,27 @@ try {
     assert.equal(p1Report.notified?.deliver_mode, "wake_idle");
     assert.ok(typeof p1Report.notified?.wake === "string");
     assert.ok(p1Report.next.includes("queued for coordinator (wake:"));
+    // P1: inbox_report cannot switch workstream to wake another workstream's coordinator
+    await assert.rejects(
+      () =>
+        autoBuilder.reportStatus({
+          state: "needs_input",
+          workstream: "other-ws",
+          note: "Attempted cross-ws wake",
+        }),
+      /Cannot change workstream via inbox_report/
+    );
+    // P1: public sendMessage ignores any _bypassCeiling property
+    await assert.rejects(
+      () =>
+        planSess.sendMessage({
+          to: "claude-full-access",
+          body: "Attempted bypass",
+          deliverMode: "wake_idle",
+          _bypassCeiling: true,
+        }),
+      /Permission escalation denied/
+    );
     await assert.rejects(
       () => autoBuilder.reportStatus({ state: "working", requestId: "r".repeat(129) }),
       /exceeds maximum of 128/
