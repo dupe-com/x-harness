@@ -233,7 +233,7 @@ const MESSAGE_MIGRATIONS = [
   ["resolved_at", "INTEGER"],
 ];
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = AGENT_MIGRATIONS.length * 100 + MESSAGE_MIGRATIONS.length;
 
 function applyAdditiveMigrations(raw) {
   const versionRow = raw.prepare("PRAGMA user_version").get();

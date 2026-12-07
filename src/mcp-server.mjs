@@ -966,4 +966,5 @@ export async function startMcpServer() {
   process.stdin.on("end", shutdown);
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+  process.on("SIGHUP", shutdown);
 }

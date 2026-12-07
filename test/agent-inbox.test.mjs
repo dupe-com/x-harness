@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -475,7 +475,7 @@ try {
     RUNTIME,
     [
       "-e",
-      `import { spawn } from "node:child_process";
+      `import { spawn, spawnSync } from "node:child_process";
        const child = spawn(${JSON.stringify(RUNTIME)}, [${JSON.stringify(BIN)}, "serve"], {
          env: process.env,
          stdio: ["pipe", "pipe", "pipe"],
@@ -1893,11 +1893,11 @@ try {
     "full"
   );
 
-  // Interrupt safety: never interrupt modals or user-typed text
+  // Interrupt safety: never interrupt modals or user-typed text (boxed, plain, or create dialogs)
   const modalRunner = (cmd, args) => {
     if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
     if (args[0] === "capture-pane") {
-      return { status: 0, stdout: "Do you want to proceed?\n1. Yes  2. No\nEnter to select\n", stderr: "" };
+      return { status: 0, stdout: "Do you want to create foo.txt?\n1. Yes  2. No\nEsc to cancel\n", stderr: "" };
     }
     return { status: 0, stdout: "", stderr: "" };
   };
@@ -1907,6 +1907,71 @@ try {
   });
   assert.equal(modalInt.nudged, false);
   assert.equal(modalInt.reason, "unsafe_to_interrupt");
+  const boxedTypedRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return { status: 0, stdout: "Thinking... (esc to interrupt)\n│ > half typed text │\n", stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  assert.equal(
+    nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: boxedTypedRunner, allowInterrupt: true }).reason,
+    "unsafe_to_interrupt"
+  );
+  const codexTypedRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return { status: 0, stdout: "Running command\n› half typed codex\n", stderr: "" };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  assert.equal(
+    nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: codexTypedRunner, allowInterrupt: true }).reason,
+    "unsafe_to_interrupt"
+  );
+
+  // Must-Fix B: shellQuote uses single quotes (blocks $(...) and backtick injection) and --print-cmd includes cd
+  const injPlan = buildLaunchPlan({
+    harness: "agy",
+    role: "builder",
+    workstream: "agy",
+    prompt: "Check $(echo INJECTED) and `echo INJECTED` with 'quote'",
+    tmuxSession: null,
+  });
+  assert.ok(injPlan.shell_command.includes("'Check $(echo INJECTED) and `echo INJECTED` with '\\''quote'\\'''"));
+  const cliPrintCmd = spawnSync(
+    RUNTIME,
+    [
+      BIN,
+      "launch",
+      "--harness",
+      "agy",
+      "--role",
+      "builder",
+      "--workstream",
+      "agy",
+      "--mode",
+      "acceptEdits",
+      "--prompt",
+      "Test $(echo INJECTED)",
+      "--print-cmd",
+    ],
+    { encoding: "utf8" }
+  );
+  assert.equal(cliPrintCmd.status, 0, cliPrintCmd.stderr);
+  assert.ok(cliPrintCmd.stdout.startsWith("cd "), "--print-cmd should include cd <cwd>");
+  assert.ok(cliPrintCmd.stdout.includes("--mode accept-edits"), "agy acceptEdits maps to --mode accept-edits");
+  assert.ok(cliPrintCmd.stdout.includes("'Test $(echo INJECTED)'"), "prompt must be single-quoted");
+
+  const codexLaunch = buildLaunchPlan({
+    harness: "codex",
+    role: "builder",
+    workstream: "agy",
+    mode: "workspace-write",
+    tmuxSession: null,
+  });
+  assert.equal(codexLaunch.env.X_HARNESS_PERMISSION_MODE, "auto");
+  assert.ok(codexLaunch.args.includes("--sandbox") && codexLaunch.args.includes("workspace-write"));
 
   const permDb = await openDatabase(DB_PATH);
   try {
@@ -1967,10 +2032,47 @@ try {
     effort: "high",
     permissionMode: "plan",
   });
-  assert.ok(agyDelCmd.args.includes("--print=--version"), "agy --print=<task> guards leading dash");
+  assert.equal(agyDelCmd.args[0], "-p");
+  assert.equal(agyDelCmd.args[1], " --version", "agy guards leading dash without --print=<task>");
   assert.ok(agyDelCmd.args.includes("--model") && agyDelCmd.args.includes("gemini-4-neon-medium"));
   assert.ok(agyDelCmd.args.includes("--effort") && agyDelCmd.args.includes("high"));
   assert.ok(agyDelCmd.args.includes("--mode") && agyDelCmd.args.includes("plan"));
+
+  const cursorDelCmd = buildDelegateCommand({
+    harness: "cursor",
+    task: "Check diff",
+    model: "sonnet",
+    permissionMode: "auto",
+  });
+  assert.ok(
+    cursorDelCmd.args.indexOf("--model") < cursorDelCmd.args.indexOf("--"),
+    "cursor puts --model before --"
+  );
+
+  // Must-Fix A: Delegated child cannot inherit coordinator role or parent X_HARNESS_NAME
+  const prevDelTask = process.env.X_HARNESS_DELEGATE_TASK_ID;
+  const prevRoleEnv = process.env.X_HARNESS_ROLE;
+  const prevNameEnv = process.env.X_HARNESS_NAME;
+  try {
+    process.env.X_HARNESS_DELEGATE_TASK_ID = "del-test-guard";
+    process.env.X_HARNESS_ROLE = "coordinator";
+    process.env.X_HARNESS_NAME = "claude-agy-coord";
+    const guardDb = await openDatabase(DB_PATH);
+    try {
+      const childSess = createInboxSession(guardDb, { harness: "agy", autoRegister: false });
+      assert.equal(childSess.role, "builder");
+      assert.notEqual(childSess.name, "claude-agy-coord");
+    } finally {
+      guardDb.close();
+    }
+  } finally {
+    if (prevDelTask === undefined) delete process.env.X_HARNESS_DELEGATE_TASK_ID;
+    else process.env.X_HARNESS_DELEGATE_TASK_ID = prevDelTask;
+    if (prevRoleEnv === undefined) delete process.env.X_HARNESS_ROLE;
+    else process.env.X_HARNESS_ROLE = prevRoleEnv;
+    if (prevNameEnv === undefined) delete process.env.X_HARNESS_NAME;
+    else process.env.X_HARNESS_NAME = prevNameEnv;
+  }
 
   const claudeDelCmd = buildDelegateCommand({
     harness: "claude",

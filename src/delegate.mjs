@@ -105,7 +105,9 @@ export function buildDelegateCommand({
 
   switch (h) {
     case "agy": {
-      const args = [`--print=${cleanTask}`, "--output-format", "json"];
+      // Guard leading '-' so agy's flag parser never treats the prompt as a CLI flag
+      const agyTask = cleanTask.startsWith("-") ? ` ${cleanTask}` : cleanTask;
+      const args = ["-p", agyTask, "--output-format", "json"];
       if (cleanModel) args.push("--model", cleanModel);
       if (cleanEffort) args.push("--effort", cleanEffort);
       args.push(...modeArgs, ...extraArgs);
@@ -131,9 +133,9 @@ export function buildDelegateCommand({
       return { binary: process.env.X_HARNESS_OPENCODE_BIN || "opencode", args };
     }
     case "cursor": {
-      const args = ["-p", "--", cleanTask];
+      const args = [];
       if (cleanModel) args.push("--model", cleanModel);
-      args.push(...extraArgs);
+      args.push("-p", ...extraArgs, "--", cleanTask);
       return { binary: process.env.X_HARNESS_CURSOR_BIN || "cursor-agent", args };
     }
     default:
@@ -309,7 +311,7 @@ export async function startDelegation(
     threadId,
     extraArgs = [],
   } = {},
-  { spawner = spawn, worktreeRunner = spawnSync } = {}
+  { spawner = spawn, worktreeRunner = spawnSync, killOnTimeout = false } = {}
 ) {
   const cleanHarness = String(harness || "").trim().toLowerCase();
   const cleanTask = String(task ?? "").trim();
@@ -432,11 +434,13 @@ export async function startDelegation(
   const childEnv = {
     ...process.env,
     X_HARNESS_HARNESS: cleanHarness,
+    X_HARNESS_ROLE: "builder",
     X_HARNESS_PERMISSION_MODE: effectivePermission,
     X_HARNESS_DELEGATE_TASK_ID: taskId,
     X_HARNESS_DELEGATE_DEPTH: String(currentDepth + 1),
     X_HARNESS_PARENT_AGENT: session.name,
   };
+  delete childEnv.X_HARNESS_NAME;
 
   let child;
   try {
@@ -559,6 +563,28 @@ export async function startDelegation(
       };
     }
 
+    if (killOnTimeout) {
+      if (child.pid) {
+        killChildTree(child.pid, "SIGTERM");
+        activeChildPids.delete(child.pid);
+      }
+      child.stdout?.destroy?.();
+      child.stderr?.destroy?.();
+      child.unref?.();
+      const timedOutAt = Date.now();
+      db.run(
+        "UPDATE delegations SET status = 'failed', error_text = 'Delegated task timed out in one-shot call mode.', completed_at = ? WHERE id = ? AND status = 'running'",
+        timedOutAt,
+        taskId
+      );
+      const failedRow = db.get("SELECT * FROM delegations WHERE id = ?", taskId);
+      return {
+        ...formatDelegationRow(failedRow, { includeOutput: true }),
+        deduplicated: false,
+        timed_out: true,
+      };
+    }
+
     // Timed out while waiting — child keeps running in background; completion will deliver to inbox
     const runningRow = db.get("SELECT * FROM delegations WHERE id = ?", taskId);
     return {
@@ -579,7 +605,8 @@ export async function startDelegation(
 
 function reconcileRunningRow(db, row) {
   if (!row || row.status !== "running") return row;
-  if (row.pid && !isPidAlive(row.pid)) {
+  const staleNoPid = !row.pid && Date.now() - Number(row.started_at || 0) > 60_000;
+  if ((row.pid && !isPidAlive(row.pid)) || staleNoPid) {
     const now = Date.now();
     db.run(
       `UPDATE delegations
@@ -658,8 +685,17 @@ export function cancelDelegation(db, parentName, taskId) {
 
   let killed = false;
   if (row.pid && isPidAlive(row.pid)) {
-    killed = killChildTree(row.pid, "SIGTERM");
-    activeChildPids.delete(row.pid);
+    if (activeChildPids.has(row.pid)) {
+      killed = killChildTree(row.pid, "SIGTERM");
+      activeChildPids.delete(row.pid);
+    } else {
+      try {
+        process.kill(row.pid, "SIGTERM");
+        killed = true;
+      } catch {
+        // Process may have exited concurrently
+      }
+    }
   }
 
   const now = Date.now();

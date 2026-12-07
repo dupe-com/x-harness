@@ -154,10 +154,11 @@ export function createInboxSession(db, opts = {}) {
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
+  const isDelegatedChild = Boolean(process.env.X_HARNESS_DELEGATE_TASK_ID);
   const envName =
     opts.name !== undefined
       ? sanitizeSegment(opts.name, MAX_HANDLE_LEN - 4)
-      : process.env.X_HARNESS_NAME
+      : !isDelegatedChild && process.env.X_HARNESS_NAME
         ? sanitizeSegment(process.env.X_HARNESS_NAME, MAX_HANDLE_LEN - 4)
         : "";
   // Reserve 4 chars so collision suffixes like `-2`, `-99` are never truncated off
@@ -173,6 +174,10 @@ export function createInboxSession(db, opts = {}) {
       : envRole && VALID_ROLES.has(envRole)
         ? envRole
         : inferRole(cwd);
+  // A delegated child must never inherit coordinator/orchestrator role and hijack workstream ownership
+  if (isDelegatedChild && (myRole === "coordinator" || myRole === "orchestrator")) {
+    myRole = "builder";
+  }
   const envWs = process.env.X_HARNESS_WORKSTREAM
     ? sanitizeSegment(process.env.X_HARNESS_WORKSTREAM, 32) || null
     : null;

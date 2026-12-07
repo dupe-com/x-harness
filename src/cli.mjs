@@ -47,7 +47,7 @@ import {
   tomorrowNine,
 } from "./triage.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
-import { buildLaunchPlan, ensureWorktree, executeLaunch } from "./launcher.mjs";
+import { buildLaunchPlan, ensureWorktree, executeLaunch, shellQuote } from "./launcher.mjs";
 import { emitOsc7501 } from "./osc7501.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
@@ -86,10 +86,6 @@ function getRuntimeInvocation() {
     command: process.execPath,
     args: [BIN_PATH, "serve"],
   };
-}
-
-function shellQuote(arg) {
-  return /[^a-zA-Z0-9_./:-]/.test(arg) ? JSON.stringify(arg) : arg;
 }
 
 function getHookCommand(harness, event) {
@@ -1829,7 +1825,7 @@ export async function runLaunch(argv) {
   if (flags.json) {
     console.log(JSON.stringify(result, null, 2));
   } else if (flags["print-cmd"]) {
-    console.log(plan.shell_command);
+    console.log(`cd ${shellQuote(plan.cwd)} && ${plan.shell_command}`);
   } else if (result.dry_run) {
     console.log(`Window:  ${plan.window_title}`);
     console.log(`CWD:     ${plan.cwd}`);
@@ -1938,11 +1934,7 @@ export async function runCall(argv) {
         : process.env.X_HARNESS_HARNESS || "cli";
     const role = typeof flags.role === "string" ? flags.role : undefined;
     const cliPermissionMode =
-      typeof flags["permission-mode"] === "string"
-        ? flags["permission-mode"]
-        : typeof flags.mode === "string"
-          ? flags.mode
-          : undefined;
+      typeof flags["permission-mode"] === "string" ? flags["permission-mode"] : undefined;
     const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd();
 
     if (toolName === "inbox_delegate" && String(parsedArgs.mode || "async").toLowerCase() !== "wait") {
@@ -1964,7 +1956,9 @@ export async function runCall(argv) {
       });
     }
 
-    const dispatch = createToolDispatcher(db, session);
+    const dispatch = createToolDispatcher(db, session, {
+      delegateOpts: { killOnTimeout: true },
+    });
     const result = await dispatch(toolName, parsedArgs);
     console.log(JSON.stringify(result, null, 2));
   } catch (err) {

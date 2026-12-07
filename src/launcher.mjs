@@ -14,8 +14,10 @@ import { detectGitContext, inferRole, inferWorkstream, workstreamEmoji, worktree
 export const VALID_HARNESSES = ["claude", "agy", "codex", "opencode", "cursor"];
 export const VALID_ROLES = ["solo", "builder", "coordinator", "orchestrator"];
 
-function shellQuote(arg) {
-  return /[^a-zA-Z0-9_./:@=-]/.test(arg) ? JSON.stringify(arg) : arg;
+export function shellQuote(arg) {
+  const s = String(arg ?? "");
+  if (s === "") return "''";
+  return /[^a-zA-Z0-9_./:@=-]/.test(s) ? `'${s.replace(/'/g, "'\\''")}'` : s;
 }
 
 export function buildWindowTitle({ name, role, workstream }) {
@@ -72,10 +74,10 @@ export function detectCurrentTmuxSession(runner = spawnSync) {
 export function normalizeCanonicalCeiling(mode) {
   if (!mode) return null;
   const s = String(mode).trim().toLowerCase();
-  if (s === "plan") return "plan";
+  if (s === "plan" || s === "read-only") return "plan";
   if (s === "ask" || s === "default") return "ask";
-  if (s === "auto" || s === "acceptedits" || s === "accept-edits") return "auto";
-  if (s === "full" || s === "bypasspermissions" || s === "bypass") return "full";
+  if (s === "auto" || s === "acceptedits" || s === "accept-edits" || s === "workspace-write") return "auto";
+  if (s === "full" || s === "bypasspermissions" || s === "bypass" || s === "danger-full-access") return "full";
   return null;
 }
 
@@ -88,6 +90,7 @@ export function mapHarnessModeArgs(harness, mode, { headless = false } = {}) {
   const h = String(harness || "claude").toLowerCase();
   const raw = String(mode).trim();
   if (!raw) return [];
+  const rawLower = raw.toLowerCase();
   const canonical = normalizeCanonicalCeiling(raw);
 
   switch (h) {
@@ -99,6 +102,7 @@ export function mapHarnessModeArgs(harness, mode, { headless = false } = {}) {
       return ["--permission-mode", raw];
     }
     case "agy": {
+      if (rawLower === "accept-edits" || rawLower === "acceptedits") return ["--mode", "accept-edits"];
       if (canonical === "plan") return ["--mode", "plan"];
       if (canonical === "ask") return [];
       if (canonical === "auto") return ["--mode", "auto"];

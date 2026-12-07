@@ -85,13 +85,14 @@ export function extractTmuxPaneId(tmuxTarget) {
   return m ? m[1] : null;
 }
 
-const MODAL_OR_PROMPT_RE = /enter to select|do you want to proceed|allow once|question \d+\/\d+/i;
+const MODAL_OR_PROMPT_RE =
+  /enter to select|do you want to (?:proceed|create|edit|run|delete|overwrite|allow|continue)|allow once|question \d+\/\d+/i;
 const GENERATING_RE =
   /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking\.\.\.|thought for \d|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
 const BUSY_OR_MODAL_RE = new RegExp(`${MODAL_OR_PROMPT_RE.source}|${GENERATING_RE.source}`, "i");
 const DIVIDER_RE = /^[─━-]{10,}$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
-const NON_EMPTY_PROMPT_RE = /^[❯>›]\s*\S/;
+const NON_EMPTY_PROMPT_RE = /^[│┃|]?\s*[❯>›]\s*\S/;
 
 /**
  * Determine whether a non-idle pane is actively generating (safe to Escape-interrupt)
@@ -104,9 +105,10 @@ export function isPaneSafeToInterrupt(capturedText) {
   const tailJoined = tail.join("\n");
   if (MODAL_OR_PROMPT_RE.test(tailJoined)) return false;
   if (!GENERATING_RE.test(tailJoined)) return false;
-  // Never interrupt if the user has typed text into the input box
-  for (let i = tail.length - 1; i >= 1; i--) {
-    if (DIVIDER_RE.test(tail[i - 1]) && NON_EMPTY_PROMPT_RE.test(tail[i])) {
+  // Never interrupt if the user has typed text into a framed, boxed, or plain input prompt
+  const nonEmptyTail = tail.filter((l) => l.trim().length > 0).slice(-6);
+  for (const line of nonEmptyTail) {
+    if (NON_EMPTY_PROMPT_RE.test(line.trim())) {
       return false;
     }
   }
