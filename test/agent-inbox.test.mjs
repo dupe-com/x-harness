@@ -4,6 +4,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -29,7 +30,9 @@ import { submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
 import {
   assertPermissionCeiling,
   createInboxSession,
+  lowerPermissionMode,
   normalizePermissionMode,
+  recordHarnessPermissionMode,
   resolveRequestMessages,
 } from "../src/core.mjs";
 import {
@@ -2578,6 +2581,152 @@ try {
   assert.equal(callSendJson.to, "agy-chat-coord");
   const checkCliMsg = await agy1.callTool("inbox_check");
   assert.equal(checkCliMsg.data.messages.some((m) => m.body === "Via CLI fallback"), true);
+
+  // 16i. Harness-reported permission_mode is recorded on the agents row (Claude hook payload)
+  assert.equal(lowerPermissionMode(null, "auto"), "auto");
+  assert.equal(lowerPermissionMode("full", "plan"), "plan");
+  assert.equal(lowerPermissionMode("ask", null), "ask");
+  assert.equal(lowerPermissionMode(null, null), null);
+  const agyModeLaunch = buildLaunchPlan({ harness: "agy", mode: "accept-edits", tmuxSession: null });
+  assert.equal(agyModeLaunch.env.X_HARNESS_PERMISSION_MODE, "auto");
+  const agyPlanLaunch = buildLaunchPlan({ harness: "agy", mode: "plan", tmuxSession: null });
+  assert.equal(agyPlanLaunch.env.X_HARNESS_PERMISSION_MODE, "plan");
+  const agyNoModeLaunch = buildLaunchPlan({ harness: "agy", tmuxSession: null });
+  assert.equal(agyNoModeLaunch.env.X_HARNESS_PERMISSION_MODE, undefined);
+
+  const permHookDb = await openDatabase(DB_PATH);
+  const permHookDirs = [];
+  try {
+    const mkClaudeSess = (label, opts = {}) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), `xh-perm-${label}-`)));
+      permHookDirs.push(dir);
+      const name = `claude-perm-${label}`;
+      const sess = createInboxSession(permHookDb, {
+        harness: "claude",
+        cwd: dir,
+        branch: null,
+        tmuxTarget: null,
+        autoRegister: false,
+        ...opts,
+      });
+      sess.registerSelf(name, null);
+      return { sess, dir, name };
+    };
+    const rowMode = (name) =>
+      permHookDb.get("SELECT permission_mode FROM agents WHERE name = ?", name)?.permission_mode ?? null;
+    const claudeHook = (dir, event, mode, extraArgs = []) =>
+      runHookCmd(["--harness", "claude", "--event", event, "--no-handoff", ...extraArgs], {
+        session_id: "test-session",
+        cwd: dir,
+        hook_event_name: event,
+        ...(mode !== undefined ? { permission_mode: mode } : {}),
+      });
+
+    // Each real Claude Code mode maps to the canonical ceiling
+    const claudeModeCases = [
+      ["default", "ask"],
+      ["acceptEdits", "auto"],
+      ["plan", "plan"],
+      ["auto", "auto"],
+      ["bypassPermissions", "full"],
+    ];
+    for (const [claudeMode, expected] of claudeModeCases) {
+      const s = mkClaudeSess(`map-${claudeMode.toLowerCase()}`);
+      assert.equal(rowMode(s.name), null);
+      const res = await claudeHook(s.dir, "UserPromptSubmit", claudeMode);
+      assert.equal(res.code, 0);
+      assert.equal(rowMode(s.name), expected, `Claude mode ${claudeMode} should record ${expected}`);
+      assert.equal(s.sess.permissionMode, expected);
+    }
+
+    // Stop payloads carry permission_mode too
+    const stopSess = mkClaudeSess("stop");
+    await claudeHook(stopSess.dir, "Stop", "plan");
+    assert.equal(rowMode(stopSess.name), "plan");
+
+    // SessionStart has no permission_mode; a missing or unknown mode stays NULL (never invented)
+    const nullSess = mkClaudeSess("null");
+    await claudeHook(nullSess.dir, "SessionStart", undefined);
+    assert.equal(rowMode(nullSess.name), null);
+    await claudeHook(nullSess.dir, "UserPromptSubmit", undefined);
+    assert.equal(rowMode(nullSess.name), null);
+    await claudeHook(nullSess.dir, "UserPromptSubmit", "dontAsk");
+    assert.equal(rowMode(nullSess.name), null);
+    assert.equal(nullSess.sess.permissionMode, null);
+
+    // --name never records a mode (only a session matched by process ancestry does)
+    const namedSess = mkClaudeSess("named");
+    await claudeHook(namedSess.dir, "UserPromptSubmit", "plan", ["--name", namedSess.name]);
+    assert.equal(rowMode(namedSess.name), null);
+
+    // The hook lowers a recorded ceiling but never raises it
+    const lowerSess = mkClaudeSess("lower");
+    await claudeHook(lowerSess.dir, "UserPromptSubmit", "default");
+    assert.equal(rowMode(lowerSess.name), "ask");
+    await claudeHook(lowerSess.dir, "UserPromptSubmit", "bypassPermissions");
+    assert.equal(rowMode(lowerSess.name), "ask");
+    await claudeHook(lowerSess.dir, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(lowerSess.name), "plan");
+    await claudeHook(lowerSess.dir, "Stop", "acceptEdits");
+    assert.equal(rowMode(lowerSess.name), "plan");
+
+    // The owning session adopts the hook-recorded ceiling: re-register keeps it and cannot raise it
+    const staleSess = mkClaudeSess("stale");
+    await claudeHook(staleSess.dir, "UserPromptSubmit", "plan");
+    staleSess.sess.registerSelf(staleSess.name, "re-register after hook");
+    assert.equal(rowMode(staleSess.name), "plan");
+    assert.equal(staleSess.sess.whoami().permission_mode, "plan");
+    assert.throws(
+      () => staleSess.sess.registerSelf(staleSess.name, "raise", { permissionMode: "ask" }),
+      /Permission escalation denied/
+    );
+    assert.throws(
+      () => staleSess.sess.registerSelf(staleSess.name, "clear", { permissionMode: "default" }),
+      /Permission escalation denied/
+    );
+    staleSess.sess.registerSelf("claude-perm-stale-renamed", "rename keeps ceiling");
+    assert.equal(rowMode("claude-perm-stale-renamed"), "plan");
+    // The adopted ceiling also gates wakes from this session
+    const fullTarget = mkClaudeSess("fulltarget");
+    await claudeHook(fullTarget.dir, "UserPromptSubmit", "bypassPermissions");
+    await assert.rejects(
+      () =>
+        staleSess.sess.sendMessage({
+          to: fullTarget.name,
+          body: "wake a broader session",
+          deliverMode: "wake_idle",
+        }),
+      /Permission escalation denied/
+    );
+
+    // An env/launcher ceiling is kept when the hook reports a broader mode; explicit args still win downward
+    const envSess = mkClaudeSess("env", { permissionMode: "auto" });
+    assert.equal(rowMode(envSess.name), "auto");
+    await claudeHook(envSess.dir, "UserPromptSubmit", "bypassPermissions");
+    assert.equal(rowMode(envSess.name), "auto");
+    envSess.sess.registerSelf(envSess.name, "explicit lower", { permissionMode: "plan" });
+    assert.equal(rowMode(envSess.name), "plan");
+    await claudeHook(envSess.dir, "UserPromptSubmit", "acceptEdits");
+    assert.equal(rowMode(envSess.name), "plan");
+
+    // Direct API: harness mismatch, unknown mode and missing row are no-ops
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", harness: "agy", mode: "plan" }).reason,
+      "harness_mismatch"
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", harness: "claude", mode: "bogus" }).reason,
+      "unknown_mode"
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "no-such-agent", harness: "claude", mode: "plan" }).reason,
+      "no_row"
+    );
+    assert.equal(rowMode("claude-perm-null"), null);
+  } finally {
+    permHookDb.close();
+    for (const d of permHookDirs) rmSync(d, { recursive: true, force: true });
+  }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {

@@ -58,6 +58,52 @@ export function normalizePermissionMode(mode) {
 }
 
 /**
+ * Return the more restrictive of two permission ceilings. A null side means
+ * "nothing recorded", so the other side wins.
+ */
+export function lowerPermissionMode(a, b) {
+  const x = normalizePermissionMode(a);
+  const y = normalizePermissionMode(b);
+  if (x === null) return y;
+  if (y === null) return x;
+  return PERMISSION_RANK[y] < PERMISSION_RANK[x] ? y : x;
+}
+
+function safeNormalizePermissionMode(mode) {
+  try {
+    return normalizePermissionMode(mode);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Record a permission ceiling reported by the harness itself (for example the
+ * `permission_mode` field Claude Code puts in hook payloads) on an existing
+ * agents row. Fills a NULL ceiling or lowers an existing one; never raises it.
+ * `mode` must already be canonical (plan/ask/auto/full).
+ */
+export function recordHarnessPermissionMode(db, { name, harness, mode }) {
+  const next = safeNormalizePermissionMode(mode);
+  if (!next || !name) return { updated: false, reason: "unknown_mode" };
+  return db.transaction(() => {
+    const row = db.get("SELECT harness, permission_mode FROM agents WHERE name = ?", name);
+    if (!row) return { updated: false, reason: "no_row" };
+    if (harness && row.harness !== harness) return { updated: false, reason: "harness_mismatch" };
+    const current = safeNormalizePermissionMode(row.permission_mode);
+    if (current !== null && PERMISSION_RANK[next] >= PERMISSION_RANK[current]) {
+      return {
+        updated: false,
+        permission_mode: current,
+        reason: next === current ? "unchanged" : "would_raise",
+      };
+    }
+    db.run("UPDATE agents SET permission_mode = ? WHERE name = ?", next, name);
+    return { updated: true, permission_mode: next, previous: current };
+  });
+}
+
+/**
  * Enforce a monotonic permission ceiling: a narrower-privilege session may never
  * delegate to or nudge a strictly broader-privilege session/target.
  */
@@ -211,6 +257,21 @@ export function createInboxSession(db, opts = {}) {
   );
   const sessionStartedAt = Date.now();
 
+  // The ceiling can be lowered on this session's row by another process (the
+  // harness hook records the mode the harness reports). Adopt it, only downward.
+  function syncPermissionFromDb() {
+    try {
+      const row = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
+      myPermissionMode = lowerPermissionMode(
+        myPermissionMode,
+        safeNormalizePermissionMode(row?.permission_mode)
+      );
+    } catch {
+      // Non-fatal: keep the in-memory ceiling
+    }
+    return myPermissionMode;
+  }
+
   function upsertWorkstreamOwner(wsName, ownerName) {
     if (!wsName) return;
     const now = Date.now();
@@ -251,6 +312,7 @@ export function createInboxSession(db, opts = {}) {
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
     const nextStateNote = meta.stateNote !== undefined ? meta.stateNote : myStateNote;
+    syncPermissionFromDb();
     let nextPermissionMode = myPermissionMode;
     if (meta.permissionMode !== undefined) {
       const requested = normalizePermissionMode(meta.permissionMode);
@@ -281,6 +343,11 @@ export function createInboxSession(db, opts = {}) {
         db.run("DELETE FROM agents WHERE id = ?", existing.id);
       }
 
+      const ownRow = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
+      nextPermissionMode = lowerPermissionMode(
+        nextPermissionMode,
+        safeNormalizePermissionMode(ownRow?.permission_mode)
+      );
       db.run("DELETE FROM agents WHERE id = ?", sessionId);
       db.run(
         `INSERT INTO agents (
@@ -560,7 +627,7 @@ export function createInboxSession(db, opts = {}) {
             cleanTo
           );
 
-    if (cleanDeliverMode !== "passive" && recipientRow && myPermissionMode) {
+    if (cleanDeliverMode !== "passive" && recipientRow && syncPermissionFromDb()) {
       assertPermissionCeiling(
         myPermissionMode,
         recipientRow.permission_mode,
@@ -821,6 +888,7 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function whoami() {
+    syncPermissionFromDb();
     return {
       name: myName,
       harness,
@@ -864,7 +932,7 @@ export function createInboxSession(db, opts = {}) {
       return cwd;
     },
     get permissionMode() {
-      return myPermissionMode;
+      return syncPermissionFromDb();
     },
     whoami,
     registerSelf,

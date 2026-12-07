@@ -17,7 +17,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createInboxSession, sleep } from "./core.mjs";
+import { createInboxSession, recordHarnessPermissionMode, sleep } from "./core.mjs";
 import {
   appendBoardEvent,
   getWorkstreamStatus,
@@ -47,7 +47,13 @@ import {
   tomorrowNine,
 } from "./triage.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
-import { buildLaunchPlan, ensureWorktree, executeLaunch, shellQuote } from "./launcher.mjs";
+import {
+  buildLaunchPlan,
+  ensureWorktree,
+  executeLaunch,
+  normalizeCanonicalCeiling,
+  shellQuote,
+} from "./launcher.mjs";
 import { emitOsc7501 } from "./osc7501.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
@@ -719,8 +725,9 @@ export async function runHook(argv) {
       const session = createInboxSession(db, { autoRegister: false });
 
       let handles;
-      if (typeof flags.name === "string" && flags.name.trim()) {
-        handles = [flags.name.trim()];
+      const explicitName = typeof flags.name === "string" && flags.name.trim();
+      if (explicitName) {
+        handles = [explicitName];
       } else {
         const online = session.listAgents(false);
         const candidates = online.filter((a) => {
@@ -729,6 +736,19 @@ export async function runHook(argv) {
           return normalizePath(a.cwd) === targetCwd;
         });
         handles = resolveHookHandles(candidates);
+      }
+
+      // Claude Code reports the live permission mode on UserPromptSubmit/Stop (not SessionStart).
+      // Record it only for a session matched by process ancestry, never via --name, and only downward.
+      if (harness === "claude" && !explicitName && handles.length === 1) {
+        const harnessMode = normalizeCanonicalCeiling(payload.permission_mode);
+        if (harnessMode) {
+          try {
+            recordHarnessPermissionMode(db, { name: handles[0], harness: "claude", mode: harnessMode });
+          } catch {
+            // Fail-open
+          }
+        }
       }
 
       const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
