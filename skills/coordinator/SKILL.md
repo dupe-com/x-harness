@@ -79,10 +79,10 @@ Route jobs using this canonical table:
 | **Hardest Architecture / Long Autonomous** | `claude` + Fable 5.2 | Opus 5.5; optional **additive** `agy` `gemini-4-neon-high --mode plan` critique |
 | **Planning** | `claude` + Opus 5.5 | Sonnet 5.5 |
 | **Clear-Spec Building** | `claude` + Sonnet 5.5 | `agy` `gemini-4-hydrogen-high` / Codex `gpt-6.2-sol` |
-| **Open-Ended Coding & Debugging** | `claude` + Opus 5.5 **or** `agy` `gemini-4-neon-high` | Co-primaries (tied quality; Neon ~½ cost / separate quota) |
+| **Open-Ended Coding & Debugging** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high` (strong, ~½ cost, separate quota; verify parity on your repo before treating as equal) |
 | **UI & User-Facing Copy** | `claude` + Opus 5.5 / Fable 5.2 | Keeps taste work on top Claude models (`agy` only for automated visual verification if needed) |
 | **Code Review** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high --mode plan` as an **additive** 2nd pass on high-stakes PRs (never replaces or vetoes Opus) |
-| **Security Audits** | `claude` + Opus 5.5 + `agy` `gemini-4-neon-high` | Pair with Neon for attack-surface audits (avoids Opus 4.8 attack-routing downgrade) |
+| **Security Audits** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high` as an **add-only** 2nd pass (adds findings, never vetoes; especially useful on attack-surface audits to avoid Opus 4.8 attack-routing) |
 | **Large Docs & Logs (1M ctx)** | `claude` + Sonnet 5.5 | `agy` `gemini-4-hydrogen-high` / Haiku 5.5 |
 
 Review & audit rules:
