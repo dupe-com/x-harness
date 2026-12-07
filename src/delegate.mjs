@@ -580,6 +580,8 @@ export async function startDelegation(
       const failedRow = db.get("SELECT * FROM delegations WHERE id = ?", taskId);
       return {
         ...formatDelegationRow(failedRow, { includeOutput: true }),
+        work_state: "timed_out",
+        next: "Delegated task timed out and was stopped. Retry with a higher timeout_seconds or run asynchronously via MCP.",
         deduplicated: false,
         timed_out: true,
       };

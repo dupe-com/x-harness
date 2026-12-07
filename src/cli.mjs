@@ -1933,6 +1933,11 @@ export async function runCall(argv) {
         ? flags.harness
         : process.env.X_HARNESS_HARNESS || "cli";
     const role = typeof flags.role === "string" ? flags.role : undefined;
+    if (flags.mode !== undefined) {
+      console.error(
+        "[x-harness] Warning: --mode is a launch-only flag and is ignored by `x-harness call`. Use --permission-mode for session ceiling or pass mode inside the JSON args."
+      );
+    }
     const cliPermissionMode =
       typeof flags["permission-mode"] === "string" ? flags["permission-mode"] : undefined;
     const cwd = typeof flags.cwd === "string" ? resolve(flags.cwd) : process.cwd();
@@ -1961,6 +1966,9 @@ export async function runCall(argv) {
     });
     const result = await dispatch(toolName, parsedArgs);
     console.log(JSON.stringify(result, null, 2));
+    if (toolName === "inbox_delegate" && result?.timed_out) {
+      process.exit(1);
+    }
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);

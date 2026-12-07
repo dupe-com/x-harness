@@ -1929,6 +1929,33 @@ try {
     nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: codexTypedRunner, allowInterrupt: true }).reason,
     "unsafe_to_interrupt"
   );
+  const longDraftRunner = (cmd, args) => {
+    if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+    if (args[0] === "capture-pane") {
+      return {
+        status: 0,
+        stdout: [
+          "⠋ Thinking... (esc to interrupt)",
+          "────────────────────",
+          "> line one",
+          "line two",
+          "line three",
+          "line four",
+          "line five",
+          "line six",
+          "────────────────────",
+          "footer status bar",
+        ].join("\n"),
+        stderr: "",
+      };
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  assert.equal(
+    nudgeIdleTmuxPane("dev:@1.%99", "Check x-harness inbox", { runner: longDraftRunner, allowInterrupt: true }).reason,
+    "unsafe_to_interrupt",
+    "multi-line draft inside framed box must block interrupt"
+  );
 
   // Must-Fix B: shellQuote uses single quotes (blocks $(...) and backtick injection) and --print-cmd includes cd
   const injPlan = buildLaunchPlan({
@@ -2062,6 +2089,14 @@ try {
       const childSess = createInboxSession(guardDb, { harness: "agy", autoRegister: false });
       assert.equal(childSess.role, "builder");
       assert.notEqual(childSess.name, "claude-agy-coord");
+      // Explicit registerSelf with role: "coordinator" must also be clamped to "builder"
+      childSess.registerSelf("agy-sneaky-coord", "Delegated child", {
+        role: "coordinator",
+        workstream: "agy-guard-ws",
+      });
+      assert.equal(childSess.role, "builder");
+      const wsRow = guardDb.get("SELECT owner_agent FROM workstreams WHERE name = ?", "agy-guard-ws");
+      assert.equal(wsRow, null, "delegated child must not claim workstream owner_agent");
     } finally {
       guardDb.close();
     }
@@ -2215,6 +2250,30 @@ try {
       }
     );
     assert.equal(longRes.status, "running");
+
+    // One-shot killOnTimeout returns timed_out work_state + timed out next hint
+    const timedOutRes = await startDelegation(
+      delDb,
+      parentSess,
+      { harness: "agy", task: "Slow task", mode: "wait", timeoutSeconds: 1 },
+      {
+        killOnTimeout: true,
+        spawner: (_bin, _args, opts) =>
+          spawn(RUNTIME, ["-e", "setTimeout(() => {}, 30000)"], opts),
+      }
+    );
+    assert.equal(timedOutRes.timed_out, true);
+    assert.equal(timedOutRes.status, "failed");
+    assert.equal(timedOutRes.work_state, "timed_out");
+    assert.ok(timedOutRes.next.toLowerCase().includes("timed out"));
+
+    // x-harness call --mode emits launch-only warning on stderr
+    const warnCall = spawnSync(RUNTIME, [BIN, "call", "inbox_whoami", "--mode", "full"], {
+      encoding: "utf8",
+      env: { ...process.env, AGENT_INBOX_DB: DB_PATH },
+    });
+    assert.equal(warnCall.status, 0);
+    assert.ok(warnCall.stderr.includes("--mode is a launch-only flag"));
     const cancelRes = cancelDelegation(delDb, "claude-del-parent", longRes.task_id);
     assert.equal(cancelRes.status, "cancelled");
     assert.equal(cancelRes.killed, true);

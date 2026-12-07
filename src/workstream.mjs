@@ -105,7 +105,13 @@ export function isPaneSafeToInterrupt(capturedText) {
   const tailJoined = tail.join("\n");
   if (MODAL_OR_PROMPT_RE.test(tailJoined)) return false;
   if (!GENERATING_RE.test(tailJoined)) return false;
-  // Never interrupt if the user has typed text into a framed, boxed, or plain input prompt
+  // Never interrupt if the user has typed text into a framed input box anywhere in the 18-line tail
+  for (let i = tail.length - 1; i >= 1; i--) {
+    if (DIVIDER_RE.test(tail[i - 1]) && NON_EMPTY_PROMPT_RE.test(tail[i])) {
+      return false;
+    }
+  }
+  // Also catch boxed `│ > text │` and dividerless `› text` prompts near the bottom
   const nonEmptyTail = tail.filter((l) => l.trim().length > 0).slice(-6);
   for (const line of nonEmptyTail) {
     if (NON_EMPTY_PROMPT_RE.test(line.trim())) {

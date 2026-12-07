@@ -216,8 +216,11 @@ export function createInboxSession(db, opts = {}) {
     if (!clean || clean === "*") {
       throw new Error("Invalid agent name. Use letters, digits, '.', '_', or '-' (not '*').");
     }
-    const nextRole =
+    let nextRole =
       meta.role !== undefined ? (VALID_ROLES.has(meta.role) ? meta.role : myRole) : myRole;
+    if (process.env.X_HARNESS_DELEGATE_TASK_ID && (nextRole === "coordinator" || nextRole === "orchestrator")) {
+      nextRole = "builder";
+    }
     const nextWorkstream =
       meta.workstream !== undefined
         ? meta.workstream
