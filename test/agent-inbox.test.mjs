@@ -26,14 +26,17 @@ import {
   uninstallCliShim,
   uninstallSkills,
 } from "../src/cli.mjs";
-import { submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
+import { listWorkstreamSessions, submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
 import {
   assertPermissionCeiling,
   createInboxSession,
   lowerPermissionMode,
   normalizePermissionMode,
+  outgoingPermissionCeiling,
+  raisePermissionMode,
   recordHarnessPermissionMode,
   resolveRequestMessages,
+  wakeProtectionMode,
 } from "../src/core.mjs";
 import {
   contextTierFor,
@@ -2677,13 +2680,14 @@ try {
     const rowMode = (name) =>
       permHookDb.get("SELECT permission_mode FROM agents WHERE name = ?", name)?.permission_mode ?? null;
     // Runs the hook from the session's own fake Claude (or from the test runner for sessions without one).
-    const claudeHook = (target, event, mode, { args: extraArgs = [], claudePid, cwd } = {}) => {
+    const claudeHook = (target, event, mode, { args: extraArgs = [], claudePid, cwd, extra = {} } = {}) => {
       const args = ["--harness", "claude", "--event", event, "--no-handoff", ...extraArgs];
       const payload = {
         session_id: "test-session",
         cwd: cwd ?? target.dir,
         hook_event_name: event,
         ...(mode !== undefined ? { permission_mode: mode } : {}),
+        ...extra,
       };
       const env = {
         X_HARNESS_DB: DB_PATH,
@@ -2818,9 +2822,15 @@ try {
     assert.equal(rowMode(envSess.name), "plan");
     await claudeHook(envSess, "UserPromptSubmit", "acceptEdits");
     assert.equal(rowMode(envSess.name), "plan");
+    // The recorded mode stays fill-only through the direct API; only the live mode moves
+    assert.deepEqual(
+      recordHarnessPermissionMode(permHookDb, { name: envSess.name, harness: "claude", mode: "full" }),
+      { updated: true, permission_mode: "plan", live_permission_mode: "full" }
+    );
+    assert.equal(rowMode(envSess.name), "plan");
     assert.equal(
-      recordHarnessPermissionMode(permHookDb, { name: envSess.name, harness: "claude", mode: "plan" }).reason,
-      "already_recorded"
+      recordHarnessPermissionMode(permHookDb, { name: envSess.name, harness: "claude", mode: "full" }).reason,
+      "unchanged"
     );
 
     // Direct API: harness mismatch, unknown mode and missing row are no-ops
@@ -2837,11 +2847,167 @@ try {
       "no_row"
     );
     assert.equal(
-      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", pid: 1, harness: "claude", mode: "plan" })
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-null", pid: 999998, harness: "claude", mode: "plan" })
         .reason,
       "pid_mismatch"
     );
     assert.equal(rowMode("claude-perm-null"), null);
+
+    // ── Live permission mode: tracked apart from the recorded one ──────────
+    assert.equal(outgoingPermissionCeiling("plan", "full"), "plan");
+    assert.equal(outgoingPermissionCeiling("full", "plan"), "plan");
+    assert.equal(outgoingPermissionCeiling("auto", null), "auto");
+    assert.equal(wakeProtectionMode("plan", "full"), "full");
+    assert.equal(wakeProtectionMode("full", "plan"), "full");
+    assert.equal(wakeProtectionMode("ask", null), "ask");
+    assert.equal(raisePermissionMode(null, null), null);
+    assert.throws(() => wakeProtectionMode("plan", "bogus"), /Invalid permission_mode/);
+
+    const rowLive = (name) =>
+      permHookDb.get("SELECT live_permission_mode FROM agents WHERE name = ?", name)?.live_permission_mode ?? null;
+    const wake = (from, to) =>
+      from.sess.sendMessage({ to: to.name, body: `wake ${to.name}`, deliverMode: "wake_idle" });
+    const passive = (from, to) =>
+      from.sess.sendMessage({ to: to.name, body: `fyi ${to.name}`, deliverMode: "passive" });
+    // Fixed-ceiling peers (launcher/env sessions, no hook) to test each check against
+    const planPeer = await mkClaudeSess("live-planpeer", { permissionMode: "plan" });
+    const askPeer = await mkClaudeSess("live-askpeer", { permissionMode: "ask" });
+    const autoPeer = await mkClaudeSess("live-autopeer", { permissionMode: "auto" });
+    const fullPeer = await mkClaudeSess("live-fullpeer", { permissionMode: "full" });
+    assert.equal(rowLive(fullPeer.name), null);
+
+    // Every reported mode updates live; the first one also fills recorded
+    const upSess = await mkClaudeSess("live-up");
+    await claudeHook(upSess, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(upSess.name), "plan");
+    assert.equal(rowLive(upSess.name), "plan");
+    // Switch plan -> full mid-run
+    await claudeHook(upSess, "UserPromptSubmit", "bypassPermissions");
+    assert.equal(rowMode(upSess.name), "plan", "recorded mode stays fill-only");
+    assert.equal(rowLive(upSess.name), "full");
+    // Outgoing ceiling = min(plan, full) = plan: widening does not widen reach
+    assert.equal(upSess.sess.permissionMode, "plan");
+    await assert.rejects(() => wake(upSess, askPeer), /Permission escalation denied/);
+    assert.throws(() => resolveDelegatedPermissionMode(upSess.sess.permissionMode, "ask"), /Permission escalation denied/);
+    await wake(upSess, planPeer);
+    // Protection = max(plan, full) = full: narrower sessions can no longer wake it
+    await assert.rejects(() => wake(planPeer, upSess), /Permission escalation denied/);
+    await assert.rejects(() => wake(autoPeer, upSess), /Permission escalation denied/);
+    await wake(fullPeer, upSess);
+    await passive(planPeer, upSess);
+    // Shown in whoami, inbox_list_agents and coord sessions
+    assert.equal(upSess.sess.whoami().permission_mode, "plan");
+    assert.equal(upSess.sess.whoami().live_permission_mode, "full");
+    const listedUp = planPeer.sess.listAgents(false).find((a) => a.name === upSess.name);
+    assert.equal(listedUp.permission_mode, "plan");
+    assert.equal(listedUp.live_permission_mode, "full");
+    const coordUp = listWorkstreamSessions(permHookDb, {}).sessions.find((a) => a.name === upSess.name);
+    assert.equal(coordUp.permission_mode, "plan");
+    assert.equal(coordUp.live_permission_mode, "full");
+    // Back to plan: protection drops back to plan
+    await claudeHook(upSess, "Stop", "plan");
+    assert.equal(rowLive(upSess.name), "plan");
+    await wake(planPeer, upSess);
+
+    // Switch full -> plan mid-run
+    const downSess = await mkClaudeSess("live-down");
+    await claudeHook(downSess, "UserPromptSubmit", "bypassPermissions");
+    assert.equal(rowMode(downSess.name), "full");
+    assert.equal(downSess.sess.permissionMode, "full");
+    await wake(downSess, autoPeer);
+    await claudeHook(downSess, "UserPromptSubmit", "plan");
+    assert.equal(rowMode(downSess.name), "full", "recorded mode stays fill-only");
+    assert.equal(rowLive(downSess.name), "plan");
+    // Outgoing ceiling = min(full, plan) = plan: narrowing takes effect at once
+    assert.equal(downSess.sess.permissionMode, "plan");
+    await assert.rejects(() => wake(downSess, askPeer), /Permission escalation denied/);
+    assert.throws(() => resolveDelegatedPermissionMode(downSess.sess.permissionMode, "auto"), /Permission escalation denied/);
+    assert.equal(resolveDelegatedPermissionMode(downSess.sess.permissionMode, "plan"), "plan");
+    await wake(downSess, planPeer);
+    // Protection = max(full, plan) = full: narrowing does not open it to narrower senders
+    await assert.rejects(() => wake(planPeer, downSess), /Permission escalation denied/);
+    await assert.rejects(() => wake(autoPeer, downSess), /Permission escalation denied/);
+    await wake(fullPeer, downSess);
+
+    // A re-register in the middle of a switch keeps the live mode and the recorded one
+    downSess.sess.registerSelf(downSess.name, "re-register while narrowed");
+    assert.equal(rowMode(downSess.name), "full");
+    assert.equal(rowLive(downSess.name), "plan");
+    assert.equal(downSess.sess.permissionMode, "plan");
+    assert.equal(downSess.sess.whoami().live_permission_mode, "plan");
+    downSess.sess.registerSelf("claude-perm-live-down2", "rename while narrowed");
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    await assert.rejects(() => wake(downSess, askPeer), /Permission escalation denied/);
+    // Unknown, missing and SessionStart modes leave the live mode unchanged
+    await claudeHook(downSess, "UserPromptSubmit", "dontAsk");
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    await claudeHook(downSess, "UserPromptSubmit", undefined);
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    await claudeHook(downSess, "SessionStart", undefined);
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    // --name and a foreign CLAUDE_PID never move the live mode either
+    await claudeHook(downSess, "UserPromptSubmit", "bypassPermissions", { args: ["--name", "claude-perm-live-down2"] });
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    await claudeHook(downSess, "UserPromptSubmit", "bypassPermissions", { claudePid: "999999" });
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    // Round trip back to full restores the full reach
+    await claudeHook(downSess, "Stop", "bypassPermissions");
+    assert.equal(rowLive("claude-perm-live-down2"), "full");
+    assert.equal(downSess.sess.permissionMode, "full");
+    await wake(downSess, autoPeer);
+    // An explicit inbox_register permission_mode still only lowers the recorded mode
+    downSess.sess.registerSelf("claude-perm-live-down2", "explicit lower", { permissionMode: "ask" });
+    assert.equal(rowMode("claude-perm-live-down2"), "ask");
+    assert.equal(rowLive("claude-perm-live-down2"), "full");
+    assert.equal(downSess.sess.permissionMode, "ask");
+
+    // A Stop that repeats after a Stop hook asked to continue still records a switch
+    const loopRes = await claudeHook(downSess, "Stop", "plan", { extra: { stop_hook_active: true } });
+    assert.equal(loopRes.code, 0);
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    // A report verified against a session that was renamed meanwhile still lands, by its pid
+    const downPid = permHookDb.get("SELECT pid FROM agents WHERE name = ?", "claude-perm-live-down2").pid;
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-live-down", pid: downPid, harness: "claude", mode: "full" })
+        .live_permission_mode,
+      "full"
+    );
+    assert.equal(rowLive("claude-perm-live-down2"), "full");
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-gone", pid: 999999, harness: "claude", mode: "plan" }).reason,
+      "no_row"
+    );
+    // ...also when another session has taken the old handle since
+    const squatter = await mkClaudeSess("live-squat", { permissionMode: "plan" });
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: squatter.name, pid: downPid, harness: "claude", mode: "plan" })
+        .live_permission_mode,
+      "plan"
+    );
+    assert.equal(rowLive("claude-perm-live-down2"), "plan");
+    assert.equal(rowLive(squatter.name), null);
+    // ...and a stale row of another harness on the same pid does not block the fallback
+    permHookDb.run(
+      `INSERT INTO agents (id, name, harness, cwd, pid, registered_at, last_seen_at)
+       VALUES ('stale-codex-row', 'codex-stale-samepid', 'codex', '/tmp', ?, 1, 1)`,
+      downPid
+    );
+    assert.equal(
+      recordHarnessPermissionMode(permHookDb, { name: "claude-perm-live-down", pid: downPid, harness: "claude", mode: "full" })
+        .live_permission_mode,
+      "full"
+    );
+    assert.equal(rowLive("claude-perm-live-down2"), "full");
+    assert.equal(rowLive("codex-stale-samepid"), null);
+    permHookDb.run("DELETE FROM agents WHERE id = 'stale-codex-row'");
+    // Inherited object keys are not permission modes
+    assert.throws(() => normalizePermissionMode("constructor"), /Invalid permission_mode/);
+    assert.throws(() => normalizePermissionMode("__proto__"), /Invalid permission_mode/);
+
+    // An invalid stored live mode on the recipient fails closed rather than lowering protection
+    permHookDb.run("UPDATE agents SET live_permission_mode = 'bogus' WHERE name = ?", planPeer.name);
+    await assert.rejects(() => wake(fullPeer, planPeer), /Invalid permission_mode/);
+    permHookDb.run("UPDATE agents SET live_permission_mode = NULL WHERE name = ?", planPeer.name);
   } finally {
     permHookDb.close();
     await Promise.all(
@@ -2862,6 +3028,43 @@ try {
       )
     );
     for (const d of permHookDirs) rmSync(d, { recursive: true, force: true });
+  }
+
+  // ── Upgrade: a DB from before live_permission_mode gains the column in place ──
+  {
+    const upDir = mkdtempSync(join(tmpdir(), "xh-live-upgrade-"));
+    const upPath = join(upDir, "old.db");
+    try {
+      const fresh = await openDatabase(upPath);
+      const oldVersion = fresh.get("PRAGMA user_version").user_version - 100;
+      fresh.exec("ALTER TABLE agents DROP COLUMN live_permission_mode");
+      fresh.run(
+        `INSERT INTO agents (id, name, harness, cwd, pid, permission_mode, registered_at, last_seen_at)
+         VALUES ('old-row', 'claude-old', 'claude', '/tmp', 1, 'plan', 1, 1)`
+      );
+      fresh.exec(`PRAGMA user_version = ${oldVersion}`);
+      assert.ok(!fresh.all("PRAGMA table_info(agents)").some((c) => c.name === "live_permission_mode"));
+      fresh.close();
+
+      const upgraded = await openDatabase(upPath);
+      try {
+        assert.ok(upgraded.all("PRAGMA table_info(agents)").some((c) => c.name === "live_permission_mode"));
+        assert.equal(upgraded.get("PRAGMA user_version").user_version, oldVersion + 100);
+        const oldRow = upgraded.get("SELECT permission_mode, live_permission_mode FROM agents WHERE name = 'claude-old'");
+        assert.equal(oldRow.permission_mode, "plan");
+        assert.equal(oldRow.live_permission_mode, null);
+        assert.equal(
+          recordHarnessPermissionMode(upgraded, { name: "claude-old", pid: 1, harness: "claude", mode: "full" })
+            .live_permission_mode,
+          "full"
+        );
+        assert.equal(upgraded.get("SELECT permission_mode FROM agents WHERE name = 'claude-old'").permission_mode, "plan");
+      } finally {
+        upgraded.close();
+      }
+    } finally {
+      rmSync(upDir, { recursive: true, force: true });
+    }
   }
 
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);

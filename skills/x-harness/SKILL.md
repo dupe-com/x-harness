@@ -32,12 +32,16 @@ and canonical `~/.agents/` skills, memory, and handoffs.
   - Optional `permission_mode` (`plan` < `ask` < `auto` < `full`) enforces a monotonic
     ceiling in SQLite so narrower-privilege sessions cannot nudge or delegate to
     broader-privilege targets.
+  - Claude Code sessions also get `live_permission_mode`, the mode Claude last reported
+    (updated on each prompt and stop). A session can wake or delegate only up to the
+    narrower of `permission_mode` and `live_permission_mode`, and is protected from
+    being woken by anything narrower than the broader of the two.
   - Registering as `coordinator` or `orchestrator` automatically unlocks `coord_*` /
     `orch_*` tools (solo/builder sessions start with a compact core toolset; call
     `xharness_tool_search(query)` anytime to load optional tools on demand).
-- `inbox_whoami()` — handle, role, permission_mode, workstream, branch, state, unread count.
+- `inbox_whoami()` — handle, role, permission_mode, live_permission_mode, workstream, branch, state, unread count.
 - `inbox_list_agents(workstream?)` — all live sessions across harnesses with
-  role, permission_mode, workstream emoji, state, PR URL, and thread-derived `waiting` state
+  role, permission_mode, live_permission_mode, workstream emoji, state, PR URL, and thread-derived `waiting` state
   (`you owe a reply`, `waiting on them`, `nudge?`).
 
 ### 2. Message peers (hands-free request/reply)

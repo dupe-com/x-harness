@@ -51,7 +51,7 @@ export function normalizePermissionMode(mode) {
   if (mode === undefined || mode === null || mode === "") return null;
   const s = String(mode).trim().toLowerCase();
   if (s === "default" || s === "none") return null;
-  if (s in PERMISSION_RANK) return s;
+  if (Object.hasOwn(PERMISSION_RANK, s)) return s;
   throw new Error(
     `Invalid permission_mode "${mode}". Expected one of: ${PERMISSION_MODES.join(", ")}.`
   );
@@ -78,33 +78,98 @@ function safeNormalizePermissionMode(mode) {
 }
 
 /**
- * Record a permission ceiling reported by the harness itself (for example the
+ * Return the broader of two permission ceilings. A null side means "nothing
+ * recorded", so the other side wins.
+ */
+export function raisePermissionMode(a, b) {
+  const x = normalizePermissionMode(a);
+  const y = normalizePermissionMode(b);
+  if (x === null) return y;
+  if (y === null) return x;
+  return PERMISSION_RANK[y] > PERMISSION_RANK[x] ? y : x;
+}
+
+/**
+ * A session has two modes: `permission_mode`, recorded when it was first seen
+ * (fill-only), and `live_permission_mode`, the mode its harness reported most
+ * recently. What the session may wake or delegate to is capped by the narrower
+ * of the two; its protection against being woken uses the broader of the two.
+ * So a mid-run switch can only narrow what a session reaches and only widen
+ * what protects it. A null live mode leaves the recorded mode in charge.
+ */
+export function outgoingPermissionCeiling(recorded, live) {
+  return lowerPermissionMode(recorded, live);
+}
+
+export function wakeProtectionMode(recorded, live) {
+  return raisePermissionMode(recorded, live);
+}
+
+/**
+ * Record a permission mode reported by the harness itself (for example the
  * `permission_mode` field Claude Code puts in hook payloads) on an existing
- * agents row. Fill-only: it records the mode at registration when nothing is
- * recorded yet and never changes a recorded value. The one column is both the
- * session's outgoing ceiling and its protection against being woken, so lowering
- * it would weaken the second and raising it would weaken the first.
- * `mode` must already be canonical (plan/ask/auto/full).
+ * agents row, matched by name and checked by row id and pid.
+ * - `permission_mode` (recorded) is fill-only: set when NULL, never changed.
+ * - `live_permission_mode` is set to the reported mode every time it differs.
+ * `mode` must already be canonical (plan/ask/auto/full); anything else changes nothing.
  */
 export function recordHarnessPermissionMode(db, { name, pid, harness, mode }) {
   const next = safeNormalizePermissionMode(mode);
   if (!next || !name) return { updated: false, reason: "unknown_mode" };
-  // Read-only fast path: most hook calls find the mode already recorded and need no write lock.
-  const peek = db.get("SELECT permission_mode FROM agents WHERE name = ?", name);
-  if (peek && peek.permission_mode !== null && peek.permission_mode !== undefined) {
-    return { updated: false, permission_mode: safeNormalizePermissionMode(peek.permission_mode), reason: "already_recorded" };
+  const hasValue = (v) => v !== null && v !== undefined;
+  // Read-only fast path: most hook calls find nothing to change and need no write lock.
+  // Find the row by name; if the session was renamed after the caller matched it,
+  // fall back to its pid (the caller already verified it owns that pid).
+  const findRow = () => {
+    const cols = "id, pid, harness, permission_mode, live_permission_mode";
+    const byName = db.get(`SELECT ${cols} FROM agents WHERE name = ?`, name);
+    if (byName && (pid === undefined || byName.pid === pid)) return byName;
+    if (pid !== undefined) {
+      const byPid = harness
+        ? db.all(`SELECT ${cols} FROM agents WHERE pid = ? AND harness = ?`, pid, harness)
+        : db.all(`SELECT ${cols} FROM agents WHERE pid = ?`, pid);
+      if (byPid.length === 1) return byPid[0];
+    }
+    return byName;
+  };
+  const peek = findRow();
+  if (!peek) return { updated: false, reason: "no_row" };
+  if (
+    (pid === undefined || peek.pid === pid) &&
+    (!harness || peek.harness === harness) &&
+    hasValue(peek.permission_mode) &&
+    peek.live_permission_mode === next
+  ) {
+    return {
+      updated: false,
+      permission_mode: safeNormalizePermissionMode(peek.permission_mode),
+      live_permission_mode: next,
+      reason: "unchanged",
+    };
   }
   return db.transaction(() => {
-    const row = db.get("SELECT id, pid, harness, permission_mode FROM agents WHERE name = ?", name);
+    const row = findRow();
     if (!row) return { updated: false, reason: "no_row" };
     if (pid !== undefined && row.pid !== pid) return { updated: false, reason: "pid_mismatch" };
     if (harness && row.harness !== harness) return { updated: false, reason: "harness_mismatch" };
-    const current = safeNormalizePermissionMode(row.permission_mode);
-    if (row.permission_mode !== null && row.permission_mode !== undefined) {
-      return { updated: false, permission_mode: current, reason: "already_recorded" };
+    const fillRecorded = !hasValue(row.permission_mode);
+    if (!fillRecorded && row.live_permission_mode === next) {
+      return {
+        updated: false,
+        permission_mode: safeNormalizePermissionMode(row.permission_mode),
+        live_permission_mode: next,
+        reason: "unchanged",
+      };
     }
-    db.run("UPDATE agents SET permission_mode = ? WHERE id = ? AND permission_mode IS NULL", next, row.id);
-    return { updated: true, permission_mode: next };
+    if (fillRecorded) {
+      db.run("UPDATE agents SET permission_mode = ? WHERE id = ? AND permission_mode IS NULL", next, row.id);
+    }
+    db.run("UPDATE agents SET live_permission_mode = ? WHERE id = ?", next, row.id);
+    return {
+      updated: true,
+      permission_mode: fillRecorded ? next : safeNormalizePermissionMode(row.permission_mode),
+      live_permission_mode: next,
+    };
   });
 }
 
@@ -260,18 +325,26 @@ export function createInboxSession(db, opts = {}) {
   let myPermissionMode = normalizePermissionMode(
     opts.permissionMode !== undefined ? opts.permissionMode : process.env.X_HARNESS_PERMISSION_MODE
   );
+  // The mode the harness reported most recently (hook-written). Kept apart from
+  // myPermissionMode, which is the recorded ceiling and is written back by registerSelf.
+  let myLivePermissionMode = null;
   const sessionStartedAt = Date.now();
 
-  // The ceiling can be lowered on this session's row by another process (the
-  // harness hook records the mode the harness reports). Adopt it, only downward.
+  // Another process (the harness hook) can lower the recorded ceiling on this session's
+  // row and sets its live mode. Adopt the recorded one only downward; take live as is.
+  // Returns the outgoing ceiling: the narrower of recorded and live.
   // `strict` (used before wake/delegation ceiling checks) fails closed when the row cannot be read.
-  function syncPermissionFromDb({ strict = false } = {}) {
+  function syncPermissionFromDb({ strict = false, ownRow } = {}) {
     try {
-      const row = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
+      const row =
+        ownRow !== undefined
+          ? ownRow
+          : db.get("SELECT permission_mode, live_permission_mode FROM agents WHERE id = ?", sessionId);
       myPermissionMode = lowerPermissionMode(
         myPermissionMode,
         safeNormalizePermissionMode(row?.permission_mode)
       );
+      myLivePermissionMode = safeNormalizePermissionMode(row?.live_permission_mode);
     } catch (err) {
       if (strict) {
         throw new Error(
@@ -279,7 +352,7 @@ export function createInboxSession(db, opts = {}) {
         );
       }
     }
-    return myPermissionMode;
+    return outgoingPermissionCeiling(myPermissionMode, myLivePermissionMode);
   }
 
   function upsertWorkstreamOwner(wsName, ownerName) {
@@ -342,6 +415,7 @@ export function createInboxSession(db, opts = {}) {
     };
     syncPermissionFromDb();
     let nextPermissionMode = resolvePermission(myPermissionMode);
+    let nextLivePermissionMode = myLivePermissionMode;
 
     const now = Date.now();
     const prevName = myName;
@@ -357,18 +431,23 @@ export function createInboxSession(db, opts = {}) {
         db.run("DELETE FROM agents WHERE id = ?", existing.id);
       }
 
-      const ownRow = db.get("SELECT permission_mode FROM agents WHERE id = ?", sessionId);
+      const ownRow = db.get(
+        "SELECT permission_mode, live_permission_mode FROM agents WHERE id = ?",
+        sessionId
+      );
       nextPermissionMode = resolvePermission(
         lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(ownRow?.permission_mode))
       );
+      // Re-registering rewrites the row; keep the live mode the hook last reported.
+      nextLivePermissionMode = ownRow ? ownRow.live_permission_mode ?? null : myLivePermissionMode;
       db.run("DELETE FROM agents WHERE id = ?", sessionId);
       db.run(
         `INSERT INTO agents (
            id, name, harness, cwd, branch, pid, summary,
            role, workstream, worktree_root, state, state_note, pr_url, tmux_target,
-           permission_mode, registered_at, last_seen_at
+           permission_mode, live_permission_mode, registered_at, last_seen_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         sessionId,
         clean,
         harness,
@@ -384,6 +463,7 @@ export function createInboxSession(db, opts = {}) {
         nextPrUrl,
         tmuxTarget,
         nextPermissionMode,
+        nextLivePermissionMode,
         sessionStartedAt,
         now
       );
@@ -401,6 +481,7 @@ export function createInboxSession(db, opts = {}) {
     myState = nextState;
     myStateNote = nextStateNote;
     myPermissionMode = nextPermissionMode;
+    myLivePermissionMode = safeNormalizePermissionMode(nextLivePermissionMode);
     return { name: myName, previous_name: prevName };
   }
 
@@ -636,16 +717,37 @@ export function createInboxSession(db, opts = {}) {
       cleanTo === "*"
         ? null
         : db.get(
-            "SELECT name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode FROM agents WHERE name = ?",
+            "SELECT id, name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode FROM agents WHERE name = ?",
             cleanTo
           );
 
-    if (cleanDeliverMode !== "passive" && recipientRow && syncPermissionFromDb({ strict: true })) {
-      assertPermissionCeiling(
-        myPermissionMode,
-        recipientRow.permission_mode,
-        `waking "${cleanTo}" (${cleanDeliverMode})`
-      );
+    if (cleanDeliverMode !== "passive" && recipientRow) {
+      // Read both sides' modes in one statement so the check compares one snapshot.
+      // Match the recipient by row id, so the check is on the session whose pane gets woken.
+      let pair = [];
+      try {
+        pair = db.all(
+          "SELECT id, permission_mode, live_permission_mode FROM agents WHERE id IN (?, ?)",
+          sessionId,
+          recipientRow.id
+        );
+      } catch (err) {
+        throw new Error(
+          `Permission check failed: could not read this session's permission_mode (${err?.message || err}).`
+        );
+      }
+      const ownRow = pair.find((r) => r.id === sessionId) ?? null;
+      const target = pair.find((r) => r.id === recipientRow.id) ?? recipientRow;
+      const outgoing = syncPermissionFromDb({ strict: true, ownRow });
+      if (outgoing) {
+        // The recipient is protected by the broader of its recorded and live modes.
+        // An invalid stored value throws here rather than lowering the protection.
+        assertPermissionCeiling(
+          outgoing,
+          wakeProtectionMode(target.permission_mode, target.live_permission_mode),
+          `waking "${cleanTo}" (${cleanDeliverMode})`
+        );
+      }
     }
 
     const now = Date.now();
@@ -889,6 +991,7 @@ export function createInboxSession(db, opts = {}) {
           pr_url: r.pr_url || null,
           tmux_target: r.tmux_target || null,
           permission_mode: r.permission_mode || null,
+          live_permission_mode: r.live_permission_mode || null,
           unread_count: countUnread(r.name),
           last_seen_iso: new Date(r.last_seen_at).toISOString(),
         };
@@ -907,6 +1010,7 @@ export function createInboxSession(db, opts = {}) {
       harness,
       role: myRole,
       permission_mode: myPermissionMode,
+      live_permission_mode: myLivePermissionMode,
       workstream: myWorkstream,
       workstream_emoji: myWorkstream ? workstreamEmoji(myWorkstream) : null,
       cwd,
