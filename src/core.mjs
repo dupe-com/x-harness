@@ -175,21 +175,12 @@ export function createInboxSession(db, opts = {}) {
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
   const isDelegatedChild = Boolean(process.env.X_HARNESS_DELEGATE_TASK_ID);
-  const rawEnvName =
+  const envName =
     opts.name !== undefined
       ? sanitizeSegment(opts.name, MAX_HANDLE_LEN - 4)
       : !isDelegatedChild && process.env.X_HARNESS_NAME
         ? sanitizeSegment(process.env.X_HARNESS_NAME, MAX_HANDLE_LEN - 4)
         : "";
-  const inheritedEnvNameLiveElsewhere =
-    opts.name === undefined &&
-    !isDelegatedChild &&
-    Boolean(rawEnvName) &&
-    (() => {
-      const existing = db.get("SELECT id, pid FROM agents WHERE name = ?", rawEnvName);
-      return Boolean(existing && existing.id !== sessionId && isPidAlive(existing.pid));
-    })();
-  const envName = inheritedEnvNameLiveElsewhere ? "" : rawEnvName;
   // Reserve 4 chars so collision suffixes like `-2`, `-99` are never truncated off
   const baseDefault =
     envName || sanitizeSegment(`${harnessSlug}-${defaultSlug}`, MAX_HANDLE_LEN - 4) || "session";
@@ -197,21 +188,15 @@ export function createInboxSession(db, opts = {}) {
   let myName = baseDefault;
   let mySummary = null;
   const envRole = process.env.X_HARNESS_ROLE ? String(process.env.X_HARNESS_ROLE).trim().toLowerCase() : null;
-  const inheritedPrivilegedRoleBlocked =
-    !opts.role &&
-    (envRole === "coordinator" || envRole === "orchestrator") &&
-    inheritedEnvNameLiveElsewhere;
   let myRole =
     opts.role && VALID_ROLES.has(opts.role)
       ? opts.role
-      : envRole && VALID_ROLES.has(envRole) && !inheritedPrivilegedRoleBlocked
+      : envRole && VALID_ROLES.has(envRole)
         ? envRole
         : inferRole(cwd);
   // A delegated child must never inherit coordinator/orchestrator role and hijack workstream ownership
   if (isDelegatedChild && (myRole === "coordinator" || myRole === "orchestrator")) {
     myRole = "builder";
-  } else if (inheritedPrivilegedRoleBlocked && (myRole === "coordinator" || myRole === "orchestrator")) {
-    myRole = "solo";
   }
   const envWs = process.env.X_HARNESS_WORKSTREAM
     ? sanitizeSegment(process.env.X_HARNESS_WORKSTREAM, 32) || null
