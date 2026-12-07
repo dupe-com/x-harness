@@ -2237,7 +2237,28 @@ try {
       assert.equal(childSess.role, "builder");
       const wsRow = guardDb.get("SELECT owner_agent FROM workstreams WHERE name = ?", "agy-guard-ws");
       assert.equal(wsRow, null, "delegated child must not claim workstream owner_agent");
+
+      // Follow-up 2: non-delegated child shell inheriting X_HARNESS_ROLE=coordinator + live X_HARNESS_NAME
+      delete process.env.X_HARNESS_DELEGATE_TASK_ID;
+      const liveCoord = createInboxSession(guardDb, {
+        harness: "claude",
+        role: "coordinator",
+        workstream: "inh-ws",
+        name: "claude-inh-coord",
+      });
+      assert.equal(liveCoord.role, "coordinator");
+      assert.equal(liveCoord.name, "claude-inh-coord");
+      process.env.X_HARNESS_ROLE = "coordinator";
+      process.env.X_HARNESS_NAME = "claude-inh-coord";
+      process.env.X_HARNESS_WORKSTREAM = "inh-ws";
+      const subshellSess = createInboxSession(guardDb, { harness: "claude" });
+      assert.equal(subshellSess.role, "solo", "inherited coordinator role must be refused when name is live");
+      assert.notEqual(subshellSess.name, "claude-inh-coord");
+      assert.notEqual(subshellSess.name, "claude-inh-coord-2");
+      const inhWs = guardDb.get("SELECT owner_agent FROM workstreams WHERE name = ?", "inh-ws");
+      assert.equal(inhWs?.owner_agent, "claude-inh-coord", "live coordinator must remain owner_agent");
     } finally {
+      delete process.env.X_HARNESS_WORKSTREAM;
       guardDb.close();
     }
   } finally {
