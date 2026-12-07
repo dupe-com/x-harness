@@ -1808,7 +1808,14 @@ export async function runLaunch(argv) {
           : undefined,
     cwd: launchCwd,
     prompt: typeof flags.prompt === "string" ? flags.prompt : undefined,
-    tmuxSession: typeof flags["tmux-session"] === "string" ? flags["tmux-session"] : undefined,
+    model: typeof flags.model === "string" ? flags.model : undefined,
+    effort: typeof flags.effort === "string" ? flags.effort : undefined,
+    mode: typeof flags.mode === "string" ? flags.mode : undefined,
+    tmuxSession: flags["no-tmux"]
+      ? null
+      : typeof flags["tmux-session"] === "string"
+        ? flags["tmux-session"]
+        : undefined,
   });
 
   const result = executeLaunch(plan, {

@@ -1062,6 +1062,13 @@ try {
       "builder",
       "--workstream",
       "frag",
+      "--model",
+      "gemini-4-neon-high",
+      "--effort",
+      "high",
+      "--mode",
+      "plan",
+      "--no-tmux",
       "--dry-run",
       "--json",
     ]);
@@ -1070,6 +1077,36 @@ try {
     assert.equal(cliLaunchData.dry_run, true);
     assert.equal(cliLaunchData.plan.harness, "agy");
     assert.equal(cliLaunchData.plan.workstream, "frag");
+    assert.equal(cliLaunchData.plan.model, "gemini-4-neon-high");
+    assert.equal(cliLaunchData.plan.effort, "high");
+    assert.equal(cliLaunchData.plan.mode, "plan");
+    assert.equal(cliLaunchData.plan.tmux_session, null);
+    assert.ok(cliLaunchData.plan.args.includes("--model"));
+    assert.ok(cliLaunchData.plan.args.includes("gemini-4-neon-high"));
+    assert.ok(cliLaunchData.plan.args.includes("--effort"));
+    assert.ok(cliLaunchData.plan.args.includes("--mode"));
+    assert.ok(cliLaunchData.plan.args.includes("plan"));
+    assert.ok(cliLaunchData.plan.args.includes("-i"), "agy should pass interactive prompt via -i");
+
+    const claudeLaunchPlan = buildLaunchPlan({
+      harness: "claude",
+      role: "builder",
+      workstream: "frag",
+      model: "opus",
+      effort: "high",
+      mode: "acceptEdits",
+      prompt: "Implement feature",
+      tmuxSession: "dev",
+    });
+    assert.deepEqual(claudeLaunchPlan.args, [
+      "--model",
+      "opus",
+      "--effort",
+      "high",
+      "--permission-mode",
+      "acceptEdits",
+      "Implement feature",
+    ]);
 
     // 15. PR feedback router: diffing, builder/coordinator routing, board_events & dedup
     const prDbPath = join(mirrorDir, "pr-watch-test.db");

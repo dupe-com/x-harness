@@ -45,7 +45,8 @@ x-harness triage answer <ws> <id> yes               # Instant coordinator wakeup
 x-harness orch check --json                         # 0 LLM tokens when should_wake=false
 x-harness orch digest [--mark-looked]
 
-# Cross-harness launcher (tmux or direct) & PR feedback router
+# Cross-harness launcher (auto-detects current tmux session, or pass --tmux-session / --no-tmux) & PR feedback router
+x-harness launch --harness agy --model gemini-4-neon-high --role builder --workstream chat --prompt "Review PR #42"
 x-harness launch --harness codex --role builder --workstream chat --tmux-session dev
 x-harness pr-watch --once                           # Route new CI/review/conflict events via gh
 ```

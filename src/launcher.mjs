@@ -47,39 +47,86 @@ export function buildStarterPrompt({ name, role, workstream, customPrompt }) {
 }
 
 /**
+ * Detect the caller's active tmux session name when running inside tmux.
+ */
+export function detectCurrentTmuxSession(runner = spawnSync) {
+  if (!process.env.TMUX) return null;
+  try {
+    const res = runner("tmux", ["display-message", "-p", "#{session_name}"], {
+      encoding: "utf8",
+      timeout: 800,
+    });
+    if (res.status === 0 && res.stdout && res.stdout.trim()) {
+      return res.stdout.trim();
+    }
+  } catch {
+    // tmux unavailable
+  }
+  return null;
+}
+
+/**
  * Resolve the harness binary and CLI arguments for launching an interactive session.
  */
-export function buildHarnessCommand({ harness, prompt, extraArgs = [] }) {
+export function buildHarnessCommand({ harness, prompt, model, effort, mode, extraArgs = [] }) {
   const h = String(harness || "claude").toLowerCase();
   if (!VALID_HARNESSES.includes(h)) {
     throw new Error(`Unsupported harness "${harness}". Expected one of: ${VALID_HARNESSES.join(", ")}.`);
   }
 
+  const m = model ? String(model).trim() : "";
+  const eff = effort ? String(effort).trim() : "";
+  const md = mode ? String(mode).trim() : "";
+
   switch (h) {
     case "claude":
       return {
         binary: process.env.X_HARNESS_CLAUDE_BIN || "claude",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...(eff ? ["--effort", eff] : []),
+          ...(md ? ["--permission-mode", md] : []),
+          ...extraArgs,
+          ...(prompt ? [prompt] : []),
+        ],
       };
     case "agy":
       return {
         binary: process.env.X_HARNESS_AGY_BIN || "agy",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...(eff ? ["--effort", eff] : []),
+          ...(md ? ["--mode", md] : []),
+          ...extraArgs,
+          ...(prompt ? ["-i", prompt] : []),
+        ],
       };
     case "codex":
       return {
         binary: process.env.X_HARNESS_CODEX_BIN || "codex",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...extraArgs,
+          ...(prompt ? [prompt] : []),
+        ],
       };
     case "opencode":
       return {
         binary: process.env.X_HARNESS_OPENCODE_BIN || "opencode",
-        args: [...extraArgs, ...(prompt ? ["--prompt", prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...extraArgs,
+          ...(prompt ? ["--prompt", prompt] : []),
+        ],
       };
     case "cursor":
       return {
         binary: process.env.X_HARNESS_CURSOR_BIN || "cursor-agent",
-        args: [...extraArgs, ...(prompt ? [prompt] : [])],
+        args: [
+          ...(m ? ["--model", m] : []),
+          ...extraArgs,
+          ...(prompt ? [prompt] : []),
+        ],
       };
     default:
       throw new Error(`Unsupported harness "${harness}".`);
@@ -142,7 +189,11 @@ export function buildLaunchPlan({
   workstream,
   cwd = process.cwd(),
   prompt,
+  model,
+  effort,
+  mode,
   tmuxSession,
+  detectTmux = true,
   extraArgs = [],
 } = {}) {
   const absCwd = resolve(cwd);
@@ -166,9 +217,16 @@ export function buildLaunchPlan({
     customPrompt: prompt,
   });
 
+  const resolvedModel = model ? String(model).trim() || null : null;
+  const resolvedEffort = effort ? String(effort).trim() || null : null;
+  const resolvedMode = mode ? String(mode).trim() || null : null;
+
   const cmd = buildHarnessCommand({
     harness,
     prompt: starterPrompt,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    mode: resolvedMode,
     extraArgs,
   });
 
@@ -191,7 +249,12 @@ export function buildLaunchPlan({
     workstream: resolvedWs,
   });
 
-  const targetSession = tmuxSession || process.env.X_HARNESS_TMUX_SESSION || process.env.INBOX_SESSION || null;
+  const targetSession =
+    tmuxSession !== undefined
+      ? tmuxSession || null
+      : process.env.X_HARNESS_TMUX_SESSION ||
+        process.env.INBOX_SESSION ||
+        (detectTmux ? detectCurrentTmuxSession() : null);
   const tmuxArgs = targetSession
     ? ["new-window", "-t", targetSession, "-n", windowTitle, "-c", absCwd, shellCommand]
     : null;
@@ -201,6 +264,9 @@ export function buildLaunchPlan({
     harness,
     role: resolvedRole,
     workstream: resolvedWs,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    mode: resolvedMode,
     emoji: resolvedWs ? workstreamEmoji(resolvedWs) : null,
     cwd: absCwd,
     window_title: windowTitle,
