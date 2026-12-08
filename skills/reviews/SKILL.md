@@ -45,7 +45,7 @@ Argument forms (`/reviews <arg>` or no arg):
 Ask for the same fields in every form. `reviews` is what makes the draft check below decidable —
 `isDraft` alone can't tell you whether anyone has reviewed yet.
 
-Resolve `OWNER/REPO` from `gh repo view --json owner,name`. Prefer `gh-axi` when available.
+Resolve `OWNER/REPO` from `gh repo view --json owner,name`. If `gh-axi` is installed (`command -v gh-axi`), you may use it in place of `gh`. Otherwise use `gh`.
 
 **Stop and ask — do not dispatch — if:**
 

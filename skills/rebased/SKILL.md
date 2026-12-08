@@ -63,7 +63,7 @@ git status --porcelain=v1
 git diff --name-only --diff-filter=U
 ```
 
-**b. Understand the current rebase step.** This is critical — the conflict is between *their* commit (the one being replayed, marked `<<<<<<< HEAD` in working-tree convention during rebase is actually the *upstream* / `main` side; `>>>>>>> commit-sha` is the *branch* side being replayed). Get context:
+**b. Understand the current rebase step.** During a rebase the sides are swapped from what the names suggest. `<<<<<<< HEAD` ("ours") is the upstream side, `main` plus any commits already replayed. `>>>>>>> <commit-sha>` ("theirs") is the branch commit being replayed now. Get context:
 
 ```bash
 git log --oneline -1 REBASE_HEAD       # the commit being applied

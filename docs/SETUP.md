@@ -87,7 +87,23 @@ so skipping them could not be promised. `init` warns about any other value and i
 a bundled skill (an older copy, or one you wrote), `init` moves it to
 `~/.agents/skill-backups/<harness>/<name>-<time>` before linking, and prints where it went. Folders
 x-harness copied itself (when a symlink couldn't be made) carry a `.x-harness-copy` marker and are
-replaced without a backup. `uninstall` does not move backups back; it prints where they are.
+replaced without a backup.
+
+**The shared folder `~/.agents/skills/<name>`** needs more care. agy and Codex users often keep
+their own skills there under common names such as `ship`, and other tools add files to x-harness's
+folders (for example a `handoff` hook script). So x-harness keeps a list of the files it wrote in a
+`.x-harness-shared` file in each folder, and only ever replaces or removes files on that list:
+
+- If the list is there, `init` refreshes those files and removes any the bundle no longer ships.
+  Other files stay.
+- If there is no list and a bundled file would overwrite different content, `init` first copies
+  the whole folder to `~/.agents/skill-backups/agents/<name>-<time>`. It copies rather than moves,
+  so scripts in the folder keep working. Expect this once for skills whose text changed since an
+  install made before the list existed. Nothing is lost.
+- `uninstall` removes the listed files, and the folder only if nothing else is left in it.
+
+`uninstall` also removes x-harness's links and its marked copies in harness folders. It does not
+move backups back; it prints where they are.
 
 **agy and `~/.gemini/config/skills.json`.** If that file also points agy at `~/.claude/skills`,
 a same-name skill there won over the one in `~/.agents/skills` in a live probe on 2026-12-08

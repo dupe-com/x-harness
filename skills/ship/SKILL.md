@@ -18,7 +18,8 @@ harnesses (agy, Codex, OpenCode, Cursor).
 ```bash
 git status --porcelain=v1 -b
 git rev-parse --abbrev-ref HEAD
-base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD || echo origin/main)
+base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD)   # e.g. origin/main
+[ -n "$base" ] || { git rev-parse --verify --quiet origin/main >/dev/null && base=origin/main || base=origin/master; }
 gh pr view --json number,url,state,isDraft 2>/dev/null   # is there a PR for this branch already?
 ```
 
