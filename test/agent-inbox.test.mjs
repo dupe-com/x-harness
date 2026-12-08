@@ -767,9 +767,123 @@ try {
     assert.equal(existsSync(join(skipHome, ".claude", "skills", "everywhere")), false);
     assert.equal(existsSync(join(skipHome, ".agents", "skills", "not-claude")), false);
     assert.equal(readFileSync(join(notClaudeLink, "SKILL.md"), "utf8"), "user's own not-claude");
+
+    // The shared folder ~/.agents/skills/<name>. A user's own version is copied to a backup before
+    // init overwrites the bundled files, and files x-harness didn't write are never removed.
+    rmSync(join(skipHome, ".agents", "skill-backups"), { recursive: true, force: true });
+    const sharedEverywhere = join(skipHome, ".agents", "skills", "everywhere");
+    const sharedBackupsDir = join(skipHome, ".agents", "skill-backups", "agents");
+    rmSync(sharedEverywhere, { recursive: true, force: true });
+    mkdirSync(sharedEverywhere, { recursive: true });
+    writeFileSync(join(sharedEverywhere, "SKILL.md"), "an agy user's own everywhere");
+    writeFileSync(join(sharedEverywhere, "notes.md"), "user notes");
+    const r5 = installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.ok(r5.some((x) => x.skill === "everywhere" && x.mode === "canonical" && x.backedUp));
+    const sharedBackups = readdirSync(sharedBackupsDir);
+    assert.equal(sharedBackups.length, 1);
+    assert.equal(readFileSync(join(sharedBackupsDir, sharedBackups[0], "SKILL.md"), "utf8"), "an agy user's own everywhere");
+    assert.equal(readFileSync(join(sharedEverywhere, "SKILL.md"), "utf8"), readFileSync(join(skipRoot, "everywhere", "SKILL.md"), "utf8"));
+    assert.equal(readFileSync(join(sharedEverywhere, "notes.md"), "utf8"), "user notes");
+    assert.match(readFileSync(join(sharedEverywhere, ".x-harness-shared"), "utf8"), /^SKILL\.md$/m);
+
+    // With the manifest in place: no new backup, a file the bundle dropped goes, others stay.
+    mkdirSync(join(sharedEverywhere, "refs"), { recursive: true });
+    writeFileSync(join(sharedEverywhere, "refs", "old.md"), "no longer bundled");
+    writeFileSync(join(sharedEverywhere, ".x-harness-shared"), "SKILL.md\nrefs/old.md\n");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(existsSync(join(sharedEverywhere, "refs")), false);
+    assert.equal(readFileSync(join(sharedEverywhere, "notes.md"), "utf8"), "user notes");
+    assert.equal(readdirSync(sharedBackupsDir).length, 1);
+
+    // Uninstall removes only the manifest's files, so a folder with other files is kept.
+    const rKept = uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.ok(rKept.some((x) => x.skill === "everywhere" && x.kind === "kept"));
+    assert.equal(existsSync(join(sharedEverywhere, "SKILL.md")), false);
+    assert.equal(existsSync(join(sharedEverywhere, ".x-harness-shared")), false);
+    assert.equal(readFileSync(join(sharedEverywhere, "notes.md"), "utf8"), "user notes");
+
+    // Another tool's files in an unmarked folder with the bundled SKILL.md (the handoff skill and
+    // its hook script): no backup, and the script survives two inits and an uninstall.
+    rmSync(join(skipHome, ".agents", "skill-backups"), { recursive: true, force: true });
+    cpSync(join(skipRoot, "everywhere", "SKILL.md"), join(sharedEverywhere, "SKILL.md"));
+    rmSync(join(sharedEverywhere, "notes.md"));
+    writeFileSync(join(sharedEverywhere, "pickup.sh"), "#!/bin/sh\n");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(existsSync(join(skipHome, ".agents", "skill-backups")), false);
+    assert.equal(readFileSync(join(sharedEverywhere, "pickup.sh"), "utf8"), "#!/bin/sh\n");
+    uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(sharedEverywhere, "pickup.sh"), "utf8"), "#!/bin/sh\n");
+
+    // Uninstall without a manifest leaves the folder alone, even a file that matches the bundle.
+    writeFileSync(join(sharedEverywhere, "SKILL.md"), "user's own again");
+    uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(sharedEverywhere, "SKILL.md"), "utf8"), "user's own again");
+    cpSync(join(skipRoot, "everywhere", "SKILL.md"), join(sharedEverywhere, "SKILL.md"));
+    const rUnmarked = uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.ok(rUnmarked.some((x) => x.skill === "everywhere" && x.kind === "kept"));
+    assert.ok(existsSync(join(sharedEverywhere, "SKILL.md")));
+    rmSync(sharedEverywhere, { recursive: true, force: true });
+
+    // A managed folder the user swapped for a symlink: init doesn't write through it and uninstall
+    // doesn't delete through it, so the files it points at are untouched.
+    mkdirSync(join(skipRoot, "everywhere", "refs"), { recursive: true });
+    writeFileSync(join(skipRoot, "everywhere", "refs", "guide.md"), "bundled guide");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(sharedEverywhere, "refs", "guide.md"), "utf8"), "bundled guide");
+    const outside = join(skipHome, "dotfiles-refs");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "guide.md"), "user's guide");
+    rmSync(join(sharedEverywhere, "refs"), { recursive: true });
+    symlinkSync(outside, join(sharedEverywhere, "refs"));
+    uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(outside, "guide.md"), "utf8"), "user's guide");
+    writeFileSync(join(sharedEverywhere, ".x-harness-shared"), "SKILL.md\nrefs/guide.md\n");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(outside, "guide.md"), "utf8"), "user's guide");
+    assert.ok(!readFileSync(join(sharedEverywhere, ".x-harness-shared"), "utf8").includes("refs/guide.md"));
+    uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(outside, "guide.md"), "utf8"), "user's guide");
+    rmSync(sharedEverywhere, { recursive: true, force: true });
+
+    // A managed file the user replaced with a folder is kept, and the other skills still install.
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    rmSync(join(sharedEverywhere, "refs", "guide.md"));
+    mkdirSync(join(sharedEverywhere, "refs", "guide.md"));
+    writeFileSync(join(sharedEverywhere, "refs", "guide.md", "mine.md"), "mine");
+    assert.doesNotThrow(() => installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot }));
+    assert.doesNotThrow(() => uninstallSkills({ home: skipHome, skillsRoot: skipRoot }));
+    assert.equal(readFileSync(join(sharedEverywhere, "refs", "guide.md", "mine.md"), "utf8"), "mine");
+    rmSync(sharedEverywhere, { recursive: true, force: true });
+    rmSync(join(skipRoot, "everywhere", "refs"), { recursive: true, force: true });
   } finally {
     rmSync(skipHome, { recursive: true, force: true });
     rmSync(skipRoot, { recursive: true, force: true });
+  }
+
+  // 8d2. Copy fallback when a symlink can't be made: the copy is marked, and uninstall removes it.
+  const copyHome = join(tmpdir(), `x-harness-home-copy-${process.pid}`);
+  try {
+    mkdirSync(join(copyHome, ".claude"), { recursive: true });
+    const noSymlinks = () => {
+      throw new Error("EPERM: symlinks not allowed");
+    };
+    const rc = installSkills({ home: copyHome, selectedHarnesses: ["claude"], symlink: noSymlinks });
+    const copied = join(copyHome, ".claude", "skills", "x-harness");
+    assert.ok(rc.some((x) => x.skill === "x-harness" && x.harness === "claude" && x.mode === "copied"));
+    assert.equal(lstatSync(copied).isSymbolicLink(), false);
+    assert.ok(existsSync(join(copied, "SKILL.md")));
+    assert.ok(existsSync(join(copied, ".x-harness-copy")));
+    assert.equal(existsSync(join(copied, ".x-harness-shared")), false);
+    // A second install refreshes the copy without a backup.
+    installSkills({ home: copyHome, selectedHarnesses: ["claude"], symlink: noSymlinks });
+    assert.equal(existsSync(join(copyHome, ".agents", "skill-backups")), false);
+    const rmCopy = uninstallSkills({ home: copyHome });
+    assert.equal(existsSync(copied), false);
+    assert.ok(rmCopy.some((x) => x.dest === copied && x.kind === "copy"));
+    assert.equal(existsSync(join(copyHome, ".agents", "skills", "x-harness")), false);
+  } finally {
+    rmSync(copyHome, { recursive: true, force: true });
   }
 
   // 8e. Bundled skills: folder names match, descriptions stay short for agy's list budget, and the

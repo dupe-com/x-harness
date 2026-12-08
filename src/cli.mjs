@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -11,6 +12,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -1038,6 +1040,11 @@ export function listBundledSkills(skillsRoot = SKILLS_ROOT) {
 // later install knows the folder is its own and can replace it without a backup.
 const SKILL_COPY_MARKER = ".x-harness-copy";
 
+// The shared folder ~/.agents/skills/<name> gets its own marker. A user who copies that folder by
+// hand into a harness folder must not carry over a sign that x-harness may delete the copy.
+const SHARED_SKILL_MARKER = ".x-harness-shared";
+const SKILL_MARKERS = new Set([SKILL_COPY_MARKER, SHARED_SKILL_MARKER]);
+
 function isXHarnessCopy(dir) {
   return existsSync(join(dir, SKILL_COPY_MARKER));
 }
@@ -1056,6 +1063,155 @@ function backupSkillDir(home, harnessKey, dest, skillName) {
     rmSync(dest, { recursive: true, force: true });
   }
   return backup;
+}
+
+// Relative paths of the regular files under `dir`, leaving out x-harness's marker files.
+function listSkillFiles(dir, prefix = "") {
+  const out = [];
+  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+    const rel = prefix ? join(prefix, entry.name) : entry.name;
+    if (!prefix && SKILL_MARKERS.has(entry.name)) continue;
+    if (entry.isDirectory()) out.push(...listSkillFiles(dir, rel));
+    else if (entry.isFile()) out.push(rel);
+  }
+  return out;
+}
+
+// The marker in the shared folder doubles as a manifest: the files x-harness wrote there, one per
+// line. Other tools may add files to the same folder (the handoff skill's pickup.sh, which a
+// SessionStart hook runs), so x-harness only ever removes files on this list.
+function readSharedManifest(dir) {
+  try {
+    return readFileSync(join(dir, SHARED_SKILL_MARKER), "utf8")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#"));
+  } catch {
+    return null;
+  }
+}
+
+function sameFile(a, b) {
+  try {
+    return readFileSync(a).equals(readFileSync(b));
+  } catch {
+    return false;
+  }
+}
+
+// The full path of `rel` under `dir`, or null when it escapes `dir` or passes through a symlink below
+// `dir`. A user may replace a folder x-harness wrote with a link to their own files; writing or
+// deleting through that link would change files outside ~/.agents/skills.
+function skillPathInside(dir, rel) {
+  const root = resolve(dir);
+  const full = resolve(root, rel);
+  const relPath = relative(root, full);
+  if (!relPath || relPath.startsWith("..")) return null;
+  let current = root;
+  for (const part of relPath.split(/[\\/]/).slice(0, -1)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return null;
+    } catch {
+      break;
+    }
+  }
+  return full;
+}
+
+// What sits at `full` now, without following a symlink: "file", "missing" or "other".
+function entryKind(full) {
+  try {
+    return lstatSync(full).isFile() ? "file" : "other";
+  } catch {
+    return "missing";
+  }
+}
+
+// Remove the file `rel` under `dir`, then any folders it leaves empty. Paths that escape `dir` or
+// pass through a symlink, and entries that are no longer plain files, are left alone.
+function removeSkillFile(dir, rel) {
+  const full = skillPathInside(dir, rel);
+  if (!full || entryKind(full) !== "file") return;
+  rmSync(full, { force: true });
+  let parent = dirname(full);
+  while (parent !== resolve(dir)) {
+    try {
+      if (readdirSync(parent).length > 0) break;
+      rmSync(parent, { recursive: true, force: true });
+    } catch {
+      break;
+    }
+    parent = dirname(parent);
+  }
+}
+
+function copySkillDirToBackup(home, harnessKey, dir, skillName) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backup = join(home, ".agents", "skill-backups", harnessKey, `${skillName}-${stamp}`);
+  mkdirSync(dirname(backup), { recursive: true });
+  cpSync(dir, backup, { recursive: true });
+  return backup;
+}
+
+// Write the bundled skill into the shared folder ~/.agents/skills/<name>. agy and Codex users often
+// keep their own skills there under common names such as `ship`, and other tools add files to
+// x-harness's folders. So: files x-harness wrote last time (the manifest) are refreshed, and ones
+// the bundle dropped are removed; other files are left alone. When there is no manifest and a
+// bundled file would overwrite different content, the folder is first copied to
+// ~/.agents/skill-backups/agents/. It is copied, not moved, so scripts in it keep working.
+function writeSharedSkill(home, srcDir, canonicalDir, skillName) {
+  const bundled = listSkillFiles(srcDir);
+  let backedUp = null;
+  let stat = null;
+  try {
+    stat = statSync(canonicalDir);
+  } catch {
+    stat = null;
+  }
+  if (stat && !stat.isDirectory()) {
+    backedUp = backupSkillDir(home, "agents", canonicalDir, skillName);
+  } else if (stat) {
+    const manifest = readSharedManifest(canonicalDir);
+    if (manifest) {
+      for (const rel of manifest) {
+        if (!bundled.includes(rel)) removeSkillFile(canonicalDir, rel);
+      }
+    } else if (bundled.some((rel) => existsSync(join(canonicalDir, rel)) && !sameFile(join(canonicalDir, rel), join(srcDir, rel)))) {
+      backedUp = copySkillDirToBackup(home, "agents", canonicalDir, skillName);
+    }
+  }
+  mkdirSync(canonicalDir, { recursive: true });
+  const written = [];
+  for (const rel of bundled) {
+    const full = skillPathInside(canonicalDir, rel);
+    if (!full || entryKind(full) === "other") continue;
+    mkdirSync(dirname(full), { recursive: true });
+    copyFileSync(join(srcDir, rel), full);
+    written.push(rel);
+  }
+  writeFileSync(
+    join(canonicalDir, SHARED_SKILL_MARKER),
+    `# Files x-harness init wrote here; it replaces or removes only these.\n${written.join("\n")}\n`,
+  );
+  return backedUp;
+}
+
+// Uninstall from the shared folder: remove the files x-harness wrote, and the folder if nothing
+// else is left. A folder with no manifest is left alone: x-harness can't tell its files from the
+// user's, even when the bytes match. Returns true when the folder is gone.
+function removeSharedSkill(canonicalDir) {
+  const manifest = readSharedManifest(canonicalDir);
+  if (!manifest) return false;
+  for (const rel of manifest) removeSkillFile(canonicalDir, rel);
+  rmSync(join(canonicalDir, SHARED_SKILL_MARKER), { force: true });
+  try {
+    if (readdirSync(canonicalDir).length > 0) return false;
+  } catch {
+    return true;
+  }
+  rmSync(canonicalDir, { recursive: true, force: true });
+  return true;
 }
 
 function getHarnessSkillDirs(home, selectedHarnesses) {
@@ -1077,7 +1233,7 @@ function getHarnessSkillDirs(home, selectedHarnesses) {
   });
 }
 
-function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsDir, skillName, harnessKey) {
+function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsDir, skillName, harnessKey, symlink = symlinkSync) {
   mkdirSync(harnessSkillsDir, { recursive: true });
   const dest = join(harnessSkillsDir, skillName);
   let backedUp = null;
@@ -1117,10 +1273,14 @@ function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsD
       : relative(resolve(harnessSkillsDir), resolve(canonicalDir));
 
   try {
-    symlinkSync(target, dest, "dir");
+    symlink(target, dest, "dir");
     return { mode: "linked", dest, target, backedUp };
   } catch {
-    cpSync(canonicalDir, dest, { recursive: true, force: true });
+    cpSync(canonicalDir, dest, {
+      recursive: true,
+      force: true,
+      filter: (src) => !SKILL_MARKERS.has(relative(canonicalDir, src)),
+    });
     writeFileSync(join(dest, SKILL_COPY_MARKER), "Copied by x-harness init; safe to replace.\n");
     return { mode: "copied", dest, target: null, backedUp };
   }
@@ -1159,17 +1319,17 @@ function unlinkSkippedSkill(harnessSkillsDir, skillName, canonicalReal) {
   return { removedLink: null, stillVisible: dest };
 }
 
-export function installSkills({ home = homedir(), selectedHarnesses, skillsRoot = SKILLS_ROOT } = {}) {
+// `symlink` is replaceable so tests can force the copy fallback.
+export function installSkills({ home = homedir(), selectedHarnesses, skillsRoot = SKILLS_ROOT, symlink = symlinkSync } = {}) {
   const skills = listBundledSkills(skillsRoot);
   const harnessDirs = getHarnessSkillDirs(home, selectedHarnesses);
   const results = [];
 
   for (const skill of skills) {
     const canonicalDir = join(home, ".agents", "skills", skill.name);
-    mkdirSync(canonicalDir, { recursive: true });
-    cpSync(skill.srcDir, canonicalDir, { recursive: true, force: true });
+    const sharedBackup = writeSharedSkill(home, skill.srcDir, canonicalDir, skill.name);
     const canonicalReal = normalizePath(canonicalDir);
-    results.push({ skill: skill.name, mode: "canonical", dest: canonicalDir, target: null });
+    results.push({ skill: skill.name, mode: "canonical", dest: canonicalDir, target: null, backedUp: sharedBackup });
 
     for (const bad of skill.invalidSkip || []) {
       results.push({
@@ -1199,7 +1359,7 @@ export function installSkills({ home = homedir(), selectedHarnesses, skillsRoot 
         });
         continue;
       }
-      const res = linkSkillToHarnessDir(home, canonicalDir, canonicalReal, h.dir, skill.name, h.key);
+      const res = linkSkillToHarnessDir(home, canonicalDir, canonicalReal, h.dir, skill.name, h.key, symlink);
       results.push({ skill: skill.name, harness: h.key, ...res });
     }
   }
@@ -1241,12 +1401,21 @@ export function uninstallSkills({ home = homedir(), skillsRoot = SKILLS_ROOT } =
           unlinkSync(dest);
           removed.push({ skill: skill.name, dest, kind: "symlink" });
         }
+      } else if (stat.isDirectory() && isXHarnessCopy(dest)) {
+        rmSync(dest, { recursive: true, force: true });
+        removed.push({ skill: skill.name, dest, kind: "copy" });
       }
     }
 
-    if (existsSync(canonicalDir)) {
-      rmSync(canonicalDir, { recursive: true, force: true });
-      removed.push({ skill: skill.name, dest: canonicalDir, kind: "canonical" });
+    let sharedStat = null;
+    try {
+      sharedStat = statSync(canonicalDir);
+    } catch {
+      sharedStat = null;
+    }
+    if (sharedStat?.isDirectory()) {
+      const gone = removeSharedSkill(canonicalDir);
+      removed.push({ skill: skill.name, dest: canonicalDir, kind: gone ? "canonical" : "kept" });
     }
   }
   return removed;
@@ -2280,7 +2449,11 @@ export async function runUninstall(argv) {
   }
   if (!flags["keep-skill"]) {
     for (const r of uninstallSkills()) {
-      console.log(`[removed] skill ${r.kind} (${r.dest})`);
+      if (r.kind === "kept") {
+        console.log(`[kept] skill folder with files x-harness didn't write (${r.dest})`);
+      } else {
+        console.log(`[removed] skill ${r.kind} (${r.dest})`);
+      }
     }
     const skillBackups = join(homedir(), ".agents", "skill-backups");
     if (existsSync(skillBackups)) {

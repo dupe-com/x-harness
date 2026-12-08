@@ -18,12 +18,18 @@ This skill reviews code. To work through comments reviewers already left on a PR
 
 ## Step 1: pick what to review
 
+First find the base branch, which every form below uses:
+
+```bash
+base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD)   # e.g. origin/main
+[ -n "$base" ] || { git rev-parse --verify --quiet origin/main >/dev/null && base=origin/main || base=origin/master; }
+git fetch --quiet origin "${base#origin/}"
+```
+
 Arguments (`/code-review <arg>`, optional):
 
 - **No arg** → this branch's change against its base, including uncommitted work:
   ```bash
-  base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD || echo origin/main)
-  git fetch --quiet origin "${base#origin/}"
   git diff "$(git merge-base HEAD "$base")"        # committed + uncommitted, tracked files
   git status --porcelain                            # untracked files: read new ones too
   ```
@@ -32,7 +38,8 @@ Arguments (`/code-review <arg>`, optional):
   and `gh pr diff <n>`. Read the files at the PR's head: `gh pr checkout <n>` only if the working
   tree is clean and the user is fine leaving this branch; otherwise read them with
   `git show <headRefOid>:<path>` after `git fetch origin pull/<n>/head`.
-- **Branch name** → `git diff "$(git merge-base origin/<branch> "$base")" origin/<branch>`.
+- **Branch name** → `git fetch --quiet origin <branch>`, then
+  `git diff "$(git merge-base origin/<branch> "$base")" origin/<branch>`.
 - **Path(s)** → limit the review to those files within the change.
 
 Optional flags: `--max <n>` (default 10 findings), `--fix` (apply the fixes after reporting).
