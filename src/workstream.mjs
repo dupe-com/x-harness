@@ -455,8 +455,9 @@ export function whereIs(cwd, { runner, bin, gitCommonDir = null, useCache = true
   return out;
 }
 
+// Handoff file names (`<folder>.md`) depend on this: it keeps the folder-path rule.
 export function worktreeFolderOf(cwd) {
-  return whereIs(cwd).folder;
+  return fallbackFolderOf(cwd);
 }
 
 /**

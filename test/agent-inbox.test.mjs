@@ -105,6 +105,7 @@ import {
   STATUS_BUCKET_ORDER,
   whereIs,
   workstreamEmoji,
+  worktreeFolderOf,
   worktreeRootOf,
 } from "../src/workstream.mjs";
 import { migrateWorkstreamKeys } from "../src/migrate-keys.mjs";
@@ -3111,6 +3112,8 @@ try {
       runner: fakeWork({ project: "_ops", kind: "orch", role: "orch", root: "/W/_ops", folder: "work-orch", ws: "work" }),
     });
     assert.equal(opsOrch.role, "orchestrator");
+    // Handoff file names keep the path rule, whatever `work` says (a subfolder stays its own name).
+    assert.equal(worktreeFolderOf(join(realpathSync(resolve(__dirname, "..")), "src")), "src");
     assert.equal(opsOrch.key, "_ops/work");
 
     // 40b. Fallback when `work` is missing, fails, prints junk, or says "outside".
