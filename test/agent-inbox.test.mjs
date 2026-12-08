@@ -815,11 +815,47 @@ try {
     uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
     assert.equal(readFileSync(join(sharedEverywhere, "pickup.sh"), "utf8"), "#!/bin/sh\n");
 
-    // Uninstall without a manifest keeps a user's own file that differs from the bundle.
+    // Uninstall without a manifest leaves the folder alone, even a file that matches the bundle.
     writeFileSync(join(sharedEverywhere, "SKILL.md"), "user's own again");
     uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
     assert.equal(readFileSync(join(sharedEverywhere, "SKILL.md"), "utf8"), "user's own again");
+    cpSync(join(skipRoot, "everywhere", "SKILL.md"), join(sharedEverywhere, "SKILL.md"));
+    const rUnmarked = uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.ok(rUnmarked.some((x) => x.skill === "everywhere" && x.kind === "kept"));
+    assert.ok(existsSync(join(sharedEverywhere, "SKILL.md")));
     rmSync(sharedEverywhere, { recursive: true, force: true });
+
+    // A managed folder the user swapped for a symlink: init doesn't write through it and uninstall
+    // doesn't delete through it, so the files it points at are untouched.
+    mkdirSync(join(skipRoot, "everywhere", "refs"), { recursive: true });
+    writeFileSync(join(skipRoot, "everywhere", "refs", "guide.md"), "bundled guide");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(sharedEverywhere, "refs", "guide.md"), "utf8"), "bundled guide");
+    const outside = join(skipHome, "dotfiles-refs");
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "guide.md"), "user's guide");
+    rmSync(join(sharedEverywhere, "refs"), { recursive: true });
+    symlinkSync(outside, join(sharedEverywhere, "refs"));
+    uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(outside, "guide.md"), "utf8"), "user's guide");
+    writeFileSync(join(sharedEverywhere, ".x-harness-shared"), "SKILL.md\nrefs/guide.md\n");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(outside, "guide.md"), "utf8"), "user's guide");
+    assert.ok(!readFileSync(join(sharedEverywhere, ".x-harness-shared"), "utf8").includes("refs/guide.md"));
+    uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(outside, "guide.md"), "utf8"), "user's guide");
+    rmSync(sharedEverywhere, { recursive: true, force: true });
+
+    // A managed file the user replaced with a folder is kept, and the other skills still install.
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    rmSync(join(sharedEverywhere, "refs", "guide.md"));
+    mkdirSync(join(sharedEverywhere, "refs", "guide.md"));
+    writeFileSync(join(sharedEverywhere, "refs", "guide.md", "mine.md"), "mine");
+    assert.doesNotThrow(() => installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot }));
+    assert.doesNotThrow(() => uninstallSkills({ home: skipHome, skillsRoot: skipRoot }));
+    assert.equal(readFileSync(join(sharedEverywhere, "refs", "guide.md", "mine.md"), "utf8"), "mine");
+    rmSync(sharedEverywhere, { recursive: true, force: true });
+    rmSync(join(skipRoot, "everywhere", "refs"), { recursive: true, force: true });
   } finally {
     rmSync(skipHome, { recursive: true, force: true });
     rmSync(skipRoot, { recursive: true, force: true });

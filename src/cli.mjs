@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -1098,10 +1099,40 @@ function sameFile(a, b) {
   }
 }
 
-// Remove `rel` under `dir`, then any folders it leaves empty. A path that escapes `dir` is ignored.
+// The full path of `rel` under `dir`, or null when it escapes `dir` or passes through a symlink below
+// `dir`. A user may replace a folder x-harness wrote with a link to their own files; writing or
+// deleting through that link would change files outside ~/.agents/skills.
+function skillPathInside(dir, rel) {
+  const root = resolve(dir);
+  const full = resolve(root, rel);
+  const relPath = relative(root, full);
+  if (!relPath || relPath.startsWith("..")) return null;
+  let current = root;
+  for (const part of relPath.split(/[\\/]/).slice(0, -1)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return null;
+    } catch {
+      break;
+    }
+  }
+  return full;
+}
+
+// What sits at `full` now, without following a symlink: "file", "missing" or "other".
+function entryKind(full) {
+  try {
+    return lstatSync(full).isFile() ? "file" : "other";
+  } catch {
+    return "missing";
+  }
+}
+
+// Remove the file `rel` under `dir`, then any folders it leaves empty. Paths that escape `dir` or
+// pass through a symlink, and entries that are no longer plain files, are left alone.
 function removeSkillFile(dir, rel) {
-  const full = resolve(dir, rel);
-  if (relative(resolve(dir), full).startsWith("..")) return;
+  const full = skillPathInside(dir, rel);
+  if (!full || entryKind(full) !== "file") return;
   rmSync(full, { force: true });
   let parent = dirname(full);
   while (parent !== resolve(dir)) {
@@ -1151,26 +1182,29 @@ function writeSharedSkill(home, srcDir, canonicalDir, skillName) {
     }
   }
   mkdirSync(canonicalDir, { recursive: true });
-  cpSync(srcDir, canonicalDir, { recursive: true, force: true });
+  const written = [];
+  for (const rel of bundled) {
+    const full = skillPathInside(canonicalDir, rel);
+    if (!full || entryKind(full) === "other") continue;
+    mkdirSync(dirname(full), { recursive: true });
+    copyFileSync(join(srcDir, rel), full);
+    written.push(rel);
+  }
   writeFileSync(
     join(canonicalDir, SHARED_SKILL_MARKER),
-    `# Files x-harness init wrote here; it replaces or removes only these.\n${bundled.join("\n")}\n`,
+    `# Files x-harness init wrote here; it replaces or removes only these.\n${written.join("\n")}\n`,
   );
   return backedUp;
 }
 
 // Uninstall from the shared folder: remove the files x-harness wrote, and the folder if nothing
-// else is left. Returns true when the folder is gone.
-function removeSharedSkill(canonicalDir, srcDir) {
+// else is left. A folder with no manifest is left alone: x-harness can't tell its files from the
+// user's, even when the bytes match. Returns true when the folder is gone.
+function removeSharedSkill(canonicalDir) {
   const manifest = readSharedManifest(canonicalDir);
-  if (manifest) {
-    for (const rel of manifest) removeSkillFile(canonicalDir, rel);
-    rmSync(join(canonicalDir, SHARED_SKILL_MARKER), { force: true });
-  } else {
-    for (const rel of listSkillFiles(canonicalDir)) {
-      if (sameFile(join(canonicalDir, rel), join(srcDir, rel))) removeSkillFile(canonicalDir, rel);
-    }
-  }
+  if (!manifest) return false;
+  for (const rel of manifest) removeSkillFile(canonicalDir, rel);
+  rmSync(join(canonicalDir, SHARED_SKILL_MARKER), { force: true });
   try {
     if (readdirSync(canonicalDir).length > 0) return false;
   } catch {
@@ -1380,7 +1414,7 @@ export function uninstallSkills({ home = homedir(), skillsRoot = SKILLS_ROOT } =
       sharedStat = null;
     }
     if (sharedStat?.isDirectory()) {
-      const gone = removeSharedSkill(canonicalDir, skill.srcDir);
+      const gone = removeSharedSkill(canonicalDir);
       removed.push({ skill: skill.name, dest: canonicalDir, kind: gone ? "canonical" : "kept" });
     }
   }

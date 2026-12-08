@@ -100,7 +100,10 @@ folders (for example a `handoff` hook script). So x-harness keeps a list of the 
   the whole folder to `~/.agents/skill-backups/agents/<name>-<time>`. It copies rather than moves,
   so scripts in the folder keep working. Expect this once for skills whose text changed since an
   install made before the list existed. Nothing is lost.
-- `uninstall` removes the listed files, and the folder only if nothing else is left in it.
+- `uninstall` removes the listed files, and the folder only if nothing else is left in it. It
+  leaves a folder without the list alone, since it can't tell x-harness's files from yours.
+- Neither command writes or deletes through a symlink inside the folder, and neither touches a
+  listed file that you have replaced with a folder.
 
 `uninstall` also removes x-harness's links and its marked copies in harness folders. It does not
 move backups back; it prints where they are.
