@@ -14,7 +14,8 @@ Keeping the system strictly layered means anyone who only wants cross-harness DM
 ┌──────────────────────────────────────────────────────────────────────────┐
 │ Layer 4: Thin Harness Adapters & Views                                   │
 │  - Claude Code plugin (optional TUI side panel, slash shortcuts)         │
-│  - Antigravity hooks & skills (`~/.gemini/config/hooks.json`)            │
+│  - Antigravity hooks (`~/.gemini/config/hooks.json`), skills from        │
+│    `~/.agents/skills` (agy reads it directly)                            │
 │  - Codex / OpenCode / Cursor MCP + hooks + skills                        │
 │  - Terminal / tmux views (`agent-inbox status`, `agent-inbox triage`)    │
 ├──────────────────────────────────────────────────────────────────────────┤
@@ -196,11 +197,13 @@ agent-inbox/
 #### Machine-local install layout (`agent-inbox init`)
 1. **Canonical skill store**: `~/.agents/skills/<skill-name>/`
    - Respects existing symlinks (e.g. `~/.agents/skills -> ~/dotfiles/dot-agents/skills`).
+   - Antigravity (`agy`) and Codex read this folder on their own; agy needs no link and no `~/.gemini/config/skills.json` entry. Claude Code does not read it.
 2. **Harness skill symlinks** (never duplicate copies):
    - `~/.claude/skills/<skill-name>` → relative symlink to canonical `~/.agents/skills/<skill-name>` (computed against realpaths when the harness skills dir itself is a symlink into dotfiles, e.g. `../../dot-agents/skills/agent-inbox`, or `../../.agents/skills/agent-inbox` when it is a regular directory).
    - `~/.codex/skills/<skill-name>` → relative symlink to canonical `~/.agents/skills/<skill-name>`.
    - `~/.cursor/skills/<skill-name>` / `~/.config/opencode/skills/<skill-name>` (when present) → relative symlink to canonical `~/.agents/skills/<skill-name>`.
    - Safe fallback to directory copy only on filesystems/OSes where symlinks fail.
+   - A skill can skip `claude`, `cursor` or `opencode` with `metadata.x-harness-skip` in its frontmatter (used by the agy/Codex versions of Claude Code built-ins such as `code-review` and `ship`). A real folder already at a link's place is moved to `~/.agents/skill-backups/<harness>/`, never deleted.
 3. **Project-level convention** (for repos like `dupe-com`):
    - Canonical repo skills live in `.agents/skills/<name>/`.
    - `.claude/skills/<name>` symlinks to `../../.agents/skills/<name>`.

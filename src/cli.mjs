@@ -9,6 +9,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -980,15 +981,62 @@ export async function runHandoff(argv) {
   console.log(`Handoff: ${found.path} (${state}, ${found.age_minutes}m ago) — ${found.title}`);
 }
 
+// Harnesses that only see a skill through a link x-harness makes in their own skills folder.
+// agy and Codex also read ~/.agents/skills directly, so a link is not what gives them a skill
+// and skipping them cannot hide it.
+export const SKIPPABLE_SKILL_HARNESSES = ["claude", "cursor", "opencode"];
+
+// Reads `x-harness-skip: claude, cursor` from a SKILL.md's frontmatter (usually nested under
+// `metadata:`). Returns the harnesses to leave out and any values that cannot be honoured.
+export function parseSkillSkip(skillMdText) {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(skillMdText || "");
+  if (!fm) return { skip: [], invalid: [] };
+  const line = /^\s*x-harness-skip:\s*(.*)$/m.exec(fm[1]);
+  if (!line) return { skip: [], invalid: [] };
+  const values = line[1]
+    .replace(/^\[|\]$/g, "")
+    .replace(/^["']|["']$/g, "")
+    .split(/[\s,]+/)
+    .map((v) => v.replace(/^["']|["']$/g, "").trim().toLowerCase())
+    .filter(Boolean);
+  const skip = [];
+  const invalid = [];
+  for (const v of values) {
+    if (SKIPPABLE_SKILL_HARNESSES.includes(v)) {
+      if (!skip.includes(v)) skip.push(v);
+    } else {
+      invalid.push(v);
+    }
+  }
+  return { skip, invalid };
+}
+
 export function listBundledSkills(skillsRoot = SKILLS_ROOT) {
   if (!existsSync(skillsRoot)) return [];
   return readdirSync(skillsRoot, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && existsSync(join(skillsRoot, entry.name, "SKILL.md")))
-    .map((entry) => ({
-      name: entry.name,
-      srcDir: join(skillsRoot, entry.name),
-    }))
+    .map((entry) => {
+      const srcDir = join(skillsRoot, entry.name);
+      const { skip, invalid } = parseSkillSkip(readFileSync(join(srcDir, "SKILL.md"), "utf8"));
+      return { name: entry.name, srcDir, skipHarnesses: skip, invalidSkip: invalid };
+    })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// A real folder already sitting where a link should go is moved here, never deleted: it may be
+// an older copy-install, or a skill the user wrote themselves under the same name.
+function backupSkillDir(home, harnessKey, dest, skillName) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupDir = join(home, ".agents", "skill-backups", harnessKey);
+  mkdirSync(backupDir, { recursive: true });
+  const backup = join(backupDir, `${skillName}-${stamp}`);
+  try {
+    renameSync(dest, backup);
+  } catch {
+    cpSync(dest, backup, { recursive: true });
+    rmSync(dest, { recursive: true, force: true });
+  }
+  return backup;
 }
 
 function getHarnessSkillDirs(home, selectedHarnesses) {
@@ -1010,9 +1058,10 @@ function getHarnessSkillDirs(home, selectedHarnesses) {
   });
 }
 
-function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsDir, skillName) {
+function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsDir, skillName, harnessKey) {
   mkdirSync(harnessSkillsDir, { recursive: true });
   const dest = join(harnessSkillsDir, skillName);
+  let backedUp = null;
 
   let stat = null;
   try {
@@ -1033,7 +1082,7 @@ function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsD
     if (stat.isSymbolicLink()) {
       unlinkSync(dest);
     } else {
-      rmSync(dest, { recursive: true, force: true });
+      backedUp = backupSkillDir(home, harnessKey, dest, skillName);
     }
   }
 
@@ -1047,11 +1096,31 @@ function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsD
 
   try {
     symlinkSync(target, dest, "dir");
-    return { mode: "linked", dest, target };
+    return { mode: "linked", dest, target, backedUp };
   } catch {
     cpSync(canonicalDir, dest, { recursive: true, force: true });
-    return { mode: "copied", dest, target: null };
+    return { mode: "copied", dest, target: null, backedUp };
   }
+}
+
+// For a harness a skill skips: take away a link x-harness made earlier (the skill's list may have
+// changed since), and leave anything else alone.
+function unlinkSkippedSkill(harnessSkillsDir, skillName, canonicalReal) {
+  const dest = join(harnessSkillsDir, skillName);
+  let stat = null;
+  try {
+    stat = lstatSync(dest);
+  } catch {
+    return null;
+  }
+  if (!stat.isSymbolicLink()) return null;
+  try {
+    if (realpathSync(dest) !== canonicalReal) return null;
+  } catch {
+    return null;
+  }
+  unlinkSync(dest);
+  return dest;
 }
 
 export function installSkills({ home = homedir(), selectedHarnesses, skillsRoot = SKILLS_ROOT } = {}) {
@@ -1066,8 +1135,27 @@ export function installSkills({ home = homedir(), selectedHarnesses, skillsRoot 
     const canonicalReal = normalizePath(canonicalDir);
     results.push({ skill: skill.name, mode: "canonical", dest: canonicalDir, target: null });
 
+    for (const bad of skill.invalidSkip || []) {
+      results.push({
+        skill: skill.name,
+        mode: "skip-ignored",
+        harness: bad,
+        dest: null,
+        target: null,
+        reason:
+          bad === "agy" || bad === "codex"
+            ? `${bad} reads ~/.agents/skills directly, so it cannot be skipped`
+            : `unknown harness "${bad}" (can skip: ${SKIPPABLE_SKILL_HARNESSES.join(", ")})`,
+      });
+    }
+
     for (const h of harnessDirs) {
-      const res = linkSkillToHarnessDir(home, canonicalDir, canonicalReal, h.dir, skill.name);
+      if ((skill.skipHarnesses || []).includes(h.key)) {
+        const removedLink = unlinkSkippedSkill(h.dir, skill.name, canonicalReal);
+        results.push({ skill: skill.name, harness: h.key, mode: "skipped", dest: join(h.dir, skill.name), target: null, removedLink });
+        continue;
+      }
+      const res = linkSkillToHarnessDir(home, canonicalDir, canonicalReal, h.dir, skill.name, h.key);
       results.push({ skill: skill.name, harness: h.key, ...res });
     }
   }
@@ -1442,10 +1530,19 @@ export async function runInit(argv) {
     for (const r of skillResults) {
       if (r.mode === "canonical") {
         console.log(`[ok] skill (${r.skill}) -> ${r.dest}`);
+      } else if (r.mode === "skipped") {
+        console.log(
+          `[skip] skill (${r.skill}) not linked for ${r.harness}${r.removedLink ? ` (removed old link ${r.removedLink})` : ""}`,
+        );
+      } else if (r.mode === "skip-ignored") {
+        console.log(`[warn] skill (${r.skill}) x-harness-skip: ${r.reason}`);
       } else if (r.mode === "linked") {
         console.log(`[ok] skill symlink (${r.harness}) -> ${r.dest} -> ${r.target}`);
       } else {
         console.log(`[ok] skill copy (${r.harness}) -> ${r.dest}`);
+      }
+      if (r.backedUp) {
+        console.log(`[ok] kept the folder that was there: ${r.backedUp}`);
       }
     }
   }
@@ -1509,7 +1606,8 @@ export async function runStatus() {
         })
         .filter(Boolean);
       const state = existsSync(canonical) ? `installed${linked.length ? ` (${linked.join(", ")})` : ""}` : "not installed";
-      console.log(`  - ${s.name.padEnd(14)} ${state}`);
+      const skipNote = s.skipHarnesses?.length ? ` [skips ${s.skipHarnesses.join(", ")}]` : "";
+      console.log(`  - ${s.name.padEnd(16)} ${state}${skipNote}`);
     }
   }
 

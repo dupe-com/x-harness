@@ -62,7 +62,33 @@ Both `x-harness statusline` and the Claude Code `context-coach` mod read the sam
 
 ## Skills
 
-All bundled skills are installed into `~/.agents/skills/<name>` and symlinked into every detected harness by `x-harness init`.
+`x-harness init` copies every bundled skill into `~/.agents/skills/<name>`. How each harness finds it:
+
+| Harness | How it gets the skill |
+|---|---|
+| Antigravity (`agy`) | Reads `~/.agents/skills` on its own. No link and no `skills.json` entry needed. |
+| Codex | Reads `~/.agents/skills` on its own. x-harness also links each skill into `~/.codex/skills`. |
+| Claude Code | Does **not** read `~/.agents/skills`. x-harness links each skill into `~/.claude/skills`. |
+| Cursor, OpenCode | x-harness links each skill into `~/.cursor/skills` / `~/.config/opencode/skills` when that folder exists. |
+
+**Skipping a harness.** A skill can stay out of a harness by listing it in its frontmatter:
+
+```yaml
+metadata:
+  x-harness-skip: claude
+```
+
+`init` then makes no link for that harness, and removes an earlier x-harness link if there is one.
+Only `claude`, `cursor` and `opencode` can be skipped: agy and Codex read `~/.agents/skills`
+directly, so a link is not what gives them the skill. `init` warns about any other value and
+ignores it. `uninstall` removes x-harness links from every harness, whatever the list says.
+
+**Your own skills are kept.** If a harness folder already has a real folder with the same name as
+a bundled skill (an older copy, or one you wrote), `init` moves it to
+`~/.agents/skill-backups/<harness>/<name>-<time>` before linking, and prints where it went.
+
+**agy's list budget.** agy caps its skill list by total characters, descriptions included, so
+bundled skill descriptions stay under 400 characters (a test enforces this).
 
 ### `x-harness`
 - **What it does:** Teaches an agent how to message peer sessions, check its inbox, report builder status, and share repo memory over the local `x-harness` MCP tools.
@@ -98,6 +124,35 @@ All bundled skills are installed into `~/.agents/skills/<name>` and symlinked in
 - **Install:** `x-harness init`
 - **Verify:** `x-harness orch check --json`
 - **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/orchestrator`).
+
+### `reviews`
+- **What it does:** Works through the review comments already left on a GitHub PR: fixes what is actionable, replies, resolves handled threads and posts a summary. Runs in a background agent where the harness has one, otherwise inline.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
+- **Needs:** `gh`, authenticated.
+- **Install:** `x-harness init`
+- **Verify:** type `/reviews` on a branch with an open PR.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/reviews`).
+
+### `rebased`
+- **What it does:** Rebases the current branch onto the remote default branch and resolves conflicts one step at a time. Never pushes.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
+- **Install:** `x-harness init`
+- **Verify:** type `/rebased` on a feature branch.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/rebased`).
+
+### `code-review`, `simplify`, `security-review`, `ship`
+Versions of Claude Code's built-in commands for the harnesses that don't have them. They use the
+same names, so `/code-review` works the same way in every harness, and they carry
+`x-harness-skip: claude` so Claude Code keeps its own built-ins.
+
+- **`code-review`:** reviews the current diff, or a PR, for real bugs, ranked, each with `file:line` evidence. Read-only unless `--fix`.
+- **`simplify`:** cleans up the current change for reuse, simplicity and efficiency, and applies the fixes. Quality only, no bug hunting.
+- **`security-review`:** reviews the pending change for high-confidence, exploitable security issues.
+- **`ship`:** commits, pushes and opens a PR (or updates the open one). Never merges.
+- **Harnesses:** Antigravity (`agy`), Codex, OpenCode, Cursor. Not Claude Code.
+- **Install:** `x-harness init`
+- **Verify:** `x-harness status` lists them with `[skips claude]`; `ls ~/.claude/skills/code-review` should not exist.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/<name>`).
 
 ---
 

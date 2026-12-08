@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -22,7 +23,9 @@ import {
   installCliShim,
   installSkills,
   installStatusLine,
+  listBundledSkills,
   listRecentMessages,
+  parseSkillSkip,
   uninstallCliShim,
   uninstallSkills,
 } from "../src/cli.mjs";
@@ -598,6 +601,119 @@ try {
   } finally {
     rmSync(testHomeStd, { recursive: true, force: true });
     rmSync(testHomeDot, { recursive: true, force: true });
+  }
+
+  // 8d. Per-skill harness skipping (x-harness-skip) and keeping a user's own skill folder
+  assert.deepEqual(parseSkillSkip("---\nname: a\n---\nbody"), { skip: [], invalid: [] });
+  assert.deepEqual(parseSkillSkip("no frontmatter\nx-harness-skip: claude"), { skip: [], invalid: [] });
+  assert.deepEqual(parseSkillSkip("---\nname: a\nmetadata:\n  x-harness-skip: claude\n---\n"), {
+    skip: ["claude"],
+    invalid: [],
+  });
+  assert.deepEqual(parseSkillSkip('---\nmetadata:\n  x-harness-skip: "Claude, cursor claude"\n---'), {
+    skip: ["claude", "cursor"],
+    invalid: [],
+  });
+  assert.deepEqual(parseSkillSkip("---\nx-harness-skip: [claude, codex, agy, nope]\n---"), {
+    skip: ["claude"],
+    invalid: ["codex", "agy", "nope"],
+  });
+  assert.deepEqual(parseSkillSkip("---\nx-harness-skip:\n---"), { skip: [], invalid: [] });
+
+  const skipHome = join(tmpdir(), `x-harness-home-skip-${process.pid}`);
+  const skipRoot = join(tmpdir(), `x-harness-skills-skip-${process.pid}`);
+  try {
+    const writeSkill = (name, fm = "") => {
+      mkdirSync(join(skipRoot, name), { recursive: true });
+      writeFileSync(join(skipRoot, name, "SKILL.md"), `---\nname: ${name}\ndescription: test\n${fm}---\nbody\n`);
+    };
+    writeSkill("everywhere");
+    writeSkill("not-claude");
+    writeSkill("bad-skip", "metadata:\n  x-harness-skip: codex, bogus\n");
+    mkdirSync(join(skipHome, ".claude", "skills"), { recursive: true });
+    mkdirSync(join(skipHome, ".codex"), { recursive: true });
+    // The user's own skill folder with the same name as a bundled one.
+    mkdirSync(join(skipHome, ".claude", "skills", "everywhere"), { recursive: true });
+    writeFileSync(join(skipHome, ".claude", "skills", "everywhere", "SKILL.md"), "user's own");
+
+    // First install: not-claude has no skip yet, so it gets a Claude link.
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    const notClaudeLink = join(skipHome, ".claude", "skills", "not-claude");
+    assert.equal(lstatSync(notClaudeLink).isSymbolicLink(), true);
+
+    // The user's folder was moved aside, not deleted.
+    const everywhereLink = join(skipHome, ".claude", "skills", "everywhere");
+    assert.equal(lstatSync(everywhereLink).isSymbolicLink(), true);
+    const backups = readdirSync(join(skipHome, ".agents", "skill-backups", "claude"));
+    assert.equal(backups.length, 1);
+    assert.ok(backups[0].startsWith("everywhere-"));
+    assert.equal(
+      readFileSync(join(skipHome, ".agents", "skill-backups", "claude", backups[0], "SKILL.md"), "utf8"),
+      "user's own",
+    );
+
+    // Now not-claude skips Claude: the old x-harness link goes, the shared copy and Codex stay.
+    writeSkill("not-claude", "metadata:\n  x-harness-skip: claude\n");
+    const listed = listBundledSkills(skipRoot);
+    assert.deepEqual(listed.find((x) => x.name === "not-claude").skipHarnesses, ["claude"]);
+    const r2 = installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(existsSync(notClaudeLink), false);
+    assert.ok(r2.some((x) => x.skill === "not-claude" && x.harness === "claude" && x.mode === "skipped" && x.removedLink));
+    assert.ok(existsSync(join(skipHome, ".agents", "skills", "not-claude", "SKILL.md")));
+    assert.equal(lstatSync(join(skipHome, ".codex", "skills", "not-claude")).isSymbolicLink(), true);
+
+    // Values that can't be honoured are reported and otherwise ignored.
+    const ignored = r2.filter((x) => x.skill === "bad-skip" && x.mode === "skip-ignored").map((x) => x.harness);
+    assert.deepEqual(ignored.sort(), ["bogus", "codex"]);
+    assert.equal(lstatSync(join(skipHome, ".claude", "skills", "bad-skip")).isSymbolicLink(), true);
+    assert.equal(lstatSync(join(skipHome, ".codex", "skills", "bad-skip")).isSymbolicLink(), true);
+
+    // A skipped harness never loses a real folder of the user's.
+    rmSync(join(skipHome, ".agents", "skill-backups"), { recursive: true, force: true });
+    mkdirSync(notClaudeLink, { recursive: true });
+    writeFileSync(join(notClaudeLink, "SKILL.md"), "user's own not-claude");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(readFileSync(join(notClaudeLink, "SKILL.md"), "utf8"), "user's own not-claude");
+    assert.equal(existsSync(join(skipHome, ".agents", "skill-backups")), false);
+
+    // Reinstalling over our own link makes no new backup.
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(existsSync(join(skipHome, ".agents", "skill-backups")), false);
+
+    // Uninstall removes every x-harness link in every harness, whatever the skip list says,
+    // and leaves the user's own folder.
+    symlinkSync(join("..", "..", ".agents", "skills", "not-claude"), join(skipHome, ".codex", "skills", "stray"), "dir");
+    uninstallSkills({ home: skipHome, skillsRoot: skipRoot });
+    assert.equal(existsSync(join(skipHome, ".codex", "skills", "not-claude")), false);
+    assert.equal(existsSync(join(skipHome, ".claude", "skills", "everywhere")), false);
+    assert.equal(existsSync(join(skipHome, ".agents", "skills", "not-claude")), false);
+    assert.equal(readFileSync(join(notClaudeLink, "SKILL.md"), "utf8"), "user's own not-claude");
+  } finally {
+    rmSync(skipHome, { recursive: true, force: true });
+    rmSync(skipRoot, { recursive: true, force: true });
+  }
+
+  // 8e. Bundled skills: folder names match, descriptions stay short for agy's list budget, and the
+  //     ports of Claude Code built-ins are kept out of Claude Code.
+  const bundled = listBundledSkills();
+  for (const skill of bundled) {
+    const text = readFileSync(join(skill.srcDir, "SKILL.md"), "utf8");
+    assert.match(text, new RegExp(`^---\\nname: ${skill.name}\\n`), `${skill.name}: name must match its folder`);
+    assert.deepEqual(skill.invalidSkip, [], `${skill.name}: x-harness-skip has values it can't honour`);
+    const desc = /^description:\s*(?:>-?\s*)?([\s\S]*?)\n(?:[a-z-]+:|---)/m.exec(text);
+    assert.ok(desc, `${skill.name}: has a description`);
+    assert.ok(desc[1].replace(/\s+/g, " ").trim().length <= 400, `${skill.name}: description over 400 chars`);
+  }
+  for (const name of ["code-review", "simplify", "security-review", "ship"]) {
+    const skill = bundled.find((x) => x.name === name);
+    assert.ok(skill, `${name} is bundled`);
+    assert.deepEqual(skill.skipHarnesses, ["claude"], `${name} must skip Claude Code (built-in clash)`);
+  }
+  for (const name of ["reviews", "rebased"]) {
+    const skill = bundled.find((x) => x.name === name);
+    assert.ok(skill, `${name} is bundled`);
+    assert.deepEqual(skill.skipHarnesses, [], `${name} goes to every harness`);
+    assert.doesNotMatch(readFileSync(join(skill.srcDir, "SKILL.md"), "utf8"), /\bdupe(-com)?\b/i);
   }
 
   // 9. Cross-harness Memory: repo-keyed canonical dir, zero-data-loss Claude symlink migration,
