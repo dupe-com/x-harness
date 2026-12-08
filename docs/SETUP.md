@@ -87,6 +87,12 @@ ignores it. `uninstall` removes x-harness links from every harness, whatever the
 a bundled skill (an older copy, or one you wrote), `init` moves it to
 `~/.agents/skill-backups/<harness>/<name>-<time>` before linking, and prints where it went.
 
+**agy and `~/.gemini/config/skills.json`.** If that file also points agy at `~/.claude/skills`,
+a same-name skill there wins over the one in `~/.agents/skills` (seen live on 2026-12-08, the
+reverse of agy's documented order). After `init` the Claude entry is a link to the shared copy,
+so both resolve to the same files. An old real folder in `~/.claude/skills` shadows the shared
+copy in agy until `init` moves it aside.
+
 **agy's list budget.** agy caps its skill list by total characters, descriptions included, so
 bundled skill descriptions stay under 400 characters (a test enforces this).
 
