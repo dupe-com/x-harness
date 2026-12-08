@@ -133,7 +133,8 @@ export function pollTrackedPrs(
     now = Date.now(),
   } = {}
 ) {
-  const workstream = wsInput ? resolveWorkstreamKey(db, wsInput) : wsInput;
+  const workstream = wsInput ? resolveWorkstreamKey(db, wsInput) : null;
+  if (wsInput && !workstream) throw new Error(`Invalid workstream "${wsInput}".`);
   const targets = [];
 
   if (prUrl) {

@@ -9,13 +9,13 @@
  *   workstreams row use their own worktree_root.
  * - Board items, answers, orchestrator rows, PR watch rows and `ws_live:` meta keys follow the
  *   workstreams row (or, without one, the agents' key when they all agree).
- * - Only values without a `/` are touched, so a second run changes nothing. A target key that
- *   already exists is a conflict: that name is left alone everywhere and listed.
+ * - Only values without a `/` are touched, so a second run changes nothing. A workstreams row
+ *   whose target key already has a row is a conflict: that name is left alone everywhere and
+ *   listed. Board items that would collide with existing ones are left alone and listed.
  * - Everything runs in one transaction. `dryRun` plans and changes nothing.
  */
 
-import { basename } from "node:path";
-import { cleanProjectName, detectGitContext, whereIs } from "./workstream.mjs";
+import { projectForRoot } from "./workstream.mjs";
 
 const CHILD_TABLES = [
   "board_events",
@@ -26,14 +26,18 @@ const CHILD_TABLES = [
   "pr_watch_state",
 ];
 
-export function projectForRoot(root) {
-  if (!root) return null;
-  const git = detectGitContext(root);
-  const w = whereIs(root, { gitCommonDir: git.gitCommonDir });
-  if (w.project) return w.project;
-  return cleanProjectName(basename(String(root).replace(/\/+$/, "")));
-}
+export { projectForRoot };
 
+
+/** Roots the plan will ask about, so their (slow) project lookups can run before the write lock. */
+export function rootsToResolve(db) {
+  return [
+    ...db.all("SELECT DISTINCT repo_root AS r FROM workstreams WHERE name NOT LIKE '%/%'").map((x) => x.r),
+    ...db
+      .all("SELECT DISTINCT COALESCE(worktree_root, cwd) AS r FROM agents WHERE workstream IS NOT NULL AND workstream NOT LIKE '%/%'")
+      .map((x) => x.r),
+  ].filter(Boolean);
+}
 const isBare = (ws) => typeof ws === "string" && ws.length > 0 && !ws.includes("/");
 
 export function planWorkstreamKeyMigration(db, { projectFor = projectForRoot } = {}) {
@@ -44,7 +48,10 @@ export function planWorkstreamKeyMigration(db, { projectFor = projectForRoot } =
     return memo.get(k);
   };
 
+  // Only the workstreams name and board items' (workstream, section, id) are unique: a rename
+  // onto an existing key is safe everywhere else (agents, events, answers just merge).
   const allNames = new Set(db.all("SELECT name FROM workstreams").map((r) => r.name));
+  const itemNames = new Set(db.all("SELECT DISTINCT workstream FROM workstream_items").map((r) => r.workstream));
   const mapping = new Map(); // bare -> key, from the workstreams table
   const workstreams = [];
   const skipped = [];
@@ -59,7 +66,7 @@ export function planWorkstreamKeyMigration(db, { projectFor = projectForRoot } =
     }
     const key = `${p}/${row.name}`;
     if (allNames.has(key)) {
-      conflicts.push({ old: row.name, new: key, reason: "target already exists in workstreams" });
+      conflicts.push({ old: row.name, new: key, reason: "target key already exists" });
       continue;
     }
     mapping.set(row.name, key);
@@ -110,6 +117,11 @@ export function planWorkstreamKeyMigration(db, { projectFor = projectForRoot } =
     for (const r of db.all(`SELECT workstream, COUNT(*) AS c FROM ${table} GROUP BY workstream ORDER BY workstream`)) {
       if (!isBare(r.workstream)) continue;
       const key = childKey(r.workstream);
+      if (key && table === "workstream_items" && itemNames.has(key)) {
+        // (workstream, section, id) is the primary key: merging into an existing board could collide.
+        skipped.push({ table, old: r.workstream, rows: Number(r.c), reason: `${key} already has board items` });
+        continue;
+      }
       if (!key) {
         skipped.push({ table, old: r.workstream, rows: Number(r.c), reason: "no single key for this name" });
         continue;
@@ -118,16 +130,16 @@ export function planWorkstreamKeyMigration(db, { projectFor = projectForRoot } =
     }
   }
 
-  // orch_offers.offer_key embeds the name: `<kind>:<ws>:<rest>`.
+  // orch_offers.offer_key embeds the name: `<kind>:<ws>:<rest>`, or `capped:lane:<ws>:<rest>`.
   const offerKeys = [];
   const existingOfferKeys = new Set(db.all("SELECT offer_key FROM orch_offers").map((r) => r.offer_key));
   for (const o of db.all("SELECT offer_key, workstream FROM orch_offers")) {
     const ws = o.workstream;
     const key = isBare(ws) ? childKey(ws) : null;
     if (!key) continue;
-    const at = o.offer_key.indexOf(":");
-    if (at < 0 || !o.offer_key.startsWith(`:${ws}:`, at)) continue;
-    const next = `${o.offer_key.slice(0, at)}:${key}:${o.offer_key.slice(at + ws.length + 2)}`;
+    const m = /^((?:capped:)?[a-z_]+):/.exec(o.offer_key);
+    if (!m || !o.offer_key.startsWith(`${ws}:`, m[0].length)) continue;
+    const next = `${m[0]}${key}:${o.offer_key.slice(m[0].length + ws.length + 1)}`;
     if (existingOfferKeys.has(next)) {
       skipped.push({ table: "orch_offers", old: o.offer_key, reason: `offer_key ${next} already exists` });
       continue;
@@ -156,9 +168,9 @@ export function planWorkstreamKeyMigration(db, { projectFor = projectForRoot } =
   return { workstreams, agents, children, offerKeys, metaKeys, skipped, conflicts, total };
 }
 
-export function applyWorkstreamKeyMigration(db, plan) {
+function applyPlan(db, plan) {
   let rows = 0;
-  db.transaction(() => {
+  {
     for (const w of plan.workstreams) {
       rows += db.run("UPDATE workstreams SET name = ? WHERE name = ?", w.new, w.old).changes;
     }
@@ -174,14 +186,26 @@ export function applyWorkstreamKeyMigration(db, plan) {
     for (const m of plan.metaKeys) {
       rows += db.run("UPDATE orch_meta SET key = ? WHERE key = ?", m.new, m.old).changes;
     }
-  });
+  }
   return rows;
 }
 
-export function migrateWorkstreamKeys(db, { dryRun = false, projectFor } = {}) {
-  const plan = planWorkstreamKeyMigration(db, projectFor ? { projectFor } : {});
-  const changed = dryRun || plan.total === 0 ? 0 : applyWorkstreamKeyMigration(db, plan);
-  return { dry_run: dryRun, ...plan, rows_changed: changed };
+export function migrateWorkstreamKeys(db, { dryRun = false, projectFor = projectForRoot } = {}) {
+  // Project lookups can spawn `work`/git: do them before taking the write lock.
+  const memo = new Map();
+  for (const root of rootsToResolve(db)) memo.set(root, projectFor(root));
+  const cached = (root) => (memo.has(root) ? memo.get(root) : projectFor(root));
+  if (dryRun) {
+    return { dry_run: true, ...planWorkstreamKeyMigration(db, { projectFor: cached }), rows_changed: 0 };
+  }
+  // Plan and apply under one write lock, so rows written meanwhile are not left behind.
+  let plan;
+  let changed = 0;
+  db.transaction(() => {
+    plan = planWorkstreamKeyMigration(db, { projectFor: cached });
+    if (plan.total > 0) changed = applyPlan(db, plan);
+  });
+  return { dry_run: false, ...plan, rows_changed: changed };
 }
 
 export function formatMigrationReport(res) {

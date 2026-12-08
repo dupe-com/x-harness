@@ -1576,10 +1576,19 @@ export async function runStatus() {
 }
 
 export async function runMigrateKeys(argv) {
+  // `--db=<path>` and a bare `--db` must never fall through to the default (live) database.
+  if (argv.some((a) => a.startsWith("--db="))) {
+    console.error("Use --db <path> (with a space).");
+    process.exit(2);
+  }
   const flags = parseFlags(argv);
+  if (flags.db !== undefined && typeof flags.db !== "string") {
+    console.error("--db needs a path.");
+    process.exit(2);
+  }
   const dryRun = Boolean(flags["dry-run"]);
   const dbPath = typeof flags.db === "string" ? flags.db : resolveDbPath();
-  if (typeof flags.db === "string" && !existsSync(dbPath)) {
+  if (!existsSync(dbPath)) {
     console.error(`No database at ${dbPath}.`);
     process.exit(2);
   }
@@ -1857,7 +1866,17 @@ export async function runOrch(argv) {
               .map((s) => s.trim())
               .filter(Boolean)
           : [];
-      const res = recordOrchAction(db, { kind, workstream, text, ids });
+      // A bare name nobody uses yet takes this folder's project, as on the MCP path.
+      let wsKey = workstream;
+      try {
+        const cwd = process.cwd();
+        wsKey =
+          resolveWorkstreamKey(db, workstream, { project: projectOf(cwd, detectGitContext(cwd).gitCommonDir) }) ||
+          workstream;
+      } catch {
+        // recordOrchAction reports the ambiguity
+      }
+      const res = recordOrchAction(db, { kind, workstream: wsKey, text, ids });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
       } else {

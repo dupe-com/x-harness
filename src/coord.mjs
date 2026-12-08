@@ -11,7 +11,14 @@ import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { isPidAlive, resolveRequestMessages } from "./core.mjs";
-import { computeWaitingStatus, resolveWorkstreamKey, workstreamBare, workstreamEmoji } from "./workstream.mjs";
+import {
+  computeWaitingStatus,
+  qualifiedKeysFor,
+  resolveWorkstreamKey,
+  workstreamBare,
+  workstreamEmoji,
+  workstreamExists,
+} from "./workstream.mjs";
 
 export const VALID_SECTIONS = ["waiting", "broken", "in_flight", "queued", "done"];
 export const VALID_BOARD_KINDS = ["note", "report", "decision", "routed", "answer", "handback"];
@@ -33,11 +40,13 @@ function cleanSingleLine(text, maxLen = MAX_ITEM_TEXT) {
 }
 
 // Alert request ids tied to a board item. Builders may use the bare name (`frag:id`) or the
-// key (`dupe-com/frag:id`); clear both.
-function requestIdsFor(ws, id) {
+// key (`dupe-com/frag:id`). The bare form is cleared only while one project owns that name.
+function requestIdsFor(db, ws, id) {
   const ids = [`triage:${ws}:${id}`, `${ws}:${id}`];
   const bare = workstreamBare(ws);
-  if (bare !== ws) ids.push(`triage:${bare}:${id}`, `${bare}:${id}`);
+  if (bare !== ws && qualifiedKeysFor(db, bare).length === 1 && !workstreamExists(db, bare)) {
+    ids.push(`triage:${bare}:${id}`, `${bare}:${id}`);
+  }
   return ids;
 }
 
@@ -412,7 +421,7 @@ export function updateWorkstreamStatus(
           ws,
           id
         );
-        resolveRequestMessages(db, requestIdsFor(ws, id), { resolvedAt: now });
+        resolveRequestMessages(db, requestIdsFor(db, ws, id), { resolvedAt: now });
       }
     }
 
@@ -756,7 +765,7 @@ export function submitHumanAnswer(
     );
 
     // Clear any stale unread alerts tied to this question before sending the human's answer.
-    resolveRequestMessages(db, requestIdsFor(ws, id), { resolvedAt: now });
+    resolveRequestMessages(db, requestIdsFor(db, ws, id), { resolvedAt: now });
 
     if (coord?.name) {
       const threadId = `triage-${ws}-${id}-${randomBytes(2).toString("hex")}`;

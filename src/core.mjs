@@ -331,12 +331,20 @@ export function createInboxSession(db, opts = {}) {
     }
   };
   // A bare name (`frag`) resolves to its one `<project>/frag` key. At startup an ambiguous
-  // name must not kill the server: fall back to the folder's key, else keep it as given.
+  // name must not kill the server, nor create a third bare row: use the folder's key, else none.
   const startupWs = (input) => {
     try {
       return resolveWorkstreamKey(db, input, { project });
-    } catch {
-      return inferredWs() ?? cleanWorkstreamKey(input);
+    } catch (err) {
+      const fallback = inferredWs();
+      try {
+        process.stderr.write(
+          `x-harness: ${err?.message || err} Using ${fallback ? `"${fallback}"` : "no workstream"}.\n`
+        );
+      } catch {
+        // stderr closed
+      }
+      return fallback;
     }
   };
   const envWs = process.env.X_HARNESS_WORKSTREAM
@@ -406,6 +414,19 @@ export function createInboxSession(db, opts = {}) {
     }
   }
 
+  // After `migrate-keys` renamed this session's row (`frag` -> `dupe-com/frag`), keep the new
+  // key instead of writing the old bare name back.
+  function keptWorkstream() {
+    if (!myWorkstream || myWorkstream.includes("/")) return myWorkstream;
+    try {
+      const rowWs = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId)?.workstream;
+      if (rowWs && rowWs.includes("/") && workstreamBare(rowWs) === myWorkstream) return rowWs;
+    } catch {
+      // keep the in-memory value
+    }
+    return myWorkstream;
+  }
+
   function registerSelf(name, summary, meta = {}) {
     const clean = sanitizeSegment(name, MAX_HANDLE_LEN);
     if (!clean || clean === "*") {
@@ -421,7 +442,7 @@ export function createInboxSession(db, opts = {}) {
         ? meta.workstream
           ? resolveWorkstreamKey(db, meta.workstream, { project })
           : null
-        : myWorkstream;
+        : keptWorkstream();
     const nextPrUrl = meta.prUrl !== undefined ? (meta.prUrl ? String(meta.prUrl).trim() : null) : myPrUrl;
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
@@ -883,9 +904,17 @@ export function createInboxSession(db, opts = {}) {
         ? cleanWorkstreamKey(workstream)
         : null;
     // A bare name matches the registered key's workstream part (`frag` ~ `dupe-com/frag`).
-    const sameWs =
+    let sameWs =
       requestedWs === registeredWs ||
       (requestedWs && !requestedWs.includes("/") && registeredWs && workstreamBare(registeredWs) === requestedWs);
+    if (requestedWs && !sameWs) {
+      // e.g. `dupe-com/frag` on an unmigrated database, where the session joined bare `frag`.
+      try {
+        sameWs = resolveWorkstreamKey(db, requestedWs, { project }) === registeredWs;
+      } catch {
+        sameWs = false;
+      }
+    }
     if (requestedWs && !sameWs) {
       throw new Error(
         `Cannot change workstream via inbox_report (registered: "${registeredWs || "none"}", requested: "${requestedWs}"). Use inbox_register to change workstream.`

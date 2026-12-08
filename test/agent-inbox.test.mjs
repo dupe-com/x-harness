@@ -98,6 +98,7 @@ import {
   inferWorkstream,
   inferWorkstreamKey,
   isPaneIdleForNudge,
+  projectOf,
   nudgeIdleTmuxPane,
   resolveWorkstreamKey,
   STATUS_BUCKET_ORDER,
@@ -120,21 +121,23 @@ function cleanupDb() {
 }
 
 // A stand-in for worktools' `work where --json`, so tests never depend on this machine's
-// `work` or on the checkout folder's name. Folders in a worktree layout (`/branches/`, ...)
-// get "outside", which exercises the fallback rules; anything else is project "testproj".
+// `work` or on the checkout folder's name. This checkout (where the MCP test servers run) is
+// project "testproj"; every other folder is "outside", which exercises the fallback rules.
 const STUB_DIR = mkdtempSync(join(tmpdir(), "x-harness-work-stub-"));
 const WORK_STUB = join(STUB_DIR, "work");
 writeFileSync(
   WORK_STUB,
   `#!${process.execPath}
 const p = process.argv[3] || process.cwd();
-const outside = /\\/(branches|\\.worktrees|\\.claude\\/worktrees|\\.agents\\/worktrees)\\/|-worktrees\\//.test(p);
+const home = process.env.WORK_STUB_HOME || "";
+const outside = !home || !(p === home || p.startsWith(home + "/"));
 const base = { path: p, project: null, kind: "outside", role: null, root: null, main: null, worktree: null, folder: null, ws: null, key: null, runs: null };
 process.stdout.write(JSON.stringify(outside ? base : { ...base, project: "testproj", kind: "main", root: p, main: p, worktree: p, folder: p.split("/").pop() }));
 `,
   { mode: 0o755 }
 );
 process.env.X_HARNESS_WORK_BIN = WORK_STUB;
+process.env.WORK_STUB_HOME = realpathSync(resolve(__dirname, ".."));
 
 cleanupDb();
 
@@ -3132,7 +3135,9 @@ try {
     // A worktree outside every marker whose git common dir is `<root>/branches/main/.git`.
     process.env.X_HARNESS_WORK_BIN = join(STUB_DIR, "no-such-work");
     try {
-      assert.equal(worktreeRootOf("/elsewhere/rex-port", "/W/dupe-com/branches/main/.git"), "/W/dupe-com");
+      // worktree_root stays the git-level root (launch runs `git -C` there); the project is the container.
+      assert.equal(worktreeRootOf("/elsewhere/rex-port", "/W/dupe-com/branches/main/.git"), "/W/dupe-com/branches/main");
+      assert.equal(projectOf("/elsewhere/rex-port", "/W/dupe-com/branches/main/.git"), "dupe-com");
     } finally {
       process.env.X_HARNESS_WORK_BIN = WORK_STUB;
     }
@@ -3208,8 +3213,40 @@ try {
         project: "dupe-com", workstream: "dupe-com/frag",
       });
       assert.equal(lateSession.whoami().workstream, "frag");
+      // inbox_report accepts the key it registered with, though it joined the bare row.
+      assert.equal((await lateSession.reportStatus({ state: "working", workstream: "dupe-com/frag" })).state, "working");
+      // Another project's key does not take over the legacy dupe-com board.
+      assert.equal(resolveWorkstreamKey(legacyDb, "beta/frag"), "beta/frag");
+      // A running session whose row the migration renamed keeps the new key on re-register.
+      migrateWorkstreamKeys(legacyDb, { projectFor: () => "dupe-com" });
+      lateSession.registerSelf("claude-frag-late", "new summary");
+      assert.equal(legacyDb.get("SELECT workstream FROM agents WHERE name = 'claude-frag-late'").workstream, "dupe-com/frag");
+      assert.equal(legacyDb.get("SELECT COUNT(*) AS c FROM workstreams WHERE name = 'frag'").c, 0);
     } finally {
       legacyDb.close();
+    }
+
+    // 40d2. Exact names win; ambiguous startup names register no workstream; bare alert ids
+    // are only cleared while one project owns the name.
+    const ambDb = await openDatabase(join(keyDir, "amb.db"));
+    try {
+      updateWorkstreamStatus(ambDb, { workstream: "alpha/misc", upsert: [{ id: "review", section: "waiting", text: "Alpha?" }] });
+      updateWorkstreamStatus(ambDb, { workstream: "beta/misc", upsert: [{ id: "review", section: "waiting", text: "Beta?" }] });
+      const amb = createInboxSession(ambDb, {
+        harness: "claude", name: "claude-amb", cwd: keyDir, branch: null, pid: process.pid, project: null, workstream: "misc",
+      });
+      assert.equal(amb.whoami().workstream, null);
+      assert.equal(ambDb.get("SELECT COUNT(*) AS c FROM workstreams WHERE name = 'misc'").c, 0);
+      await amb.sendMessage({ to: "claude-amb", body: "beta alert", requestId: "misc:review", deliverMode: "passive" });
+      submitHumanAnswer(ambDb, { workstream: "alpha/misc", itemId: "review", answer: "yes", notifyCoordinator: false });
+      assert.equal(ambDb.get("SELECT resolved_at FROM messages WHERE request_id = 'misc:review'").resolved_at, null);
+      // A legacy bare row that still exists is used exactly (triage answers the row it showed).
+      updateWorkstreamStatus(ambDb, { workstream: "solo", upsert: [{ id: "q", section: "waiting", text: "Legacy?" }] });
+      updateWorkstreamStatus(ambDb, { workstream: "alpha/solo", upsert: [{ id: "q", section: "waiting", text: "New?" }] });
+      assert.equal(resolveWorkstreamKey(ambDb, "solo"), "solo");
+      assert.equal(getWorkstreamStatus(ambDb, "solo").sections.waiting[0].text, "Legacy?");
+    } finally {
+      ambDb.close();
     }
 
     // 40e. Migration on a fixture DB: dry run, apply, re-run.
@@ -3244,6 +3281,11 @@ try {
       ins(`INSERT INTO human_answers (workstream, item_id, item_text_snapshot, answer, created_at) VALUES ('frag', 'w1', 'Q', 'yes', 1)`);
       ins(`INSERT INTO orch_actions (day_key, kind, workstream, text, created_at) VALUES ('2026-12-07', 'push', 'frag', 't', 1)`);
       ins(`INSERT INTO orch_offers (offer_key, workstream, kind, first_offered_at, last_offered_at) VALUES ('push:frag:w1', 'frag', 'push', 1, 1)`);
+      ins(`INSERT INTO orch_offers (offer_key, workstream, kind, first_offered_at, last_offered_at) VALUES ('capped:lane:frag:q9', 'frag', 'capped', 1, 1)`);
+      // No workstreams row for `docs`; its agent maps it to dupe-com/docs, which already has the same item.
+      agent("a6", "claude-docs-x", "docs", "/W/dupe-com");
+      ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('docs', 'd1', 'queued', 'old', 1, 1)`);
+      ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('dupe-com/docs', 'd1', 'queued', 'new', 1, 1)`);
       ins(`INSERT INTO orch_meta (key, value, updated_at) VALUES ('ws_live:frag', '1', 1)`);
       ins(`INSERT INTO pr_watch_state (pr_url, workstream, snapshot_json, updated_at) VALUES ('https://x/pr/1', 'frag', '{}', 1)`);
       ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('seo', 's1', 'queued', 'S', 1, 1)`);
@@ -3272,7 +3314,14 @@ try {
       for (const t of ["workstream_items", "board_events", "human_answers", "orch_actions", "pr_watch_state"]) {
         assert.equal(migDb.get(`SELECT COUNT(*) AS c FROM ${t} WHERE workstream = 'dupe-com/frag'`).c, 1, t);
       }
-      assert.equal(migDb.get("SELECT offer_key FROM orch_offers").offer_key, "push:dupe-com/frag:w1");
+      assert.deepEqual(
+        migDb.all("SELECT offer_key FROM orch_offers ORDER BY offer_key").map((r) => r.offer_key),
+        ["capped:lane:dupe-com/frag:q9", "push:dupe-com/frag:w1"]
+      );
+      // A colliding board item is left alone instead of rolling back the whole migration.
+      assert.equal(wsOf("a6"), "dupe-com/docs");
+      assert.ok(migDb.get("SELECT 1 AS ok FROM workstream_items WHERE workstream = 'docs' AND id = 'd1'"));
+      assert.ok(res.skipped.some((x) => x.table === "workstream_items" && x.old === "docs"));
       assert.ok(migDb.get("SELECT 1 AS ok FROM orch_meta WHERE key = 'ws_live:dupe-com/frag'"));
       // Conflicting and unresolvable names are left alone.
       assert.ok(migDb.get("SELECT 1 AS ok FROM workstreams WHERE name = 'seo'"));
@@ -3313,6 +3362,11 @@ try {
       assert.equal(wetCli.status, 0, wetCli.stderr);
       assert.match(wetCli.stdout, /Migrated: 1 rows changed/);
       assert.match(runMig([]).stdout, /Nothing to migrate/);
+      const bad = (args) =>
+        spawnSync(RUNTIME, [BIN, "migrate-keys", ...args], { encoding: "utf8", env: { ...process.env, X_HARNESS_DB: join(cliDir, "unused.db") } });
+      assert.equal(bad([`--db=${cliDbPath}`]).status, 2);
+      assert.equal(bad(["--db", "--json"]).status, 2);
+      assert.equal(bad(["--dry-run"]).status, 2);
       assert.equal(existsSync(join(cliDir, "unused.db")), false);
     } finally {
       rmSync(cliDir, { recursive: true, force: true });

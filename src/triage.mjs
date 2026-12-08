@@ -19,6 +19,7 @@ import {
   resolveWorkstreamKey,
   STATUS_BUCKET_LABELS,
   STATUS_BUCKET_ORDER,
+  workstreamBare,
 } from "./workstream.mjs";
 
 const ESC = "\x1b[";
@@ -296,7 +297,7 @@ export function openCoordinatorTab(stream, wsName) {
   const r = tmux(["list-windows", "-t", session, "-F", "#{window_index}\t#{window_name}"]);
   if (!r.ok) return `No tmux target recorded for ${wsName} and session "${session}" not found.`;
   const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const want = norm(wsName);
+  const want = norm(workstreamBare(wsName));
   const wins = r.out
     .trim()
     .split("\n")

@@ -325,10 +325,7 @@ function fallbackRootOf(cwd, gitCommonDir = null) {
   if (m) return markerRoot(m);
   if (gitCommonDir) {
     // Common dir is `<root>/.git` or bare repo root
-    const gitRoot = basename(gitCommonDir) === ".git" ? dirname(gitCommonDir) : gitCommonDir;
-    // A worktree of `<root>/branches/main` reports main's .git: strip the marker again.
-    const inner = findWorktreeMarker(gitRoot + "/");
-    return inner ? markerRoot(inner) : gitRoot;
+    return basename(gitCommonDir) === ".git" ? dirname(gitCommonDir) : gitCommonDir;
   }
   return resolve(cwd || ".");
 }
@@ -351,11 +348,15 @@ function fallbackRole(cwd) {
   return "solo";
 }
 
-/** Project name for a root folder when `work` has no answer: the root's folder name. */
+/**
+ * Project name for a root folder when `work` has no answer: the root's folder name. A git root
+ * inside a layout (`<root>/branches/main`) names its container (`<root>`).
+ */
 function fallbackProject(root) {
   if (!root) return null;
-  const name = basename(String(root).replace(/\/+$/, ""));
-  return cleanProjectName(name);
+  const trimmed = String(root).replace(/\/+$/, "");
+  const inner = findWorktreeMarker(trimmed + "/");
+  return cleanProjectName(basename(inner ? markerRoot(inner) : trimmed));
 }
 
 const WORK_ROLE_MAP = { coord: "coordinator", orch: "orchestrator" };
@@ -368,8 +369,18 @@ function defaultWorkBin() {
  * Ask worktools' `work where <folder> --json`. Returns the parsed answer, or null when
  * `work` is missing, fails, times out, or says the folder is outside every project.
  */
+const workCache = new Map();
+
 export function askWorkWhere(cwd, { runner = spawnSync, bin = defaultWorkBin() } = {}) {
   if (!bin || bin === "0" || bin === "off") return null;
+  const cacheKey = runner === spawnSync ? `${bin}\0${cwd}` : null;
+  if (cacheKey && workCache.has(cacheKey)) return workCache.get(cacheKey);
+  const answer = runWorkWhere(cwd, runner, bin);
+  if (cacheKey) workCache.set(cacheKey, answer);
+  return answer;
+}
+
+function runWorkWhere(cwd, runner, bin) {
   try {
     const res = runner(bin, ["where", String(cwd), "--json"], { encoding: "utf8", timeout: 1500 });
     if (!res || res.error || res.status !== 0 || !res.stdout) return null;
@@ -387,6 +398,7 @@ const whereCache = new Map();
 /** Clear the per-process `whereIs` cache (tests). */
 export function clearWhereCache() {
   whereCache.clear();
+  workCache.clear();
 }
 
 /**
@@ -443,10 +455,21 @@ export function worktreeFolderOf(cwd) {
   return whereIs(cwd).folder;
 }
 
+/**
+ * The folder x-harness runs `git -C` in and keys memory on. It keeps the folder-path rules:
+ * `work where`'s root is the project container, which is not a git repo in the
+ * `<project>/main` + `<project>/branches/` layout.
+ */
 export function worktreeRootOf(cwd, gitCommonDir = null) {
-  const w = whereIs(cwd, { gitCommonDir });
-  if (w.root) return w.root;
   return fallbackRootOf(cwd, gitCommonDir);
+}
+
+/** Project for a stored root folder (e.g. a workstreams row's repo_root). Cached per folder. */
+export function projectForRoot(root) {
+  if (!root) return null;
+  const git = detectGitContext(root);
+  const w = whereIs(root, { gitCommonDir: git.gitCommonDir });
+  return w.project ?? fallbackProject(root);
 }
 
 /** Project for a folder: `work where`'s answer, else the root folder's name (git-aware). */
@@ -537,49 +560,65 @@ export function qualifyWorkstream(project, ws) {
   return p ? `${p}/${clean}` : clean;
 }
 
-/** Every workstream key the database knows: the workstreams table plus agents and board items. */
+/** Every workstream key the database knows: the workstreams table, agents, items and board. */
 export function knownWorkstreamKeys(db) {
   const rows = [
     ...db.all("SELECT name AS k FROM workstreams"),
     ...db.all("SELECT DISTINCT workstream AS k FROM agents WHERE workstream IS NOT NULL"),
     ...db.all("SELECT DISTINCT workstream AS k FROM workstream_items"),
+    ...db.all("SELECT DISTINCT workstream AS k FROM board_events"),
   ];
   return [...new Set(rows.map((r) => r.k).filter(Boolean))];
 }
 
+/** Whether some table already stores this exact workstream name. */
+export function workstreamExists(db, key) {
+  return Boolean(
+    db.get("SELECT 1 AS ok FROM workstreams WHERE name = ?", key) ||
+      db.get("SELECT 1 AS ok FROM agents WHERE workstream = ? LIMIT 1", key) ||
+      db.get("SELECT 1 AS ok FROM workstream_items WHERE workstream = ? LIMIT 1", key) ||
+      db.get("SELECT 1 AS ok FROM board_events WHERE workstream = ? LIMIT 1", key)
+  );
+}
+
+/** Qualified keys whose workstream part is `bare` (`frag` -> [`dupe-com/frag`, ...]). */
+export function qualifiedKeysFor(db, bare) {
+  return knownWorkstreamKeys(db)
+    .filter((k) => k.includes("/") && workstreamBare(k) === bare)
+    .sort();
+}
+
 /**
  * Turn what a caller passed (`frag` or `dupe-com/frag`) into the stored key.
- *  1. A qualified key is used as given (or, before the migration, its legacy bare row).
- *  2. A bare name resolves to the one qualified key that ends with `/<name>`.
- *  3. Two or more such keys (two projects) is an error naming them.
- *  4. Otherwise a legacy bare row with that exact name (unmigrated database) is used.
+ *  1. A name some table already stores exactly is used as is.
+ *  2. Unmigrated database: `dupe-com/frag` joins the legacy bare `frag` row when that row's
+ *     repo_root is in project dupe-com and no other project has a `/frag` key.
+ *  3. A bare name resolves to the one qualified key that ends with `/<name>`.
+ *  4. Two or more such keys (two projects) is an error naming them.
  *  5. Otherwise the name is qualified with the caller's project, or stays bare if unknown.
  */
-export function resolveWorkstreamKey(db, input, { project = null, keys } = {}) {
+export function resolveWorkstreamKey(db, input, { project = null, projectFor = projectForRoot } = {}) {
   const clean = cleanWorkstreamKey(input);
   if (!clean) return null;
-  const known = keys ?? knownWorkstreamKeys(db);
+  if (workstreamExists(db, clean)) return clean;
+  const bare = workstreamBare(clean);
+  const qualified = qualifiedKeysFor(db, bare);
   if (clean.includes("/")) {
-    if (known.includes(clean)) return clean;
-    // Unmigrated database: the legacy bare row is this workstream until `migrate-keys` runs,
-    // so a new session joins the existing board instead of starting an empty one beside it.
-    const bare = workstreamBare(clean);
-    const otherQualified = known.some((k) => k.includes("/") && workstreamBare(k) === bare);
-    if (!otherQualified && known.includes(bare)) return bare;
+    if (qualified.length === 0) {
+      const legacy = db.get("SELECT repo_root FROM workstreams WHERE name = ?", bare);
+      if (legacy && projectFor(legacy.repo_root) === workstreamProject(clean)) return bare;
+    }
     return clean;
   }
-  const qualified = known.filter((k) => k.includes("/") && workstreamBare(k) === clean);
   if (qualified.length === 1) return qualified[0];
   if (qualified.length > 1) {
     throw new Error(
-      `Workstream "${clean}" is ambiguous: ${qualified.sort().join(", ")}. Use the full <project>/<ws> name.`
+      `Workstream "${clean}" is ambiguous: ${qualified.join(", ")}. Use the full <project>/<ws> name.`
     );
   }
-  if (known.includes(clean)) return clean;
   return qualifyWorkstream(project, clean);
 }
 
-// FNV-1a hash matching coordinator-mod so every harness agrees on the exact emoji.
 // Hashes the bare name, so `dupe-com/frag` and `frag` get the same emoji as the mod's tabs.
 export function workstreamEmoji(key) {
   if (!key) return "◆";
