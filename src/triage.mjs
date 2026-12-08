@@ -14,7 +14,12 @@ import {
   submitHumanAnswer,
 } from "./coord.mjs";
 import { createInboxSession } from "./core.mjs";
-import { groupAgentsByBucket, STATUS_BUCKET_LABELS, STATUS_BUCKET_ORDER } from "./workstream.mjs";
+import {
+  groupAgentsByBucket,
+  resolveWorkstreamKey,
+  STATUS_BUCKET_LABELS,
+  STATUS_BUCKET_ORDER,
+} from "./workstream.mjs";
 
 const ESC = "\x1b[";
 const REFRESH_MS = 5_000;
@@ -107,7 +112,8 @@ export function sortTriageItems(items) {
   });
 }
 
-export function loadTriageData(db, { workstream, now = Date.now() } = {}) {
+export function loadTriageData(db, { workstream: wsInput, now = Date.now() } = {}) {
+  const workstream = wsInput ? resolveWorkstreamKey(db, wsInput) : null;
   const rows = workstream
     ? db.all(
         `SELECT * FROM workstream_items

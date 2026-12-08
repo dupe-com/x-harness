@@ -2,12 +2,16 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { emitOsc7501, mapAgentStateToOsc7501 } from "./osc7501.mjs";
 import {
+  cleanWorkstreamKey,
   computeWaitingStatus,
   detectGitContext,
   detectTmuxTarget,
   inferRole,
-  inferWorkstream,
+  inferWorkstreamKey,
   nudgeIdleTmuxPane,
+  projectOf,
+  resolveWorkstreamKey,
+  workstreamBare,
   workstreamEmoji,
   worktreeRootOf,
 } from "./workstream.mjs";
@@ -286,6 +290,10 @@ export function createInboxSession(db, opts = {}) {
   const gitCtx = opts.branch !== undefined ? { branch: opts.branch, gitCommonDir: null } : detectGitContext(cwd);
   const branch = gitCtx.branch;
   const worktreeRoot = opts.worktreeRoot ?? worktreeRootOf(cwd, gitCtx.gitCommonDir);
+  const project =
+    opts.project !== undefined
+      ? opts.project
+      : projectOf(cwd, gitCtx.gitCommonDir) ?? (opts.worktreeRoot ? projectOf(opts.worktreeRoot) : null);
   const tmuxTarget = opts.tmuxTarget !== undefined ? opts.tmuxTarget : detectTmuxTarget();
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
@@ -314,11 +322,34 @@ export function createInboxSession(db, opts = {}) {
   if (isDelegatedChild && (myRole === "coordinator" || myRole === "orchestrator")) {
     myRole = "builder";
   }
+  const inferredWs = () => {
+    const key = inferWorkstreamKey(cwd, gitCtx.gitCommonDir);
+    try {
+      return key ? resolveWorkstreamKey(db, key, { project }) : null;
+    } catch {
+      return key;
+    }
+  };
+  // A bare name (`frag`) resolves to its one `<project>/frag` key. At startup an ambiguous
+  // name must not kill the server: fall back to the folder's key, else keep it as given.
+  const startupWs = (input) => {
+    try {
+      return resolveWorkstreamKey(db, input, { project });
+    } catch {
+      return inferredWs() ?? cleanWorkstreamKey(input);
+    }
+  };
   const envWs = process.env.X_HARNESS_WORKSTREAM
-    ? sanitizeSegment(process.env.X_HARNESS_WORKSTREAM, 32) || null
+    ? cleanWorkstreamKey(process.env.X_HARNESS_WORKSTREAM)
     : null;
   let myWorkstream =
-    opts.workstream !== undefined ? opts.workstream : envWs ?? inferWorkstream(cwd);
+    opts.workstream !== undefined
+      ? opts.workstream
+        ? startupWs(opts.workstream)
+        : null
+      : envWs
+        ? startupWs(envWs)
+        : inferredWs();
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -367,7 +398,7 @@ export function createInboxSession(db, opts = {}) {
          VALUES (?, ?, ?, ?, ?, ?)`,
         wsName,
         worktreeRoot,
-        `${wsName}-*`,
+        `${workstreamBare(wsName)}-*`,
         workstreamEmoji(wsName),
         ownerName,
         now
@@ -388,7 +419,7 @@ export function createInboxSession(db, opts = {}) {
     const nextWorkstream =
       meta.workstream !== undefined
         ? meta.workstream
-          ? sanitizeSegment(meta.workstream, 32)
+          ? resolveWorkstreamKey(db, meta.workstream, { project })
           : null
         : myWorkstream;
     const nextPrUrl = meta.prUrl !== undefined ? (meta.prUrl ? String(meta.prUrl).trim() : null) : myPrUrl;
@@ -849,9 +880,13 @@ export function createInboxSession(db, opts = {}) {
     const registeredWs = dbRow ? dbRow.workstream || null : myWorkstream;
     const requestedWs =
       workstream !== undefined && workstream !== null && String(workstream).trim()
-        ? sanitizeSegment(workstream, 32)
+        ? cleanWorkstreamKey(workstream)
         : null;
-    if (requestedWs && requestedWs !== registeredWs) {
+    // A bare name matches the registered key's workstream part (`frag` ~ `dupe-com/frag`).
+    const sameWs =
+      requestedWs === registeredWs ||
+      (requestedWs && !requestedWs.includes("/") && registeredWs && workstreamBare(registeredWs) === requestedWs);
+    if (requestedWs && !sameWs) {
       throw new Error(
         `Cannot change workstream via inbox_report (registered: "${registeredWs || "none"}", requested: "${requestedWs}"). Use inbox_register to change workstream.`
       );
@@ -967,6 +1002,7 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function listAgents(includeOffline = false, { workstream, includeWaiting = false } = {}) {
+    const wsFilter = workstream ? resolveWorkstreamKey(db, workstream, { project }) : null;
     const rows = db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
     const now = Date.now();
     return rows
@@ -1000,7 +1036,7 @@ export function createInboxSession(db, opts = {}) {
         }
         return item;
       })
-      .filter((a) => (includeOffline || a.online) && (!workstream || a.workstream === workstream));
+      .filter((a) => (includeOffline || a.online) && (!wsFilter || a.workstream === wsFilter));
   }
 
   function whoami() {
@@ -1013,6 +1049,7 @@ export function createInboxSession(db, opts = {}) {
       live_permission_mode: myLivePermissionMode,
       workstream: myWorkstream,
       workstream_emoji: myWorkstream ? workstreamEmoji(myWorkstream) : null,
+      project,
       cwd,
       worktree_root: worktreeRoot,
       branch,
@@ -1038,6 +1075,9 @@ export function createInboxSession(db, opts = {}) {
   return {
     get name() {
       return myName;
+    },
+    get project() {
+      return project;
     },
     get role() {
       return myRole;

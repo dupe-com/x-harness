@@ -26,7 +26,7 @@ import {
   uninstallCliShim,
   uninstallSkills,
 } from "../src/cli.mjs";
-import { listWorkstreamSessions, submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
+import { getWorkstreamStatus, listWorkstreamSessions, submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
 import {
   assertPermissionCeiling,
   createInboxSession,
@@ -54,7 +54,7 @@ import {
   startDelegation,
 } from "../src/delegate.mjs";
 import { buildLaunchPlan, buildWindowTitle, ensureWorktree, resolveWorktreeTarget } from "../src/launcher.mjs";
-import { ALL_TOOLS, getExposedTools, searchTools } from "../src/mcp-server.mjs";
+import { ALL_TOOLS, createToolDispatcher, getExposedTools, searchTools } from "../src/mcp-server.mjs";
 import {
   claudeProjectSlug,
   computeHandoffDirName,
@@ -93,13 +93,19 @@ import {
   bucketForAgent,
   extractTmuxPaneId,
   groupAgentsByBucket,
+  askWorkWhere,
   inferRole,
   inferWorkstream,
+  inferWorkstreamKey,
   isPaneIdleForNudge,
   nudgeIdleTmuxPane,
+  resolveWorkstreamKey,
   STATUS_BUCKET_ORDER,
+  whereIs,
   workstreamEmoji,
+  worktreeRootOf,
 } from "../src/workstream.mjs";
+import { migrateWorkstreamKeys } from "../src/migrate-keys.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BIN = resolve(__dirname, "..", "bin", "x-harness.mjs");
@@ -112,6 +118,23 @@ function cleanupDb() {
     rmSync(DB_PATH + suffix, { force: true });
   }
 }
+
+// A stand-in for worktools' `work where --json`, so tests never depend on this machine's
+// `work` or on the checkout folder's name. Folders in a worktree layout (`/branches/`, ...)
+// get "outside", which exercises the fallback rules; anything else is project "testproj".
+const STUB_DIR = mkdtempSync(join(tmpdir(), "x-harness-work-stub-"));
+const WORK_STUB = join(STUB_DIR, "work");
+writeFileSync(
+  WORK_STUB,
+  `#!${process.execPath}
+const p = process.argv[3] || process.cwd();
+const outside = /\\/(branches|\\.worktrees|\\.claude\\/worktrees|\\.agents\\/worktrees)\\/|-worktrees\\//.test(p);
+const base = { path: p, project: null, kind: "outside", role: null, root: null, main: null, worktree: null, folder: null, ws: null, key: null, runs: null };
+process.stdout.write(JSON.stringify(outside ? base : { ...base, project: "testproj", kind: "main", root: p, main: p, worktree: p, folder: p.split("/").pop() }));
+`,
+  { mode: 0o755 }
+);
+process.env.X_HARNESS_WORK_BIN = WORK_STUB;
 
 cleanupDb();
 
@@ -282,7 +305,7 @@ try {
   const agentList = await agy1.callTool("inbox_list_agents", { workstream: "chat" });
   const peerEntry = agentList.data.agents.find((a) => a.name === "claude-api");
   assert.equal(peerEntry.role, "builder");
-  assert.equal(peerEntry.workstream, "chat");
+  assert.equal(peerEntry.workstream, "testproj/chat");
   assert.equal(peerEntry.waiting.tone, "owe");
 
   // 4b. Builder inbox_report updates state, logs board event, and notifies live coordinator
@@ -897,7 +920,7 @@ try {
     // CLI coord status works cleanly
     const cliCoord = await runCli(["coord", "status", "chat", "--json"]);
     assert.equal(cliCoord.code, 0, cliCoord.stderr);
-    assert.equal(JSON.parse(cliCoord.stdout).workstream, "chat");
+    assert.equal(JSON.parse(cliCoord.stdout).workstream, "testproj/chat");
 
     // 13. Zero-token Orchestrator gate: push, stuck nudge, offer/retry/drop, 3/ws + 10/day + 1-restart/day caps, denial & digest
     const orchDbPath = join(mirrorDir, "orch-test.db");
@@ -3067,10 +3090,240 @@ try {
     }
   }
 
+  // 40. Project keys: `work where`, the fallback rules, `<project>/<ws>` keys, bare-name aliasing,
+  // the collision error, and the bare -> qualified migration.
+  {
+    // 40a. `work where` answers win; roles map coord/orch -> coordinator/orchestrator.
+    const fakeWork = (answer, status = 0) => () => ({ status, stdout: JSON.stringify(answer) });
+    const coordAnswer = {
+      project: "dupe-com", kind: "coord", role: "coord", root: "/W/dupe-com", folder: "agy-coord", ws: "agy", key: "dupe-com/agy",
+    };
+    const w1 = whereIs("/W/dupe-com/branches/agy-coord", { runner: fakeWork(coordAnswer) });
+    assert.deepEqual(
+      { project: w1.project, root: w1.root, ws: w1.ws, key: w1.key, role: w1.role, source: w1.source },
+      { project: "dupe-com", root: "/W/dupe-com", ws: "agy", key: "dupe-com/agy", role: "coordinator", source: "work" }
+    );
+    const opsOrch = whereIs("/W/_ops/work-orch", {
+      runner: fakeWork({ project: "_ops", kind: "orch", role: "orch", root: "/W/_ops", folder: "work-orch", ws: "work" }),
+    });
+    assert.equal(opsOrch.role, "orchestrator");
+    assert.equal(opsOrch.key, "_ops/work");
+
+    // 40b. Fallback when `work` is missing, fails, prints junk, or says "outside".
+    const missing = whereIs("/W/dupe-com/branches/frag-buylinks", { bin: join(STUB_DIR, "no-such-work") });
+    assert.equal(missing.source, "fallback");
+    assert.equal(missing.key, "dupe-com/frag");
+    assert.equal(missing.role, "builder");
+    assert.equal(askWorkWhere("/x", { runner: () => ({ status: 1, stdout: "" }) }), null);
+    assert.equal(askWorkWhere("/x", { runner: () => ({ status: 0, stdout: "not json" }) }), null);
+    assert.equal(askWorkWhere("/x", { runner: () => ({ error: new Error("ENOENT") }) }), null);
+    const outside = whereIs("/W/dupe-com-worktrees/misc-action-button", {
+      runner: fakeWork({ project: null, kind: "outside", root: null, ws: null }),
+    });
+    assert.equal(outside.source, "fallback");
+    // The sibling `<repo>-worktrees/<name>` layout that `launch --worktree` creates.
+    assert.equal(outside.project, "dupe-com");
+    assert.equal(outside.root, "/W/dupe-com");
+    assert.equal(outside.key, "dupe-com/misc");
+    assert.equal(inferWorkstream("/W/app-worktrees/chat-fix"), "chat");
+    assert.equal(inferWorkstreamKey("/W/app-worktrees/chat-fix"), "app/chat");
+    assert.equal(inferRole("/W/app-worktrees/chat-coord"), "coordinator");
+    assert.equal(worktreeRootOf("/W/app-worktrees/chat-fix"), "/W/app");
+    // A worktree outside every marker whose git common dir is `<root>/branches/main/.git`.
+    process.env.X_HARNESS_WORK_BIN = join(STUB_DIR, "no-such-work");
+    try {
+      assert.equal(worktreeRootOf("/elsewhere/rex-port", "/W/dupe-com/branches/main/.git"), "/W/dupe-com");
+    } finally {
+      process.env.X_HARNESS_WORK_BIN = WORK_STUB;
+    }
+    // Old fallback rules are unchanged.
+    assert.equal(inferWorkstream("/repo/.claude/worktrees/seo-audit"), "seo");
+    assert.equal(inferWorkstreamKey("/repo/branches/chat-neon-review"), "repo/chat");
+    assert.equal(inferWorkstream("/plain/folder"), null);
+    // Emoji and tab titles use the bare name, so tab colors do not change.
+    assert.equal(workstreamEmoji("dupe-com/frag"), workstreamEmoji("frag"));
+    assert.equal(buildWindowTitle({ role: "coordinator", workstream: "dupe-com/frag" }), `${workstreamEmoji("frag")} frag Coordinator`);
+
+    // 40c. Keys, aliasing and the collision error, through the MCP tool dispatcher.
+    const keyDir = mkdtempSync(join(tmpdir(), "x-harness-keys-"));
+    const keyDb = await openDatabase(join(keyDir, "keys.db"));
+    try {
+      const builder = createInboxSession(keyDb, {
+        harness: "claude", name: "claude-frag-a", cwd: keyDir, branch: null, pid: process.pid,
+        project: "alpha", workstream: "frag",
+      });
+      assert.equal(builder.whoami().workstream, "alpha/frag");
+      const dispatch = createToolDispatcher(keyDb, builder);
+      // Bare `frag` resolves to the one `alpha/frag`.
+      const st = await dispatch("coord_status", {
+        workstream: "frag",
+        upsert: [{ id: "q1", section: "waiting", text: "Ship it?" }],
+      });
+      assert.equal(st.workstream, "alpha/frag");
+      assert.equal((await dispatch("coord_status", { workstream: "alpha/frag" })).sections.waiting.length, 1);
+      const sess = await dispatch("coord_sessions", { workstream: "frag", include_offline: true });
+      assert.equal(sess.workstream, "alpha/frag");
+      assert.deepEqual(sess.sessions.map((x) => x.workstream), ["alpha/frag"]);
+      const listed = await dispatch("inbox_list_agents", { workstream: "frag", include_offline: true });
+      assert.deepEqual(listed.agents.map((a) => a.workstream), ["alpha/frag"]);
+      // inbox_report accepts the bare name of the registered key.
+      const rep = await dispatch("inbox_report", { state: "working", workstream: "frag" });
+      assert.equal(rep.state, "working");
+      await assert.rejects(dispatch("inbox_report", { state: "working", workstream: "chat" }), /Cannot change workstream/);
+      // A bare name nobody has yet takes the caller's project.
+      const fresh = await dispatch("coord_board", { workstream: "billing", append: "started" });
+      assert.equal(fresh.workstream, "alpha/billing");
+
+      // Two projects with `misc`: the bare name is an error, the full key works.
+      updateWorkstreamStatus(keyDb, { workstream: "alpha/misc", upsert: [{ id: "a1", section: "queued", text: "A" }] });
+      updateWorkstreamStatus(keyDb, { workstream: "beta/misc", upsert: [{ id: "b1", section: "queued", text: "B" }] });
+      assert.throws(() => resolveWorkstreamKey(keyDb, "misc"), /ambiguous: alpha\/misc, beta\/misc/);
+      await assert.rejects(dispatch("coord_status", { workstream: "misc" }), /ambiguous/);
+      await assert.rejects(dispatch("inbox_register", { name: "claude-frag-a", workstream: "misc" }), /ambiguous/);
+      assert.equal((await dispatch("coord_status", { workstream: "beta/misc" })).sections.queued[0].id, "b1");
+      // The workstreams table keeps one row per project.
+      assert.deepEqual(
+        keyDb.all("SELECT name FROM workstreams ORDER BY name").map((r) => r.name),
+        ["alpha/billing", "alpha/frag", "alpha/misc", "beta/misc"]
+      );
+    } finally {
+      keyDb.close();
+    }
+
+    // 40d. New code on an unmigrated database joins the legacy bare row.
+    const legacyDb = await openDatabase(join(keyDir, "legacy.db"));
+    try {
+      legacyDb.run(
+        `INSERT INTO workstreams (name, repo_root, pattern, emoji, owner_agent, updated_at)
+         VALUES ('frag', '/W/dupe-com', 'frag-*', NULL, 'claude-frag-coord', 1)`
+      );
+      legacyDb.run(
+        `INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at)
+         VALUES ('frag', 'w1', 'waiting', 'Old question', 1, 1)`
+      );
+      assert.equal(resolveWorkstreamKey(legacyDb, "dupe-com/frag"), "frag");
+      assert.equal(resolveWorkstreamKey(legacyDb, "frag"), "frag");
+      const lateSession = createInboxSession(legacyDb, {
+        harness: "claude", name: "claude-frag-late", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/frag",
+      });
+      assert.equal(lateSession.whoami().workstream, "frag");
+    } finally {
+      legacyDb.close();
+    }
+
+    // 40e. Migration on a fixture DB: dry run, apply, re-run.
+    const migDb = await openDatabase(join(keyDir, "migrate.db"));
+    try {
+      const roots = { "/W/dupe-com": "dupe-com", "/W/x-harness": "x-harness", "/W/worktools": "worktools" };
+      const projectFor = (root) => {
+        for (const [prefix, proj] of Object.entries(roots)) if (String(root).startsWith(prefix)) return proj;
+        return null;
+      };
+      const ins = (sql, ...p) => migDb.run(sql, ...p);
+      ins(`INSERT INTO workstreams (name, repo_root, pattern, updated_at) VALUES ('frag', '/W/dupe-com', 'frag-*', 1)`);
+      ins(`INSERT INTO workstreams (name, repo_root, pattern, updated_at) VALUES ('agy', '/W/dupe-com', 'agy-*', 1)`);
+      ins(`INSERT INTO workstreams (name, repo_root, pattern, updated_at) VALUES ('lost', '/nowhere', 'lost-*', 1)`);
+      ins(`INSERT INTO workstreams (name, repo_root, pattern, updated_at) VALUES ('seo', '/W/dupe-com', 'seo-*', 1)`);
+      ins(`INSERT INTO workstreams (name, repo_root, pattern, updated_at) VALUES ('dupe-com/seo', '/W/dupe-com', 'seo-*', 2)`);
+      const agent = (id, name, ws, root) =>
+        ins(
+          `INSERT INTO agents (id, name, harness, cwd, pid, workstream, worktree_root, registered_at, last_seen_at)
+           VALUES (?, ?, 'claude', ?, 1, ?, ?, 1, 1)`,
+          id, name, root, ws, root
+        );
+      agent("a1", "claude-frag-coord", "frag", "/W/dupe-com");
+      // A builder working on the agy workstream from an x-harness folder stays with its coordinator.
+      agent("a2", "claude-agy-b2", "agy", "/W/x-harness");
+      // No workstreams row: the agent's own root decides.
+      agent("a3", "claude-where-resolver", "where", "/W/worktools");
+      agent("a4", "claude-solo", null, "/W/dupe-com");
+      agent("a5", "claude-done", "dupe-com/frag", "/W/dupe-com");
+      ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('frag', 'w1', 'waiting', 'Q', 1, 1)`);
+      ins(`INSERT INTO board_events (workstream, actor, kind, body, created_at) VALUES ('frag', 'x', 'note', 'n', 1)`);
+      ins(`INSERT INTO human_answers (workstream, item_id, item_text_snapshot, answer, created_at) VALUES ('frag', 'w1', 'Q', 'yes', 1)`);
+      ins(`INSERT INTO orch_actions (day_key, kind, workstream, text, created_at) VALUES ('2026-12-07', 'push', 'frag', 't', 1)`);
+      ins(`INSERT INTO orch_offers (offer_key, workstream, kind, first_offered_at, last_offered_at) VALUES ('push:frag:w1', 'frag', 'push', 1, 1)`);
+      ins(`INSERT INTO orch_meta (key, value, updated_at) VALUES ('ws_live:frag', '1', 1)`);
+      ins(`INSERT INTO pr_watch_state (pr_url, workstream, snapshot_json, updated_at) VALUES ('https://x/pr/1', 'frag', '{}', 1)`);
+      ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('seo', 's1', 'queued', 'S', 1, 1)`);
+
+      const snapshot = () =>
+        JSON.stringify(
+          ["workstreams", "agents", "workstream_items", "board_events", "human_answers", "orch_actions", "orch_offers", "orch_meta", "pr_watch_state"].map(
+            (t) => migDb.all(`SELECT * FROM ${t} ORDER BY 1`)
+          )
+        );
+      const before = snapshot();
+      const dry = migrateWorkstreamKeys(migDb, { dryRun: true, projectFor });
+      assert.equal(snapshot(), before, "dry run must not change anything");
+      assert.deepEqual(dry.workstreams.map((w) => `${w.old}->${w.new}`), ["agy->dupe-com/agy", "frag->dupe-com/frag"]);
+      assert.deepEqual(dry.conflicts.map((c) => c.old), ["seo"]);
+      assert.ok(dry.skipped.some((x) => x.table === "workstreams" && x.old === "lost"));
+
+      const res = migrateWorkstreamKeys(migDb, { projectFor });
+      assert.ok(res.rows_changed > 0);
+      const wsOf = (id) => migDb.get("SELECT workstream FROM agents WHERE id = ?", id).workstream;
+      assert.equal(wsOf("a1"), "dupe-com/frag");
+      assert.equal(wsOf("a2"), "dupe-com/agy");
+      assert.equal(wsOf("a3"), "worktools/where");
+      assert.equal(wsOf("a4"), null);
+      assert.equal(wsOf("a5"), "dupe-com/frag");
+      for (const t of ["workstream_items", "board_events", "human_answers", "orch_actions", "pr_watch_state"]) {
+        assert.equal(migDb.get(`SELECT COUNT(*) AS c FROM ${t} WHERE workstream = 'dupe-com/frag'`).c, 1, t);
+      }
+      assert.equal(migDb.get("SELECT offer_key FROM orch_offers").offer_key, "push:dupe-com/frag:w1");
+      assert.ok(migDb.get("SELECT 1 AS ok FROM orch_meta WHERE key = 'ws_live:dupe-com/frag'"));
+      // Conflicting and unresolvable names are left alone.
+      assert.ok(migDb.get("SELECT 1 AS ok FROM workstreams WHERE name = 'seo'"));
+      assert.ok(migDb.get("SELECT 1 AS ok FROM workstream_items WHERE workstream = 'seo'"));
+      assert.ok(migDb.get("SELECT 1 AS ok FROM workstreams WHERE name = 'lost'"));
+      // The migrated board reads through the bare name.
+      assert.equal(getWorkstreamStatus(migDb, "frag").workstream, "dupe-com/frag");
+      assert.equal(getWorkstreamStatus(migDb, "frag").sections.waiting[0].id, "w1");
+
+      // Re-running changes nothing.
+      const after = snapshot();
+      const again = migrateWorkstreamKeys(migDb, { projectFor });
+      assert.equal(again.total, 0);
+      assert.equal(again.rows_changed, 0);
+      assert.equal(snapshot(), after);
+    } finally {
+      migDb.close();
+      rmSync(keyDir, { recursive: true, force: true });
+    }
+
+    // 40f. CLI migrate-keys --dry-run on a fixture DB prints old -> new and changes nothing.
+    const cliDir = mkdtempSync(join(tmpdir(), "x-harness-migrate-cli-"));
+    try {
+      const cliDbPath = join(cliDir, "cli.db");
+      const cdb = await openDatabase(cliDbPath);
+      cdb.run(`INSERT INTO workstreams (name, repo_root, pattern, updated_at) VALUES ('chat', '/W/dupe-com', 'chat-*', 1)`);
+      cdb.close();
+      const runMig = (extra) =>
+        spawnSync(RUNTIME, [BIN, "migrate-keys", "--db", cliDbPath, ...extra], {
+          encoding: "utf8",
+          env: { ...process.env, X_HARNESS_DB: join(cliDir, "unused.db"), X_HARNESS_WORK_BIN: join(cliDir, "missing-work") },
+        });
+      const dryCli = runMig(["--dry-run"]);
+      assert.equal(dryCli.status, 0, dryCli.stderr);
+      assert.match(dryCli.stdout, /Dry run: nothing was changed/);
+      assert.match(dryCli.stdout, /chat -> dupe-com\/chat/);
+      const wetCli = runMig([]);
+      assert.equal(wetCli.status, 0, wetCli.stderr);
+      assert.match(wetCli.stdout, /Migrated: 1 rows changed/);
+      assert.match(runMig([]).stdout, /Nothing to migrate/);
+      assert.equal(existsSync(join(cliDir, "unused.db")), false);
+    } finally {
+      rmSync(cliDir, { recursive: true, force: true });
+    }
+  }
+
   console.log(`ALL TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);
 } finally {
   agy1.close();
   agy2.close();
   claude.close();
   cleanupDb();
+  rmSync(STUB_DIR, { recursive: true, force: true });
 }

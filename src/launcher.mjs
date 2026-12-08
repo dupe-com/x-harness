@@ -9,7 +9,15 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { sanitizeSegment } from "./core.mjs";
-import { detectGitContext, inferRole, inferWorkstream, workstreamEmoji, worktreeRootOf } from "./workstream.mjs";
+import {
+  cleanWorkstreamKey,
+  detectGitContext,
+  inferRole,
+  inferWorkstreamKey,
+  workstreamBare,
+  workstreamEmoji,
+  worktreeRootOf,
+} from "./workstream.mjs";
 
 export const VALID_HARNESSES = ["claude", "agy", "codex", "opencode", "cursor"];
 export const VALID_ROLES = ["solo", "builder", "coordinator", "orchestrator"];
@@ -20,8 +28,10 @@ export function shellQuote(arg) {
   return /[^a-zA-Z0-9_./:@=-]/.test(s) ? `'${s.replace(/'/g, "'\\''")}'` : s;
 }
 
-export function buildWindowTitle({ name, role, workstream }) {
+export function buildWindowTitle({ name, role, workstream: wsKey }) {
   if (role === "orchestrator") return "Orchestrator";
+  // Tab titles keep the bare name (`frag`), as before `<project>/<ws>` keys.
+  const workstream = workstreamBare(wsKey);
   const emoji = workstream ? workstreamEmoji(workstream) : "";
   if (role === "coordinator" && workstream) {
     return `${emoji} ${workstream} Coordinator`.trim();
@@ -305,14 +315,16 @@ export function buildLaunchPlan({
   const absCwd = resolve(cwd);
   const resolvedRole =
     role && VALID_ROLES.includes(role) ? role : inferRole(absCwd);
+  // Qualified `<project>/<ws>` when the folder says so; a bare name given here passes
+  // through and the session resolves it against the database when it starts.
   const resolvedWs =
     workstream !== undefined && workstream !== null
-      ? sanitizeSegment(workstream, 32) || null
-      : inferWorkstream(absCwd);
+      ? cleanWorkstreamKey(workstream)
+      : inferWorkstreamKey(absCwd);
   const resolvedName =
     sanitizeSegment(
       name ||
-        `${harness}-${resolvedWs || resolvedRole}${resolvedRole === "coordinator" ? "-coord" : ""}`,
+        `${harness}-${workstreamBare(resolvedWs) || resolvedRole}${resolvedRole === "coordinator" ? "-coord" : ""}`,
       40
     ) || `${harness}-session`;
 

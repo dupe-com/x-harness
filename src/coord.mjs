@@ -10,8 +10,8 @@
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { isPidAlive, resolveRequestMessages, sanitizeSegment } from "./core.mjs";
-import { computeWaitingStatus, workstreamEmoji } from "./workstream.mjs";
+import { isPidAlive, resolveRequestMessages } from "./core.mjs";
+import { computeWaitingStatus, resolveWorkstreamKey, workstreamBare, workstreamEmoji } from "./workstream.mjs";
 
 export const VALID_SECTIONS = ["waiting", "broken", "in_flight", "queued", "done"];
 export const VALID_BOARD_KINDS = ["note", "report", "decision", "routed", "answer", "handback"];
@@ -32,14 +32,24 @@ function cleanSingleLine(text, maxLen = MAX_ITEM_TEXT) {
     .slice(0, maxLen);
 }
 
-function cleanWorkstream(ws) {
-  const clean = sanitizeSegment(ws, 32);
+// Alert request ids tied to a board item. Builders may use the bare name (`frag:id`) or the
+// key (`dupe-com/frag:id`); clear both.
+function requestIdsFor(ws, id) {
+  const ids = [`triage:${ws}:${id}`, `${ws}:${id}`];
+  const bare = workstreamBare(ws);
+  if (bare !== ws) ids.push(`triage:${bare}:${id}`, `${bare}:${id}`);
+  return ids;
+}
+
+// Accepts `frag` or `dupe-com/frag`; a bare name resolves to its one qualified key.
+function cleanWorkstream(db, ws) {
+  const clean = resolveWorkstreamKey(db, ws);
   if (!clean) throw new Error("A valid workstream name is required.");
   return clean;
 }
 
 export function ensureWorkstream(db, workstream, opts = {}) {
-  const ws = cleanWorkstream(workstream);
+  const ws = cleanWorkstream(db, workstream);
   const now = Date.now();
   const existing = db.get("SELECT * FROM workstreams WHERE name = ?", ws);
 
@@ -67,7 +77,7 @@ export function ensureWorkstream(db, workstream, opts = {}) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       ws,
       opts.repoRoot || process.cwd(),
-      opts.pattern || `${ws}-*`,
+      opts.pattern || `${workstreamBare(ws)}-*`,
       opts.emoji || workstreamEmoji(ws),
       opts.ownerAgent ?? null,
       opts.boardPath ?? null,
@@ -80,7 +90,7 @@ export function ensureWorkstream(db, workstream, opts = {}) {
 }
 
 export function findCoordinatorForWorkstream(db, workstream) {
-  const ws = cleanWorkstream(workstream);
+  const ws = cleanWorkstream(db, workstream);
   const wsRow = db.get("SELECT owner_agent FROM workstreams WHERE name = ?", ws);
 
   // Prefer live coordinator agent row matching this workstream
@@ -145,7 +155,7 @@ function matchLatestAnswer(item, answers) {
 }
 
 export function getWorkstreamStatus(db, workstream) {
-  const ws = cleanWorkstream(workstream);
+  const ws = cleanWorkstream(db, workstream);
   const wsRow = db.get("SELECT * FROM workstreams WHERE name = ?", ws);
   const coord = findCoordinatorForWorkstream(db, ws);
 
@@ -294,7 +304,7 @@ export function updateWorkstreamStatus(
     now = Date.now(),
   } = {}
 ) {
-  const ws = cleanWorkstream(workstream);
+  const ws = cleanWorkstream(db, workstream);
 
   db.transaction(() => {
     ensureWorkstream(db, ws, {
@@ -402,7 +412,7 @@ export function updateWorkstreamStatus(
           ws,
           id
         );
-        resolveRequestMessages(db, [`triage:${ws}:${id}`, `${ws}:${id}`], { resolvedAt: now });
+        resolveRequestMessages(db, requestIdsFor(ws, id), { resolvedAt: now });
       }
     }
 
@@ -443,7 +453,7 @@ export function updateWorkstreamStatus(
 }
 
 export function appendBoardEvent(db, { workstream, actor = "coordinator", kind = "note", body, now = Date.now() } = {}) {
-  const ws = cleanWorkstream(workstream);
+  const ws = cleanWorkstream(db, workstream);
   const cleanKind = VALID_BOARD_KINDS.includes(kind) ? kind : null;
   if (!cleanKind) {
     throw new Error(`Invalid board event kind "${kind}". Expected one of: ${VALID_BOARD_KINDS.join(", ")}.`);
@@ -495,7 +505,7 @@ export function listBoardEvents(db, { workstream, kind, limit = 50 } = {}) {
   const params = [];
   if (workstream) {
     clauses.push("workstream = ?");
-    params.push(cleanWorkstream(workstream));
+    params.push(cleanWorkstream(db, workstream));
   }
   if (kind) {
     clauses.push("kind = ?");
@@ -526,7 +536,7 @@ export function listWorkstreamSessions(
   db,
   { workstream, viewerName, includeOffline = false, now = Date.now() } = {}
 ) {
-  const ws = workstream ? cleanWorkstream(workstream) : null;
+  const ws = workstream ? cleanWorkstream(db, workstream) : null;
   const rows = ws
     ? db.all("SELECT * FROM agents WHERE workstream = ? ORDER BY last_seen_at DESC", ws)
     : db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
@@ -653,7 +663,7 @@ export function submitHumanAnswer(
     now = Date.now(),
   } = {}
 ) {
-  const ws = cleanWorkstream(workstream);
+  const ws = cleanWorkstream(db, workstream);
   const id = String(itemId ?? "").trim();
   if (!ITEM_ID_RE.test(id)) {
     throw new Error(`Invalid item id "${id}".`);
@@ -746,7 +756,7 @@ export function submitHumanAnswer(
     );
 
     // Clear any stale unread alerts tied to this question before sending the human's answer.
-    resolveRequestMessages(db, [`triage:${ws}:${id}`, `${ws}:${id}`], { resolvedAt: now });
+    resolveRequestMessages(db, requestIdsFor(ws, id), { resolvedAt: now });
 
     if (coord?.name) {
       const threadId = `triage-${ws}-${id}-${randomBytes(2).toString("hex")}`;
@@ -782,7 +792,7 @@ export function submitHumanAnswer(
 }
 
 export function snoozeWorkstreamItem(db, { workstream, itemId, until = null } = {}) {
-  const ws = cleanWorkstream(workstream);
+  const ws = cleanWorkstream(db, workstream);
   const id = String(itemId ?? "").trim();
   const res = db.run(
     `UPDATE workstream_items

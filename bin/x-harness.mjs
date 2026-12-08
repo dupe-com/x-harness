@@ -8,6 +8,7 @@ import {
   runLaunch,
   runMemory,
   runMessages,
+  runMigrateKeys,
   runOrch,
   runPrWatch,
   runSitrep,
@@ -73,6 +74,9 @@ switch (cmd) {
   case "uninstall":
     await runUninstall(rest);
     break;
+  case "migrate-keys":
+    await runMigrateKeys(rest);
+    break;
   case "-h":
   case "--help":
   case "help":
@@ -99,6 +103,8 @@ Multi-agent workstreams (optional):
   x-harness orch <check|record|digest>             Zero-token Orchestrator gate & <=40L rollup digest
   x-harness launch [name] --harness <h> --role <r> Launch a session in tmux or directly
   x-harness pr-watch [--once|--interval <s>]       Route GitHub PR CI/review/conflict updates to builders
+  x-harness migrate-keys [--dry-run] [--db <path>] [--json]
+                                                   Rename bare workstream names to <project>/<ws> keys
 
 Internal (wired automatically by init):
   x-harness [serve]                                Start stdio MCP server

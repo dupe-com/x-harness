@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { findCoordinatorForWorkstream } from "./coord.mjs";
 import { isPidAlive } from "./core.mjs";
+import { resolveWorkstreamKey } from "./workstream.mjs";
 
 const FAIL_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "CANCELLED", "ERROR"]);
 
@@ -124,7 +125,7 @@ export function fetchPrSnapshot(prUrl) {
 export function pollTrackedPrs(
   db,
   {
-    workstream,
+    workstream: wsInput,
     prUrl,
     targetAgent,
     fetcher = fetchPrSnapshot,
@@ -132,6 +133,7 @@ export function pollTrackedPrs(
     now = Date.now(),
   } = {}
 ) {
+  const workstream = wsInput ? resolveWorkstreamKey(db, wsInput) : wsInput;
   const targets = [];
 
   if (prUrl) {

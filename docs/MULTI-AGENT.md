@@ -34,6 +34,22 @@ Solo and builder sessions see the 12 core tools upfront (keeping `coord_*` and `
 | `orch_record` | Transactionally record an Orchestrator action BEFORE acting (`<= 3` lanes/ws, `<= 10` lanes/day, `<= 1` restart/day; `denied` halts without retrying) |
 | `orch_digest` | Render a concise `<= 40`-line cross-workstream rollup digest |
 
+### Workstream keys: `<project>/<ws>`
+
+Every workstream has a two-part key, such as `dupe-com/frag` or `x-harness/agy`, so two projects can each have a `misc` workstream.
+
+- A session learns its project, workstream and role from worktools' `work where <folder> --json`, once per folder. Without `work` (or when it says the folder is outside every project), x-harness falls back to the folder rules: the first word of a folder under `branches/`, `.worktrees/`, `.claude/worktrees/`, `.agents/worktrees/` or a sibling `<repo>-worktrees/`, with the root folder's name as the project.
+- Anywhere you pass a workstream (`coord_status`, `coord_board`, `coord_sessions`, `inbox_register`, `inbox_list_agents`, `--workstream`), a bare name like `frag` still works. It resolves to the one key that ends in `/frag`. If two projects both have `frag`, x-harness asks for the full key. A bare name nobody uses yet takes your own project.
+- Emoji and tab titles still use the bare name, so colors do not change.
+- Databases from before keys existed keep working: a session whose folder says `dupe-com/frag` joins the old `frag` board. Run the one-off migration to rename the old rows:
+
+```bash
+x-harness migrate-keys --dry-run      # prints old -> new keys, changes nothing
+x-harness migrate-keys                # renames them in one transaction; safe to re-run
+```
+
+The migration takes each workstream's project from its stored repo root. Agent rows follow their workstream, so a builder that joined from another project's folder stays with its coordinator. A key that already exists is reported as a conflict and left alone.
+
 ## CLI Reference (Multi-Agent Workstreams)
 
 ```bash
