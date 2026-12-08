@@ -10,6 +10,7 @@ import {
   inferWorkstreamKey,
   nudgeIdleTmuxPane,
   projectOf,
+  requireWorkstreamKey,
   resolveWorkstreamKey,
   workstreamBare,
   workstreamEmoji,
@@ -327,7 +328,7 @@ export function createInboxSession(db, opts = {}) {
     try {
       return key ? resolveWorkstreamKey(db, key, { project }) : null;
     } catch {
-      return key;
+      return null; // a bare folder name two projects share: register none rather than a third board
     }
   };
   // A bare name (`frag`) resolves to its one `<project>/frag` key. At startup an ambiguous
@@ -420,7 +421,7 @@ export function createInboxSession(db, opts = {}) {
     if (!myWorkstream || myWorkstream.includes("/")) return myWorkstream;
     try {
       const rowWs = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId)?.workstream;
-      if (rowWs && rowWs.includes("/") && workstreamBare(rowWs) === myWorkstream) return rowWs;
+      if (rowWs && rowWs.includes("/") && workstreamBare(rowWs) === myWorkstream) myWorkstream = rowWs;
     } catch {
       // keep the in-memory value
     }
@@ -437,7 +438,7 @@ export function createInboxSession(db, opts = {}) {
     if (process.env.X_HARNESS_DELEGATE_TASK_ID && (nextRole === "coordinator" || nextRole === "orchestrator")) {
       nextRole = "builder";
     }
-    const nextWorkstream =
+    let nextWorkstream =
       meta.workstream !== undefined
         ? meta.workstream
           ? resolveWorkstreamKey(db, meta.workstream, { project })
@@ -473,6 +474,8 @@ export function createInboxSession(db, opts = {}) {
     const prevName = myName;
 
     db.transaction(() => {
+      // Re-read under the write lock: a migration may have renamed this row since.
+      if (meta.workstream === undefined) nextWorkstream = keptWorkstream();
       const existing = db.get("SELECT id, pid, name FROM agents WHERE name = ?", clean);
       if (existing && existing.id !== sessionId) {
         if (isPidAlive(existing.pid)) {
@@ -920,12 +923,17 @@ export function createInboxSession(db, opts = {}) {
         `Cannot change workstream via inbox_report (registered: "${registeredWs || "none"}", requested: "${requestedWs}"). Use inbox_register to change workstream.`
       );
     }
-    const ws = registeredWs;
+    let ws = registeredWs;
     const cleanRequestId = normalizeRequestId(requestId);
     const now = Date.now();
 
     let resolvedAlerts = 0;
     db.transaction(() => {
+      // Re-read under the write lock, so a migration that just renamed the row is followed.
+      const lockedRow = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId);
+      if (lockedRow && lockedRow.workstream && ws && workstreamBare(lockedRow.workstream) === workstreamBare(ws)) {
+        ws = lockedRow.workstream;
+      }
       db.run(
         `UPDATE agents
          SET state = ?, state_note = ?, pr_url = ?, last_seen_at = ?
@@ -1031,7 +1039,7 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function listAgents(includeOffline = false, { workstream, includeWaiting = false } = {}) {
-    const wsFilter = workstream ? resolveWorkstreamKey(db, workstream, { project }) : null;
+    const wsFilter = workstream ? requireWorkstreamKey(db, workstream, { project }) : null;
     const rows = db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
     const now = Date.now();
     return rows
@@ -1070,6 +1078,7 @@ export function createInboxSession(db, opts = {}) {
 
   function whoami() {
     syncPermissionFromDb();
+    keptWorkstream();
     return {
       name: myName,
       harness,

@@ -13,7 +13,7 @@ import { cancelDelegation, cleanupActiveDelegations, getDelegationStatus, startD
 import { VALID_HARNESSES } from "./launcher.mjs";
 import { getMemoryInfo } from "./memory.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
-import { resolveWorkstreamKey } from "./workstream.mjs";
+import { requireWorkstreamKey } from "./workstream.mjs";
 
 export const CORE_TOOL_NAMES = new Set([
   "inbox_whoami",
@@ -626,7 +626,7 @@ export function createToolDispatcher(
   { unlockedTools = new Set(), onToolsChanged = () => {}, delegateOpts = {} } = {}
 ) {
   // `frag` -> the one `<project>/frag` key; ambiguous bare names throw and reach the caller.
-  const wsArg = (value) => resolveWorkstreamKey(db, String(value), { project: session.project });
+  const wsArg = (value) => requireWorkstreamKey(db, String(value), { project: session.project });
 
   return async function handleToolCall(name, args = {}) {
     session.touchSelf();

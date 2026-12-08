@@ -118,8 +118,20 @@ export function planWorkstreamKeyMigration(db, { projectFor = projectForRoot } =
       if (!isBare(r.workstream)) continue;
       const key = childKey(r.workstream);
       if (key && table === "workstream_items" && itemNames.has(key)) {
-        // (workstream, section, id) is the primary key: merging into an existing board could collide.
-        skipped.push({ table, old: r.workstream, rows: Number(r.c), reason: `${key} already has board items` });
+        // (workstream, section, id) is the primary key: items that would collide stay behind.
+        const clash = Number(
+          db.get(
+            `SELECT COUNT(*) AS c FROM workstream_items a JOIN workstream_items b
+               ON a.section = b.section AND a.id = b.id
+             WHERE a.workstream = ? AND b.workstream = ?`,
+            r.workstream,
+            key
+          ).c
+        );
+        if (clash > 0) {
+          skipped.push({ table, old: r.workstream, rows: clash, reason: `${clash} item(s) already on ${key} with the same id; the rest move` });
+        }
+        if (clash < Number(r.c)) children.push({ table, old: r.workstream, new: key, rows: Number(r.c) - clash, orIgnore: true });
         continue;
       }
       if (!key) {
@@ -178,7 +190,8 @@ function applyPlan(db, plan) {
       rows += db.run("UPDATE agents SET workstream = ? WHERE id = ? AND workstream = ?", a.new, a.id, a.old).changes;
     }
     for (const c of plan.children) {
-      rows += db.run(`UPDATE ${c.table} SET workstream = ? WHERE workstream = ?`, c.new, c.old).changes;
+      const verb = c.orIgnore ? "UPDATE OR IGNORE" : "UPDATE";
+      rows += db.run(`${verb} ${c.table} SET workstream = ? WHERE workstream = ?`, c.new, c.old).changes;
     }
     for (const o of plan.offerKeys) {
       rows += db.run("UPDATE orch_offers SET offer_key = ? WHERE offer_key = ?", o.new, o.old).changes;

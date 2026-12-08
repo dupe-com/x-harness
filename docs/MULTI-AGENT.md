@@ -39,16 +39,18 @@ Solo and builder sessions see the 12 core tools upfront (keeping `coord_*` and `
 Every workstream has a two-part key, such as `dupe-com/frag` or `x-harness/agy`, so two projects can each have a `misc` workstream.
 
 - A session learns its project, workstream and role from worktools' `work where <folder> --json`, once per folder. Without `work` (or when it says the folder is outside every project), x-harness falls back to the folder rules: the first word of a folder under `branches/`, `.worktrees/`, `.claude/worktrees/`, `.agents/worktrees/` or a sibling `<repo>-worktrees/`, with the root folder's name as the project.
-- Anywhere you pass a workstream (`coord_status`, `coord_board`, `coord_sessions`, `inbox_register`, `inbox_list_agents`, `--workstream`), a bare name like `frag` still works. It resolves to the one key that ends in `/frag`. If two projects both have `frag`, x-harness asks for the full key. A bare name nobody uses yet takes your own project.
+- Anywhere you pass a workstream (`coord_status`, `coord_board`, `coord_sessions`, `inbox_register`, `inbox_list_agents`, `--workstream`), a bare name like `frag` still works. It resolves to the one key that ends in `/frag`. If two projects both have `frag`, x-harness asks for the full key. A bare name nobody uses yet takes your own project. A name stored exactly as given (an old bare row) is used as is.
+- `worktree_root` keeps its old meaning, the folder x-harness runs `git -C` in. `work where` decides the project, workstream and role.
 - Emoji and tab titles still use the bare name, so colors do not change.
 - Databases from before keys existed keep working: a session whose folder says `dupe-com/frag` joins the old `frag` board. Run the one-off migration to rename the old rows:
 
 ```bash
 x-harness migrate-keys --dry-run      # prints old -> new keys, changes nothing
 x-harness migrate-keys                # renames them in one transaction; safe to re-run
+x-harness migrate-keys --db <copy.db> --dry-run   # try it on a copy first
 ```
 
-The migration takes each workstream's project from its stored repo root. Agent rows follow their workstream, so a builder that joined from another project's folder stays with its coordinator. A key that already exists is reported as a conflict and left alone.
+The migration takes each workstream's project from its stored repo root. Agent rows follow their workstream, so a builder that joined from another project's folder stays with its coordinator. If a workstream's new key already has its own row, that name is reported as a conflict and left alone. Board items that would collide with an item already on the new key stay behind and are listed. Run it once the sessions that started before the upgrade have restarted: an older session still holding the bare name in memory can write it back.
 
 ## CLI Reference (Multi-Agent Workstreams)
 

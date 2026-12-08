@@ -322,7 +322,8 @@ function fallbackFolderOf(cwd) {
 
 function fallbackRootOf(cwd, gitCommonDir = null) {
   const m = findWorktreeMarker(cwd);
-  if (m) return markerRoot(m);
+  // The sibling `<repo>-worktrees/` rule is a guess from the name: git's answer wins.
+  if (m && !(m.rootEnd !== undefined && gitCommonDir)) return markerRoot(m);
   if (gitCommonDir) {
     // Common dir is `<root>/.git` or bare repo root
     return basename(gitCommonDir) === ".git" ? dirname(gitCommonDir) : gitCommonDir;
@@ -356,7 +357,10 @@ function fallbackProject(root) {
   if (!root) return null;
   const trimmed = String(root).replace(/\/+$/, "");
   const inner = findWorktreeMarker(trimmed + "/");
-  return cleanProjectName(basename(inner ? markerRoot(inner) : trimmed));
+  const base = inner ? markerRoot(inner) : trimmed;
+  // `<project>/main` (worktools layout): the checkout is named after its branch, not the project.
+  const name = /^(main|master)$/i.test(basename(base)) ? basename(dirname(base)) : basename(base);
+  return cleanProjectName(name);
 }
 
 const WORK_ROLE_MAP = { coord: "coordinator", orch: "orchestrator" };
@@ -436,7 +440,7 @@ export function whereIs(cwd, { runner, bin, gitCommonDir = null, useCache = true
     const ws = fallbackWorkstream(abs);
     const m = findWorktreeMarker(abs);
     const root = m || gitCommonDir ? fallbackRootOf(abs, gitCommonDir) : null;
-    const project = root ? fallbackProject(root) : null;
+    const project = m ? fallbackProject(markerRoot(m)) : root ? fallbackProject(root) : null;
     out = {
       project,
       root,
@@ -567,6 +571,7 @@ export function knownWorkstreamKeys(db) {
     ...db.all("SELECT DISTINCT workstream AS k FROM agents WHERE workstream IS NOT NULL"),
     ...db.all("SELECT DISTINCT workstream AS k FROM workstream_items"),
     ...db.all("SELECT DISTINCT workstream AS k FROM board_events"),
+    ...db.all("SELECT DISTINCT workstream AS k FROM orch_actions"),
   ];
   return [...new Set(rows.map((r) => r.k).filter(Boolean))];
 }
@@ -577,7 +582,8 @@ export function workstreamExists(db, key) {
     db.get("SELECT 1 AS ok FROM workstreams WHERE name = ?", key) ||
       db.get("SELECT 1 AS ok FROM agents WHERE workstream = ? LIMIT 1", key) ||
       db.get("SELECT 1 AS ok FROM workstream_items WHERE workstream = ? LIMIT 1", key) ||
-      db.get("SELECT 1 AS ok FROM board_events WHERE workstream = ? LIMIT 1", key)
+      db.get("SELECT 1 AS ok FROM board_events WHERE workstream = ? LIMIT 1", key) ||
+      db.get("SELECT 1 AS ok FROM orch_actions WHERE workstream = ? LIMIT 1", key)
   );
 }
 
@@ -588,11 +594,18 @@ export function qualifiedKeysFor(db, bare) {
     .sort();
 }
 
+/** Like resolveWorkstreamKey, but a non-empty input that cleans to nothing (`alpha/`) is an error. */
+export function requireWorkstreamKey(db, input, opts = {}) {
+  const key = resolveWorkstreamKey(db, input, opts);
+  if (!key) throw new Error(`Invalid workstream "${input}". Use <project>/<ws> or a bare name.`);
+  return key;
+}
+
 /**
  * Turn what a caller passed (`frag` or `dupe-com/frag`) into the stored key.
  *  1. A name some table already stores exactly is used as is.
  *  2. Unmigrated database: `dupe-com/frag` joins the legacy bare `frag` row when that row's
- *     repo_root is in project dupe-com and no other project has a `/frag` key.
+ *     repo_root is in project dupe-com.
  *  3. A bare name resolves to the one qualified key that ends with `/<name>`.
  *  4. Two or more such keys (two projects) is an error naming them.
  *  5. Otherwise the name is qualified with the caller's project, or stays bare if unknown.
@@ -604,10 +617,8 @@ export function resolveWorkstreamKey(db, input, { project = null, projectFor = p
   const bare = workstreamBare(clean);
   const qualified = qualifiedKeysFor(db, bare);
   if (clean.includes("/")) {
-    if (qualified.length === 0) {
-      const legacy = db.get("SELECT repo_root FROM workstreams WHERE name = ?", bare);
-      if (legacy && projectFor(legacy.repo_root) === workstreamProject(clean)) return bare;
-    }
+    const legacy = db.get("SELECT repo_root FROM workstreams WHERE name = ?", bare);
+    if (legacy && projectFor(legacy.repo_root) === workstreamProject(clean)) return bare;
     return clean;
   }
   if (qualified.length === 1) return qualified[0];

@@ -100,6 +100,7 @@ import {
   isPaneIdleForNudge,
   projectOf,
   nudgeIdleTmuxPane,
+  requireWorkstreamKey,
   resolveWorkstreamKey,
   STATUS_BUCKET_ORDER,
   whereIs,
@@ -3138,6 +3139,11 @@ try {
       // worktree_root stays the git-level root (launch runs `git -C` there); the project is the container.
       assert.equal(worktreeRootOf("/elsewhere/rex-port", "/W/dupe-com/branches/main/.git"), "/W/dupe-com/branches/main");
       assert.equal(projectOf("/elsewhere/rex-port", "/W/dupe-com/branches/main/.git"), "dupe-com");
+      // `<project>/main` checkouts name the project, not "main".
+      assert.equal(projectOf("/W/alpha/main", "/W/alpha/main/.git"), "alpha");
+      // A folder that only looks like the sibling layout: git's root wins for worktree_root.
+      assert.equal(worktreeRootOf("/repos/app-worktrees/src", "/repos/app-worktrees/.git"), "/repos/app-worktrees");
+      assert.equal(worktreeRootOf("/repos/app-worktrees/src"), "/repos/app");
     } finally {
       process.env.X_HARNESS_WORK_BIN = WORK_STUB;
     }
@@ -3222,6 +3228,7 @@ try {
       lateSession.registerSelf("claude-frag-late", "new summary");
       assert.equal(legacyDb.get("SELECT workstream FROM agents WHERE name = 'claude-frag-late'").workstream, "dupe-com/frag");
       assert.equal(legacyDb.get("SELECT COUNT(*) AS c FROM workstreams WHERE name = 'frag'").c, 0);
+      assert.equal(lateSession.whoami().workstream, "dupe-com/frag");
     } finally {
       legacyDb.close();
     }
@@ -3245,6 +3252,18 @@ try {
       updateWorkstreamStatus(ambDb, { workstream: "alpha/solo", upsert: [{ id: "q", section: "waiting", text: "New?" }] });
       assert.equal(resolveWorkstreamKey(ambDb, "solo"), "solo");
       assert.equal(getWorkstreamStatus(ambDb, "solo").sections.waiting[0].text, "Legacy?");
+      // A legacy board stays its project's even when another project has the same name.
+      ambDb.run(`INSERT INTO workstreams (name, repo_root, pattern, updated_at) VALUES ('ops', '/W/dupe-com', 'ops-*', 1)`);
+      updateWorkstreamStatus(ambDb, { workstream: "beta/ops", upsert: [{ id: "o1", section: "queued", text: "B" }] });
+      assert.equal(resolveWorkstreamKey(ambDb, "dupe-com/ops"), "ops");
+      // Orchestrator-only names count as known (restart caps keep their key).
+      ambDb.run(`INSERT INTO orch_actions (day_key, kind, workstream, text, created_at) VALUES ('d', 'restart', 'fresh', 't', 1)`);
+      assert.equal(resolveWorkstreamKey(ambDb, "fresh", { project: "alpha" }), "fresh");
+      // An incomplete key is an error, not "every project".
+      assert.throws(() => requireWorkstreamKey(ambDb, "alpha/"), /Invalid workstream/);
+      const ambDispatch = createToolDispatcher(ambDb, amb);
+      await assert.rejects(ambDispatch("coord_board", { workstream: "alpha/" }), /Invalid workstream/);
+      await assert.rejects(ambDispatch("inbox_list_agents", { workstream: "alpha/" }), /Invalid workstream/);
     } finally {
       ambDb.close();
     }
@@ -3286,6 +3305,10 @@ try {
       agent("a6", "claude-docs-x", "docs", "/W/dupe-com");
       ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('docs', 'd1', 'queued', 'old', 1, 1)`);
       ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('dupe-com/docs', 'd1', 'queued', 'new', 1, 1)`);
+      // `ui` -> dupe-com/ui, whose board already has other items: everything moves.
+      agent("a7", "claude-ui-x", "ui", "/W/dupe-com");
+      ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('ui', 'old', 'waiting', 'old', 1, 1)`);
+      ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('dupe-com/ui', 'new', 'queued', 'new', 1, 1)`);
       ins(`INSERT INTO orch_meta (key, value, updated_at) VALUES ('ws_live:frag', '1', 1)`);
       ins(`INSERT INTO pr_watch_state (pr_url, workstream, snapshot_json, updated_at) VALUES ('https://x/pr/1', 'frag', '{}', 1)`);
       ins(`INSERT INTO workstream_items (workstream, id, section, text, since_at, updated_at) VALUES ('seo', 's1', 'queued', 'S', 1, 1)`);
@@ -3322,6 +3345,7 @@ try {
       assert.equal(wsOf("a6"), "dupe-com/docs");
       assert.ok(migDb.get("SELECT 1 AS ok FROM workstream_items WHERE workstream = 'docs' AND id = 'd1'"));
       assert.ok(res.skipped.some((x) => x.table === "workstream_items" && x.old === "docs"));
+      assert.equal(migDb.get("SELECT COUNT(*) AS c FROM workstream_items WHERE workstream = 'dupe-com/ui'").c, 2);
       assert.ok(migDb.get("SELECT 1 AS ok FROM orch_meta WHERE key = 'ws_live:dupe-com/frag'"));
       // Conflicting and unresolvable names are left alone.
       assert.ok(migDb.get("SELECT 1 AS ok FROM workstreams WHERE name = 'seo'"));
@@ -3367,6 +3391,11 @@ try {
       assert.equal(bad([`--db=${cliDbPath}`]).status, 2);
       assert.equal(bad(["--db", "--json"]).status, 2);
       assert.equal(bad(["--dry-run"]).status, 2);
+      assert.equal(bad(["--dry-run=true", "--db", cliDbPath]).status, 2);
+      assert.equal(bad(["--force", "--db", cliDbPath]).status, 2);
+      const help = bad(["--help"]);
+      assert.equal(help.status, 0);
+      assert.match(help.stdout, /Usage: x-harness migrate-keys/);
       assert.equal(existsSync(join(cliDir, "unused.db")), false);
     } finally {
       rmSync(cliDir, { recursive: true, force: true });

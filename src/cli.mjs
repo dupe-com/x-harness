@@ -63,6 +63,7 @@ import {
   detectGitContext,
   groupAgentsByBucket,
   projectOf,
+  requireWorkstreamKey,
   resolveWorkstreamKey,
   STATUS_BUCKET_LABELS,
   STATUS_BUCKET_ORDER,
@@ -1575,10 +1576,24 @@ export async function runStatus() {
   }
 }
 
+const MIGRATE_KEYS_USAGE = `Usage: x-harness migrate-keys [--dry-run] [--db <path>] [--json]
+
+Renames bare workstream names (frag) to <project>/<ws> keys (dupe-com/frag) in every table.
+  --dry-run    print old -> new keys and change nothing
+  --db <path>  the database file (default: this machine's x-harness database)
+  --json       machine-readable output`;
+
 export async function runMigrateKeys(argv) {
-  // `--db=<path>` and a bare `--db` must never fall through to the default (live) database.
-  if (argv.some((a) => a.startsWith("--db="))) {
-    console.error("Use --db <path> (with a space).");
+  if (argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
+    console.log(MIGRATE_KEYS_USAGE);
+    return;
+  }
+  // Anything unexpected (`--db=<path>`, `--dry-run=true`, a typo) must never fall through to a
+  // real migration of the default (live) database.
+  const known = new Set(["--dry-run", "--db", "--json"]);
+  const unknown = argv.filter((a, i) => a.startsWith("-") ? !known.has(a) : argv[i - 1] !== "--db");
+  if (unknown.length) {
+    console.error(`Unknown argument(s): ${unknown.join(" ")}\n\n${MIGRATE_KEYS_USAGE}`);
     process.exit(2);
   }
   const flags = parseFlags(argv);
@@ -1614,7 +1629,7 @@ export async function runCoord(argv) {
   const cliWs = (v) => {
     if (!v) return null;
     const cwd = process.cwd();
-    return resolveWorkstreamKey(db, v, { project: projectOf(cwd, detectGitContext(cwd).gitCommonDir) });
+    return requireWorkstreamKey(db, v, { project: projectOf(cwd, detectGitContext(cwd).gitCommonDir) });
   };
 
   try {
@@ -1989,9 +2004,14 @@ export async function runPrWatch(argv) {
   const intervalSec = flags.interval ? Math.max(15, Number(flags.interval) || 120) : 0;
 
   const db = await openDatabase(resolveDbPath());
+  // A bare name nobody uses yet takes this folder's project, as on the MCP path.
+  const cwdNow = process.cwd();
+  const wsKey = workstream
+    ? requireWorkstreamKey(db, workstream, { project: projectOf(cwdNow, detectGitContext(cwdNow).gitCommonDir) })
+    : undefined;
   try {
     do {
-      const res = pollTrackedPrs(db, { workstream, prUrl, targetAgent, dryRun });
+      const res = pollTrackedPrs(db, { workstream: wsKey, prUrl, targetAgent, dryRun });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
       } else {

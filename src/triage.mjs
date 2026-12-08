@@ -16,7 +16,7 @@ import {
 import { createInboxSession } from "./core.mjs";
 import {
   groupAgentsByBucket,
-  resolveWorkstreamKey,
+  requireWorkstreamKey,
   STATUS_BUCKET_LABELS,
   STATUS_BUCKET_ORDER,
   workstreamBare,
@@ -114,7 +114,7 @@ export function sortTriageItems(items) {
 }
 
 export function loadTriageData(db, { workstream: wsInput, now = Date.now() } = {}) {
-  const workstream = wsInput ? resolveWorkstreamKey(db, wsInput) : null;
+  const workstream = wsInput ? requireWorkstreamKey(db, wsInput) : null;
   const rows = workstream
     ? db.all(
         `SELECT * FROM workstream_items
@@ -284,7 +284,7 @@ function tmux(args) {
   return { ok: r.status === 0, out: r.stdout ?? "" };
 }
 
-export function openCoordinatorTab(stream, wsName) {
+export function openCoordinatorTab(stream, wsName, { sharedTitle = false } = {}) {
   if (stream?.tmux_target) {
     const target = stream.tmux_target;
     const winTarget = target.includes(".") ? target.slice(0, target.lastIndexOf(".")) : target;
@@ -292,6 +292,9 @@ export function openCoordinatorTab(stream, wsName) {
       tmux(["select-pane", "-t", target]);
       return `Switched to ${wsName} coordinator (${target}).`;
     }
+  }
+  if (sharedTitle) {
+    return `No tmux target recorded for ${wsName}, and its "${workstreamBare(wsName)} Coordinator" tab title is shared with another project.`;
   }
   const session = process.env.X_HARNESS_TMUX_SESSION || process.env.INBOX_SESSION || "dev";
   const r = tmux(["list-windows", "-t", session, "-F", "#{window_index}\t#{window_name}"]);
@@ -550,7 +553,9 @@ export function runInteractiveTriage(db, { workstream } = {}) {
       return;
     } else if (key === "o") {
       const stream = data.streams.find((s) => s.name === item.workstream);
-      note = openCoordinatorTab(stream, item.workstream);
+      const bareName = workstreamBare(item.workstream);
+      const sharedTitle = data.streams.filter((s) => workstreamBare(s.name) === bareName).length > 1;
+      note = openCoordinatorTab(stream, item.workstream, { sharedTitle });
     } else if (key === "y") {
       const k = itemKey(item);
       if (needsConfirm(item.text) && wasConfirming !== k) {
