@@ -409,7 +409,8 @@ export function clearWhereCache() {
  * Which project and workstream a folder belongs to. Calls `work where` once per folder per
  * process and falls back to the folder-path rules when `work` has no answer.
  *
- * Returns { project, root, folder, ws, key, role, source }. `ws` is the bare workstream
+ * Returns { project, root, folder, ws, key, role, source }. `folder` is `work`'s view and can
+ * differ from worktreeFolderOf (the path rule handoff names use): use that one for file names. `ws` is the bare workstream
  * (`frag`), `key` the qualified one (`dupe-com/frag`), `source` "work" or "fallback".
  * `root` is null on the fallback path: callers that need it use `worktreeRootOf`, which can
  * also consult git.

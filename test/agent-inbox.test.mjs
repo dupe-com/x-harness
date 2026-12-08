@@ -3112,8 +3112,22 @@ try {
       runner: fakeWork({ project: "_ops", kind: "orch", role: "orch", root: "/W/_ops", folder: "work-orch", ws: "work" }),
     });
     assert.equal(opsOrch.role, "orchestrator");
-    // Handoff file names keep the path rule, whatever `work` says (a subfolder stays its own name).
-    assert.equal(worktreeFolderOf(join(realpathSync(resolve(__dirname, "..")), "src")), "src");
+    // Handoff file names keep the path rule, whatever `work` says: point `work` at a stub that
+    // answers a different folder for every path, and check it is never used.
+    const lyingWork = join(STUB_DIR, "work-lying");
+    writeFileSync(
+      lyingWork,
+      `#!${process.execPath}\nconst p = process.argv[3];\nprocess.stdout.write(JSON.stringify({ path: p, project: "liar", kind: "branch", root: "/liar", folder: "from-work", ws: null }));\n`,
+      { mode: 0o755 }
+    );
+    process.env.X_HARNESS_WORK_BIN = lyingWork;
+    try {
+      assert.equal(whereIs("/W/p/branches/frag-x/src", { useCache: false }).folder, "from-work");
+      assert.equal(worktreeFolderOf("/W/p/branches/frag-x/src"), "frag-x");
+      assert.equal(worktreeFolderOf("/plain/folder/sub"), "sub");
+    } finally {
+      process.env.X_HARNESS_WORK_BIN = WORK_STUB;
+    }
     assert.equal(opsOrch.key, "_ops/work");
 
     // 40b. Fallback when `work` is missing, fails, prints junk, or says "outside".
