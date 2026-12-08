@@ -79,17 +79,17 @@ metadata:
 ```
 
 `init` then makes no link for that harness, and removes an earlier x-harness link if there is one.
-Only `claude`, `cursor` and `opencode` can be skipped: agy and Codex read `~/.agents/skills`
-directly, so a link is not what gives them the skill. `init` warns about any other value and
-ignores it. `uninstall` removes x-harness links from every harness, whatever the list says.
+Only `claude` can be skipped. A live probe showed Claude Code sees a skill only through the link.
+agy and Codex read `~/.agents/skills` directly, and whether Cursor and OpenCode do is unverified,
+so skipping them could not be promised. `init` warns about any other value and ignores it. `uninstall` removes x-harness links from every harness, whatever the list says.
 
 **Your own skills are kept.** If a harness folder already has a real folder with the same name as
 a bundled skill (an older copy, or one you wrote), `init` moves it to
 `~/.agents/skill-backups/<harness>/<name>-<time>` before linking, and prints where it went.
 
 **agy and `~/.gemini/config/skills.json`.** If that file also points agy at `~/.claude/skills`,
-a same-name skill there wins over the one in `~/.agents/skills` (seen live on 2026-12-08, the
-reverse of agy's documented order). After `init` the Claude entry is a link to the shared copy,
+a same-name skill there won over the one in `~/.agents/skills` in a live probe on 2026-12-08
+(one observation; it is the reverse of the order we expected). After `init` the Claude entry is a link to the shared copy,
 so both resolve to the same files. An old real folder in `~/.claude/skills` shadows the shared
 copy in agy until `init` moves it aside.
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -11,6 +12,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -610,9 +612,13 @@ try {
     skip: ["claude"],
     invalid: [],
   });
-  assert.deepEqual(parseSkillSkip('---\nmetadata:\n  x-harness-skip: "Claude, cursor claude"\n---'), {
-    skip: ["claude", "cursor"],
+  assert.deepEqual(parseSkillSkip('---\nmetadata:\n  x-harness-skip: "Claude, claude"\n---'), {
+    skip: ["claude"],
     invalid: [],
+  });
+  assert.deepEqual(parseSkillSkip("---\nx-harness-skip: claude cursor opencode\n---"), {
+    skip: ["claude"],
+    invalid: ["cursor", "opencode"],
   });
   assert.deepEqual(parseSkillSkip("---\nx-harness-skip: [claude, codex, agy, nope]\n---"), {
     skip: ["claude"],
@@ -678,6 +684,14 @@ try {
 
     // Reinstalling over our own link makes no new backup.
     installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(existsSync(join(skipHome, ".agents", "skill-backups")), false);
+
+    // Nor does replacing x-harness's own earlier copy-install (same SKILL.md as the shared copy).
+    const codexEverywhere = join(skipHome, ".codex", "skills", "everywhere");
+    unlinkSync(codexEverywhere);
+    cpSync(join(skipHome, ".agents", "skills", "everywhere"), codexEverywhere, { recursive: true });
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(lstatSync(codexEverywhere).isSymbolicLink(), true);
     assert.equal(existsSync(join(skipHome, ".agents", "skill-backups")), false);
 
     // Uninstall removes every x-harness link in every harness, whatever the skip list says,

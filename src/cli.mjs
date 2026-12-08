@@ -981,10 +981,10 @@ export async function runHandoff(argv) {
   console.log(`Handoff: ${found.path} (${state}, ${found.age_minutes}m ago) — ${found.title}`);
 }
 
-// Harnesses that only see a skill through a link x-harness makes in their own skills folder.
-// agy and Codex also read ~/.agents/skills directly, so a link is not what gives them a skill
-// and skipping them cannot hide it.
-export const SKIPPABLE_SKILL_HARNESSES = ["claude", "cursor", "opencode"];
+// Harnesses a skill can stay out of. Only Claude Code is known (by a live probe) to see a skill
+// solely through the link x-harness makes. agy and Codex read ~/.agents/skills directly, and
+// Cursor/OpenCode are unverified, so skipping them could not be promised.
+export const SKIPPABLE_SKILL_HARNESSES = ["claude"];
 
 // Reads `x-harness-skip: claude, cursor` from a SKILL.md's frontmatter (usually nested under
 // `metadata:`). Returns the harnesses to leave out and any values that cannot be honoured.
@@ -1021,6 +1021,14 @@ export function listBundledSkills(skillsRoot = SKILLS_ROOT) {
       return { name: entry.name, srcDir, skipHarnesses: skip, invalidSkip: invalid };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function sameSkillMd(dirA, dirB) {
+  try {
+    return readFileSync(join(dirA, "SKILL.md"), "utf8") === readFileSync(join(dirB, "SKILL.md"), "utf8");
+  } catch {
+    return false;
+  }
 }
 
 // A real folder already sitting where a link should go is moved here, never deleted: it may be
@@ -1081,6 +1089,9 @@ function linkSkillToHarnessDir(home, canonicalDir, canonicalReal, harnessSkillsD
     }
     if (stat.isSymbolicLink()) {
       unlinkSync(dest);
+    } else if (sameSkillMd(dest, canonicalDir)) {
+      // x-harness's own earlier copy (symlinks failed last time): refresh it, no backup needed.
+      rmSync(dest, { recursive: true, force: true });
     } else {
       backedUp = backupSkillDir(home, harnessKey, dest, skillName);
     }
@@ -1145,7 +1156,7 @@ export function installSkills({ home = homedir(), selectedHarnesses, skillsRoot 
         reason:
           bad === "agy" || bad === "codex"
             ? `${bad} reads ~/.agents/skills directly, so it cannot be skipped`
-            : `unknown harness "${bad}" (can skip: ${SKIPPABLE_SKILL_HARNESSES.join(", ")})`,
+            : `"${bad}" can't be skipped (can skip: ${SKIPPABLE_SKILL_HARNESSES.join(", ")})`,
       });
     }
 

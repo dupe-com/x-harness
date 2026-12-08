@@ -203,7 +203,7 @@ agent-inbox/
    - `~/.codex/skills/<skill-name>` → relative symlink to canonical `~/.agents/skills/<skill-name>`.
    - `~/.cursor/skills/<skill-name>` / `~/.config/opencode/skills/<skill-name>` (when present) → relative symlink to canonical `~/.agents/skills/<skill-name>`.
    - Safe fallback to directory copy only on filesystems/OSes where symlinks fail.
-   - A skill can skip `claude`, `cursor` or `opencode` with `metadata.x-harness-skip` in its frontmatter (used by the agy/Codex versions of Claude Code built-ins such as `code-review` and `ship`). A real folder already at a link's place is moved to `~/.agents/skill-backups/<harness>/`, never deleted.
+   - A skill can skip `claude` with `metadata.x-harness-skip` in its frontmatter (used by the agy/Codex versions of Claude Code built-ins such as `code-review` and `ship`). A real folder already at a link's place is moved to `~/.agents/skill-backups/<harness>/`, never deleted.
 3. **Project-level convention** (for repos like `dupe-com`):
    - Canonical repo skills live in `.agents/skills/<name>/`.
    - `.claude/skills/<name>` symlinks to `../../.agents/skills/<name>`.
