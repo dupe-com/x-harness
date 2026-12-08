@@ -97,7 +97,7 @@ git log --oneline origin/main -5        # recent main commits for context
 git -c core.editor=true rebase --continue
 ```
 
-The `-c core.editor=true` skips the commit-message editor that opens when a commit becomes empty or when git wants to reword. If a commit becomes empty because all its changes are already upstream (`git status` shows nothing to commit), `git rebase --skip` is the right move and needs no confirmation: it drops nothing that isn't already on main. Say in the report which commits were skipped this way.
+The `-c core.editor=true` skips the commit-message editor that opens when a commit becomes empty or when git wants to reword. If a commit becomes empty (`git status` shows nothing to commit), don't skip it on your own. A wrong resolution, such as taking main's side of every hunk, also makes a commit look empty, and skipping it then throws the work away. Show the user the commit (`git show --stat REBASE_HEAD`) and why you think main already has its changes, and run `git rebase --skip` only after they agree. Say in the report which commits were skipped.
 
 **f. If `--continue` produces another conflict**, loop back to step (a). Each rebase step is one commit being replayed, so you may go through this several times.
 
@@ -116,7 +116,7 @@ Report back to the user: how many commits replayed, how many files had conflicts
 
 ## Hard rules
 
-- **Never use `git rebase --abort` without asking, or `git rebase --skip` on a commit that still has changes** — these throw away work. Skipping a commit that became empty is the one exception (step e).
+- **Never use `git rebase --abort` or `git rebase --skip` without asking**, even for a commit that looks empty (step e). Both can throw away work.
 - **Never use `git checkout --theirs`/`--ours` blindly** — these discard one side wholesale and almost always lose intent.
 - **Never resolve a conflict by deleting the file** unless you have positive evidence the file was deleted on purpose on one side (check `git log --diff-filter=D`).
 - **Never bypass hooks** with `--no-verify`. If a pre-commit hook blocks `--continue`, fix the underlying issue.

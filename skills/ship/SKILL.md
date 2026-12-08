@@ -30,7 +30,7 @@ Stop and ask the user if:
 - There is nothing to commit and nothing to push.
 - The branch's PR is already merged or closed.
 
-**On the default branch** (`main`/`master`): never commit there. Create a branch first,
+**On the default branch** (the one `$base` points to, such as `main`, `develop` or `trunk`, and also any `main` or `master`): never commit there. Create a branch first,
 named from the change (`git switch -c <type>/<short-name>`, e.g. `fix/cart-total-rounding`), and
 tell the user the name.
 
