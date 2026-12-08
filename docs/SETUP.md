@@ -85,7 +85,9 @@ so skipping them could not be promised. `init` warns about any other value and i
 
 **Your own skills are kept.** If a harness folder already has a real folder with the same name as
 a bundled skill (an older copy, or one you wrote), `init` moves it to
-`~/.agents/skill-backups/<harness>/<name>-<time>` before linking, and prints where it went.
+`~/.agents/skill-backups/<harness>/<name>-<time>` before linking, and prints where it went. Folders
+x-harness copied itself (when a symlink couldn't be made) carry a `.x-harness-copy` marker and are
+replaced without a backup. `uninstall` does not move backups back; it prints where they are.
 
 **agy and `~/.gemini/config/skills.json`.** If that file also points agy at `~/.claude/skills`,
 a same-name skill there won over the one in `~/.agents/skills` in a live probe on 2026-12-08

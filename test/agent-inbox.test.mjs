@@ -625,6 +625,12 @@ try {
     invalid: ["codex", "agy", "nope"],
   });
   assert.deepEqual(parseSkillSkip("---\nx-harness-skip:\n---"), { skip: [], invalid: [] });
+  // An empty value must not swallow the next line, and a trailing comment is not a value.
+  assert.deepEqual(parseSkillSkip("---\nmetadata:\n  x-harness-skip:\n  tags: claude\n---"), { skip: [], invalid: [] });
+  assert.deepEqual(parseSkillSkip("---\nx-harness-skip: claude # keep the built-in\n---"), {
+    skip: ["claude"],
+    invalid: [],
+  });
 
   const skipHome = join(tmpdir(), `x-harness-home-skip-${process.pid}`);
   const skipRoot = join(tmpdir(), `x-harness-skills-skip-${process.pid}`);
@@ -686,13 +692,44 @@ try {
     installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
     assert.equal(existsSync(join(skipHome, ".agents", "skill-backups")), false);
 
-    // Nor does replacing x-harness's own earlier copy-install (same SKILL.md as the shared copy).
+    // Nor does replacing x-harness's own earlier copy-install (it carries the marker file), even
+    // when the skill's text changed since.
     const codexEverywhere = join(skipHome, ".codex", "skills", "everywhere");
     unlinkSync(codexEverywhere);
-    cpSync(join(skipHome, ".agents", "skills", "everywhere"), codexEverywhere, { recursive: true });
+    mkdirSync(codexEverywhere, { recursive: true });
+    writeFileSync(join(codexEverywhere, "SKILL.md"), "an older version");
+    writeFileSync(join(codexEverywhere, ".x-harness-copy"), "");
     installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
     assert.equal(lstatSync(codexEverywhere).isSymbolicLink(), true);
     assert.equal(existsSync(join(skipHome, ".agents", "skill-backups")), false);
+
+    // A user's copy with the same SKILL.md but no marker (plus files of their own) is backed up whole.
+    unlinkSync(codexEverywhere);
+    cpSync(join(skipHome, ".agents", "skills", "everywhere"), codexEverywhere, { recursive: true });
+    writeFileSync(join(codexEverywhere, "team-notes.md"), "mine");
+    installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(lstatSync(codexEverywhere).isSymbolicLink(), true);
+    const codexBackups = readdirSync(join(skipHome, ".agents", "skill-backups", "codex"));
+    assert.equal(codexBackups.length, 1);
+    assert.equal(readFileSync(join(skipHome, ".agents", "skill-backups", "codex", codexBackups[0], "team-notes.md"), "utf8"), "mine");
+    rmSync(join(skipHome, ".agents", "skill-backups"), { recursive: true, force: true });
+
+    // Under a skipped harness, x-harness's own copy-install is removed; a user's folder is kept and
+    // reported as still visible.
+    const notClaudeOwn = join(skipHome, ".claude", "skills", "not-claude");
+    const keepUser = readFileSync(join(notClaudeOwn, "SKILL.md"), "utf8");
+    rmSync(notClaudeOwn, { recursive: true, force: true });
+    mkdirSync(notClaudeOwn, { recursive: true });
+    writeFileSync(join(notClaudeOwn, "SKILL.md"), "old x-harness copy");
+    writeFileSync(join(notClaudeOwn, ".x-harness-copy"), "");
+    const r3 = installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.equal(existsSync(notClaudeOwn), false);
+    assert.ok(r3.some((x) => x.skill === "not-claude" && x.harness === "claude" && x.removedLink === notClaudeOwn));
+    mkdirSync(notClaudeOwn, { recursive: true });
+    writeFileSync(join(notClaudeOwn, "SKILL.md"), keepUser);
+    const r4 = installSkills({ home: skipHome, selectedHarnesses: ["claude", "codex"], skillsRoot: skipRoot });
+    assert.ok(r4.some((x) => x.skill === "not-claude" && x.harness === "claude" && x.stillVisible === notClaudeOwn));
+    assert.equal(readFileSync(join(notClaudeOwn, "SKILL.md"), "utf8"), keepUser);
 
     // Uninstall removes every x-harness link in every harness, whatever the skip list says,
     // and leaves the user's own folder.

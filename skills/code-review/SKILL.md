@@ -28,7 +28,7 @@ Arguments (`/code-review <arg>`, optional):
   git status --porcelain                            # untracked files: read new ones too
   ```
   On the default branch with no changes, say there is nothing to review and stop.
-- **PR number or URL** → `gh pr view <n> --json number,title,body,baseRefName,headRefName,files`
+- **PR number or URL** → `gh pr view <n> --json number,title,body,baseRefName,headRefName,headRefOid,files`
   and `gh pr diff <n>`. Read the files at the PR's head: `gh pr checkout <n>` only if the working
   tree is clean and the user is fine leaving this branch; otherwise read them with
   `git show <headRefOid>:<path>` after `git fetch origin pull/<n>/head`.

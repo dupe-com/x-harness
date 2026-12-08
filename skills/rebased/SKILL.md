@@ -15,7 +15,8 @@ git symbolic-ref --quiet --short refs/remotes/origin/HEAD   # e.g. origin/main
 ```
 
 If that prints nothing, use `origin/main` if it exists, else `origin/master`. If the user named a
-base ("rebase on develop"), use `origin/<that>` instead.
+base ("rebase on develop"), use `origin/<that>` instead. Below, `<base>` is the branch name without
+the `origin/` prefix (`main`, not `origin/main`), so `git fetch origin <base>` works.
 
 ## When to use
 
@@ -96,7 +97,7 @@ git log --oneline origin/main -5        # recent main commits for context
 git -c core.editor=true rebase --continue
 ```
 
-The `-c core.editor=true` skips the commit-message editor that opens when a commit becomes empty or when git wants to reword. If a commit becomes empty (all its changes are now upstream), use `git rebase --skip` instead.
+The `-c core.editor=true` skips the commit-message editor that opens when a commit becomes empty or when git wants to reword. If a commit becomes empty because all its changes are already upstream (`git status` shows nothing to commit), `git rebase --skip` is the right move and needs no confirmation: it drops nothing that isn't already on main. Say in the report which commits were skipped this way.
 
 **f. If `--continue` produces another conflict**, loop back to step (a). Each rebase step is one commit being replayed, so you may go through this several times.
 
@@ -115,7 +116,7 @@ Report back to the user: how many commits replayed, how many files had conflicts
 
 ## Hard rules
 
-- **Never use `git rebase --skip` or `--abort` without asking** — these throw away work.
+- **Never use `git rebase --abort` without asking, or `git rebase --skip` on a commit that still has changes** — these throw away work. Skipping a commit that became empty is the one exception (step e).
 - **Never use `git checkout --theirs`/`--ours` blindly** — these discard one side wholesale and almost always lose intent.
 - **Never resolve a conflict by deleting the file** unless you have positive evidence the file was deleted on purpose on one side (check `git log --diff-filter=D`).
 - **Never bypass hooks** with `--no-verify`. If a pre-commit hook blocks `--continue`, fix the underlying issue.
@@ -125,7 +126,7 @@ Report back to the user: how many commits replayed, how many files had conflicts
 ## Error recovery
 
 - **"could not apply ..." with no obvious conflict** → check for renames; `git status` will show "both modified" vs "added by us/them". For a rename conflict, find the new path with `git log --follow --name-status` and apply the change there.
-- **Lock-file conflict that won't resolve cleanly** → `git checkout --theirs <lockfile>`, rerun the repo's install command, then `git add <lockfile>` (using "theirs" = the branch being replayed onto, i.e. main's lockfile as the base).
+- **Lock-file conflict that won't resolve cleanly** → `git checkout --ours <lockfile>`, rerun the repo's install command, then `git add <lockfile>`. During a rebase `--ours` is the upstream side (main's lockfile), and `--theirs` is the branch commit being replayed. Starting from main's lockfile keeps main's dependency updates; the install then adds the branch's own changes from `package.json`.
 - **Stuck and want to bail out** → tell the user the state, then ask before running `git rebase --abort`. Their working tree will return to pre-rebase state.
 
 ## Reporting
