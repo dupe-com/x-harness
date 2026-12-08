@@ -14,7 +14,13 @@ import {
   submitHumanAnswer,
 } from "./coord.mjs";
 import { createInboxSession } from "./core.mjs";
-import { groupAgentsByBucket, STATUS_BUCKET_LABELS, STATUS_BUCKET_ORDER } from "./workstream.mjs";
+import {
+  groupAgentsByBucket,
+  requireWorkstreamKey,
+  STATUS_BUCKET_LABELS,
+  STATUS_BUCKET_ORDER,
+  workstreamBare,
+} from "./workstream.mjs";
 
 const ESC = "\x1b[";
 const REFRESH_MS = 5_000;
@@ -107,7 +113,8 @@ export function sortTriageItems(items) {
   });
 }
 
-export function loadTriageData(db, { workstream, now = Date.now() } = {}) {
+export function loadTriageData(db, { workstream: wsInput, now = Date.now() } = {}) {
+  const workstream = wsInput ? requireWorkstreamKey(db, wsInput) : null;
   const rows = workstream
     ? db.all(
         `SELECT * FROM workstream_items
@@ -277,7 +284,7 @@ function tmux(args) {
   return { ok: r.status === 0, out: r.stdout ?? "" };
 }
 
-export function openCoordinatorTab(stream, wsName) {
+export function openCoordinatorTab(stream, wsName, { sharedTitle = false } = {}) {
   if (stream?.tmux_target) {
     const target = stream.tmux_target;
     const winTarget = target.includes(".") ? target.slice(0, target.lastIndexOf(".")) : target;
@@ -286,11 +293,14 @@ export function openCoordinatorTab(stream, wsName) {
       return `Switched to ${wsName} coordinator (${target}).`;
     }
   }
+  if (sharedTitle) {
+    return `No tmux target recorded for ${wsName}, and its "${workstreamBare(wsName)} Coordinator" tab title is shared with another project.`;
+  }
   const session = process.env.X_HARNESS_TMUX_SESSION || process.env.INBOX_SESSION || "dev";
   const r = tmux(["list-windows", "-t", session, "-F", "#{window_index}\t#{window_name}"]);
   if (!r.ok) return `No tmux target recorded for ${wsName} and session "${session}" not found.`;
   const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const want = norm(wsName);
+  const want = norm(workstreamBare(wsName));
   const wins = r.out
     .trim()
     .split("\n")
@@ -543,7 +553,9 @@ export function runInteractiveTriage(db, { workstream } = {}) {
       return;
     } else if (key === "o") {
       const stream = data.streams.find((s) => s.name === item.workstream);
-      note = openCoordinatorTab(stream, item.workstream);
+      const bareName = workstreamBare(item.workstream);
+      const sharedTitle = data.streams.filter((s) => workstreamBare(s.name) === bareName).length > 1;
+      note = openCoordinatorTab(stream, item.workstream, { sharedTitle });
     } else if (key === "y") {
       const k = itemKey(item);
       if (needsConfirm(item.text) && wasConfirming !== k) {

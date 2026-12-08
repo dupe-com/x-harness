@@ -2,12 +2,17 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { emitOsc7501, mapAgentStateToOsc7501 } from "./osc7501.mjs";
 import {
+  cleanWorkstreamKey,
   computeWaitingStatus,
   detectGitContext,
   detectTmuxTarget,
   inferRole,
-  inferWorkstream,
+  inferWorkstreamKey,
   nudgeIdleTmuxPane,
+  projectOf,
+  requireWorkstreamKey,
+  resolveWorkstreamKey,
+  workstreamBare,
   workstreamEmoji,
   worktreeRootOf,
 } from "./workstream.mjs";
@@ -286,6 +291,10 @@ export function createInboxSession(db, opts = {}) {
   const gitCtx = opts.branch !== undefined ? { branch: opts.branch, gitCommonDir: null } : detectGitContext(cwd);
   const branch = gitCtx.branch;
   const worktreeRoot = opts.worktreeRoot ?? worktreeRootOf(cwd, gitCtx.gitCommonDir);
+  const project =
+    opts.project !== undefined
+      ? opts.project
+      : projectOf(cwd, gitCtx.gitCommonDir) ?? (opts.worktreeRoot ? projectOf(opts.worktreeRoot) : null);
   const tmuxTarget = opts.tmuxTarget !== undefined ? opts.tmuxTarget : detectTmuxTarget();
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
@@ -314,11 +323,42 @@ export function createInboxSession(db, opts = {}) {
   if (isDelegatedChild && (myRole === "coordinator" || myRole === "orchestrator")) {
     myRole = "builder";
   }
+  const inferredWs = () => {
+    const key = inferWorkstreamKey(cwd, gitCtx.gitCommonDir);
+    try {
+      return key ? resolveWorkstreamKey(db, key, { project }) : null;
+    } catch {
+      return null; // a bare folder name two projects share: register none rather than a third board
+    }
+  };
+  // A bare name (`frag`) resolves to its one `<project>/frag` key. At startup an ambiguous
+  // name must not kill the server, nor create a third bare row: use the folder's key, else none.
+  const startupWs = (input) => {
+    try {
+      return resolveWorkstreamKey(db, input, { project });
+    } catch (err) {
+      const fallback = inferredWs();
+      try {
+        process.stderr.write(
+          `x-harness: ${err?.message || err} Using ${fallback ? `"${fallback}"` : "no workstream"}.\n`
+        );
+      } catch {
+        // stderr closed
+      }
+      return fallback;
+    }
+  };
   const envWs = process.env.X_HARNESS_WORKSTREAM
-    ? sanitizeSegment(process.env.X_HARNESS_WORKSTREAM, 32) || null
+    ? cleanWorkstreamKey(process.env.X_HARNESS_WORKSTREAM)
     : null;
   let myWorkstream =
-    opts.workstream !== undefined ? opts.workstream : envWs ?? inferWorkstream(cwd);
+    opts.workstream !== undefined
+      ? opts.workstream
+        ? startupWs(opts.workstream)
+        : null
+      : envWs
+        ? startupWs(envWs)
+        : inferredWs();
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -367,12 +407,25 @@ export function createInboxSession(db, opts = {}) {
          VALUES (?, ?, ?, ?, ?, ?)`,
         wsName,
         worktreeRoot,
-        `${wsName}-*`,
+        `${workstreamBare(wsName)}-*`,
         workstreamEmoji(wsName),
         ownerName,
         now
       );
     }
+  }
+
+  // After `migrate-keys` renamed this session's row (`frag` -> `dupe-com/frag`), keep the new
+  // key instead of writing the old bare name back.
+  function keptWorkstream() {
+    if (!myWorkstream || myWorkstream.includes("/")) return myWorkstream;
+    try {
+      const rowWs = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId)?.workstream;
+      if (rowWs && rowWs.includes("/") && workstreamBare(rowWs) === myWorkstream) myWorkstream = rowWs;
+    } catch {
+      // keep the in-memory value
+    }
+    return myWorkstream;
   }
 
   function registerSelf(name, summary, meta = {}) {
@@ -385,12 +438,12 @@ export function createInboxSession(db, opts = {}) {
     if (process.env.X_HARNESS_DELEGATE_TASK_ID && (nextRole === "coordinator" || nextRole === "orchestrator")) {
       nextRole = "builder";
     }
-    const nextWorkstream =
+    let nextWorkstream =
       meta.workstream !== undefined
         ? meta.workstream
-          ? sanitizeSegment(meta.workstream, 32)
+          ? resolveWorkstreamKey(db, meta.workstream, { project })
           : null
-        : myWorkstream;
+        : keptWorkstream();
     const nextPrUrl = meta.prUrl !== undefined ? (meta.prUrl ? String(meta.prUrl).trim() : null) : myPrUrl;
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
@@ -421,6 +474,8 @@ export function createInboxSession(db, opts = {}) {
     const prevName = myName;
 
     db.transaction(() => {
+      // Re-read under the write lock: a migration may have renamed this row since.
+      if (meta.workstream === undefined) nextWorkstream = keptWorkstream();
       const existing = db.get("SELECT id, pid, name FROM agents WHERE name = ?", clean);
       if (existing && existing.id !== sessionId) {
         if (isPidAlive(existing.pid)) {
@@ -849,19 +904,36 @@ export function createInboxSession(db, opts = {}) {
     const registeredWs = dbRow ? dbRow.workstream || null : myWorkstream;
     const requestedWs =
       workstream !== undefined && workstream !== null && String(workstream).trim()
-        ? sanitizeSegment(workstream, 32)
+        ? cleanWorkstreamKey(workstream)
         : null;
-    if (requestedWs && requestedWs !== registeredWs) {
+    // A bare name matches the registered key's workstream part (`frag` ~ `dupe-com/frag`).
+    let sameWs =
+      requestedWs === registeredWs ||
+      (requestedWs && !requestedWs.includes("/") && registeredWs && workstreamBare(registeredWs) === requestedWs);
+    if (requestedWs && !sameWs) {
+      // e.g. `dupe-com/frag` on an unmigrated database, where the session joined bare `frag`.
+      try {
+        sameWs = resolveWorkstreamKey(db, requestedWs, { project }) === registeredWs;
+      } catch {
+        sameWs = false;
+      }
+    }
+    if (requestedWs && !sameWs) {
       throw new Error(
         `Cannot change workstream via inbox_report (registered: "${registeredWs || "none"}", requested: "${requestedWs}"). Use inbox_register to change workstream.`
       );
     }
-    const ws = registeredWs;
+    let ws = registeredWs;
     const cleanRequestId = normalizeRequestId(requestId);
     const now = Date.now();
 
     let resolvedAlerts = 0;
     db.transaction(() => {
+      // Re-read under the write lock, so a migration that just renamed the row is followed.
+      const lockedRow = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId);
+      if (lockedRow && lockedRow.workstream && ws && workstreamBare(lockedRow.workstream) === workstreamBare(ws)) {
+        ws = lockedRow.workstream;
+      }
       db.run(
         `UPDATE agents
          SET state = ?, state_note = ?, pr_url = ?, last_seen_at = ?
@@ -967,6 +1039,7 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function listAgents(includeOffline = false, { workstream, includeWaiting = false } = {}) {
+    const wsFilter = workstream ? requireWorkstreamKey(db, workstream, { project }) : null;
     const rows = db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
     const now = Date.now();
     return rows
@@ -1000,11 +1073,12 @@ export function createInboxSession(db, opts = {}) {
         }
         return item;
       })
-      .filter((a) => (includeOffline || a.online) && (!workstream || a.workstream === workstream));
+      .filter((a) => (includeOffline || a.online) && (!wsFilter || a.workstream === wsFilter));
   }
 
   function whoami() {
     syncPermissionFromDb();
+    keptWorkstream();
     return {
       name: myName,
       harness,
@@ -1013,6 +1087,7 @@ export function createInboxSession(db, opts = {}) {
       live_permission_mode: myLivePermissionMode,
       workstream: myWorkstream,
       workstream_emoji: myWorkstream ? workstreamEmoji(myWorkstream) : null,
+      project,
       cwd,
       worktree_root: worktreeRoot,
       branch,
@@ -1038,6 +1113,9 @@ export function createInboxSession(db, opts = {}) {
   return {
     get name() {
       return myName;
+    },
+    get project() {
+      return project;
     },
     get role() {
       return myRole;

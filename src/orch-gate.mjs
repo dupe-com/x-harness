@@ -14,8 +14,8 @@ import {
   listAllWorkstreams,
   ownerLabel,
 } from "./coord.mjs";
-import { sanitizeSegment } from "./core.mjs";
 import { resolveTimezone } from "./triage.mjs";
+import { resolveWorkstreamKey } from "./workstream.mjs";
 
 export const PUSH_AFTER_MS = 30 * 60_000;
 export const STUCK_AFTER_MS = 60 * 60_000;
@@ -396,7 +396,12 @@ export function recordOrchAction(
       message: `kind must be one of: ${VALID_ORCH_RECORD_KINDS.join(", ")}.`,
     };
   }
-  const ws = sanitizeSegment(workstream, 32);
+  let ws;
+  try {
+    ws = resolveWorkstreamKey(db, workstream);
+  } catch (err) {
+    return { ok: false, is_error: true, message: String(err?.message || err) };
+  }
   if (!ws) {
     return { ok: false, is_error: true, message: "workstream is required." };
   }

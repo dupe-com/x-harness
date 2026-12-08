@@ -13,6 +13,7 @@ import { cancelDelegation, cleanupActiveDelegations, getDelegationStatus, startD
 import { VALID_HARNESSES } from "./launcher.mjs";
 import { getMemoryInfo } from "./memory.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
+import { requireWorkstreamKey } from "./workstream.mjs";
 
 export const CORE_TOOL_NAMES = new Set([
   "inbox_whoami",
@@ -72,7 +73,7 @@ export const ALL_TOOLS = [
         },
         workstream: {
           type: "string",
-          description: "Optional workstream name (e.g. 'chat', 'frag').",
+          description: "Optional workstream: '<project>/<ws>' (e.g. 'dupe-com/frag') or a bare name ('frag') that resolves to its one project.",
         },
         pr_url: {
           type: "string",
@@ -96,7 +97,7 @@ export const ALL_TOOLS = [
         },
         workstream: {
           type: "string",
-          description: "Optional filter by workstream name.",
+          description: "Optional filter by workstream ('dupe-com/frag' or bare 'frag').",
         },
       },
       additionalProperties: false,
@@ -396,7 +397,7 @@ export const ALL_TOOLS = [
       properties: {
         workstream: {
           type: "string",
-          description: "Workstream name (defaults to this session's workstream). Omit to list all workstreams.",
+          description: "Workstream, '<project>/<ws>' or a bare name (defaults to this session's workstream). Omit to list all workstreams.",
         },
         upsert: {
           type: "array",
@@ -624,6 +625,9 @@ export function createToolDispatcher(
   session,
   { unlockedTools = new Set(), onToolsChanged = () => {}, delegateOpts = {} } = {}
 ) {
+  // `frag` -> the one `<project>/frag` key; ambiguous bare names throw and reach the caller.
+  const wsArg = (value) => requireWorkstreamKey(db, String(value), { project: session.project });
+
   return async function handleToolCall(name, args = {}) {
     session.touchSelf();
     switch (name) {
@@ -752,7 +756,7 @@ export function createToolDispatcher(
       }
       case "coord_status": {
         const me = session.whoami();
-        const ws = args.workstream !== undefined ? String(args.workstream) : me.workstream;
+        const ws = args.workstream !== undefined ? wsArg(args.workstream) : me.workstream;
         const hasMutation =
           (Array.isArray(args.upsert) && args.upsert.length > 0) ||
           (Array.isArray(args.remove) && args.remove.length > 0) ||
@@ -784,7 +788,7 @@ export function createToolDispatcher(
       }
       case "coord_board": {
         const me = session.whoami();
-        const ws = args.workstream !== undefined ? String(args.workstream) : me.workstream;
+        const ws = args.workstream !== undefined ? wsArg(args.workstream) : me.workstream;
         if (args.append !== undefined) {
           if (!ws) {
             throw new Error("workstream is required when appending to coord_board.");
@@ -805,7 +809,7 @@ export function createToolDispatcher(
       }
       case "coord_sessions": {
         const me = session.whoami();
-        const ws = args.workstream !== undefined ? String(args.workstream) : me.workstream;
+        const ws = args.workstream !== undefined ? wsArg(args.workstream) : me.workstream;
         return listWorkstreamSessions(db, {
           workstream: ws || undefined,
           viewerName: me.name,
@@ -817,7 +821,7 @@ export function createToolDispatcher(
       case "orch_record": {
         const res = recordOrchAction(db, {
           kind: String(args.kind ?? ""),
-          workstream: String(args.workstream ?? ""),
+          workstream: args.workstream ? wsArg(args.workstream) : "",
           text: String(args.text ?? ""),
           ids: Array.isArray(args.ids) ? args.ids.map(String) : [],
         });

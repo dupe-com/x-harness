@@ -54,11 +54,20 @@ import {
   normalizeCanonicalCeiling,
   shellQuote,
 } from "./launcher.mjs";
+import { formatMigrationReport, migrateWorkstreamKeys } from "./migrate-keys.mjs";
 import { emitOsc7501 } from "./osc7501.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
 import { runSitrepCli } from "./sitrep.mjs";
-import { groupAgentsByBucket, STATUS_BUCKET_LABELS, STATUS_BUCKET_ORDER } from "./workstream.mjs";
+import {
+  detectGitContext,
+  groupAgentsByBucket,
+  projectOf,
+  requireWorkstreamKey,
+  resolveWorkstreamKey,
+  STATUS_BUCKET_LABELS,
+  STATUS_BUCKET_ORDER,
+} from "./workstream.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
@@ -1567,14 +1576,65 @@ export async function runStatus() {
   }
 }
 
+const MIGRATE_KEYS_USAGE = `Usage: x-harness migrate-keys [--dry-run] [--db <path>] [--json]
+
+Renames bare workstream names (frag) to <project>/<ws> keys (dupe-com/frag) in every table.
+  --dry-run    print old -> new keys and change nothing
+  --db <path>  the database file (default: this machine's x-harness database)
+  --json       machine-readable output`;
+
+export async function runMigrateKeys(argv) {
+  if (argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
+    console.log(MIGRATE_KEYS_USAGE);
+    return;
+  }
+  // Anything unexpected (`--db=<path>`, `--dry-run=true`, a typo) must never fall through to a
+  // real migration of the default (live) database.
+  const known = new Set(["--dry-run", "--db", "--json"]);
+  const unknown = argv.filter((a, i) => a.startsWith("-") ? !known.has(a) : argv[i - 1] !== "--db");
+  if (unknown.length) {
+    console.error(`Unknown argument(s): ${unknown.join(" ")}\n\n${MIGRATE_KEYS_USAGE}`);
+    process.exit(2);
+  }
+  const flags = parseFlags(argv);
+  if (flags.db !== undefined && typeof flags.db !== "string") {
+    console.error("--db needs a path.");
+    process.exit(2);
+  }
+  const dryRun = Boolean(flags["dry-run"]);
+  const dbPath = typeof flags.db === "string" ? flags.db : resolveDbPath();
+  if (!existsSync(dbPath)) {
+    console.error(`No database at ${dbPath}.`);
+    process.exit(2);
+  }
+  const db = await openDatabase(dbPath);
+  try {
+    const res = migrateWorkstreamKeys(db, { dryRun });
+    if (flags.json) {
+      console.log(JSON.stringify({ db_path: dbPath, ...res }, null, 2));
+    } else {
+      console.log(`Database: ${dbPath}`);
+      console.log(formatMigrationReport(res));
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export async function runCoord(argv) {
   const flags = parseFlags(argv);
   const [sub = "status", ...rest] = flags._;
   const db = await openDatabase(resolveDbPath());
+  // A bare name resolves to its one `<project>/<ws>` key, or takes this folder's project.
+  const cliWs = (v) => {
+    if (!v) return null;
+    const cwd = process.cwd();
+    return requireWorkstreamKey(db, v, { project: projectOf(cwd, detectGitContext(cwd).gitCommonDir) });
+  };
 
   try {
     if (sub === "status") {
-      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      const ws = cliWs(rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null));
       if (!ws) {
         const streams = listAllWorkstreams(db);
         if (flags.json) {
@@ -1604,7 +1664,7 @@ export async function runCoord(argv) {
     }
 
     if (sub === "upsert") {
-      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      const ws = cliWs(rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null));
       if (!ws) {
         console.error("Usage: x-harness coord upsert <workstream> --id <id> --section <sec> --text <text> [--progressed] [--pushed]");
         process.exit(2);
@@ -1630,7 +1690,7 @@ export async function runCoord(argv) {
     }
 
     if (sub === "remove") {
-      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      const ws = cliWs(rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null));
       const id = typeof flags.id === "string" ? flags.id : rest[1];
       if (!ws || !id) {
         console.error("Usage: x-harness coord remove <workstream> --id <id> [--section <sec>]");
@@ -1646,7 +1706,7 @@ export async function runCoord(argv) {
     }
 
     if (sub === "board") {
-      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      const ws = cliWs(rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null));
       if (typeof flags.append === "string") {
         if (!ws) {
           console.error("Usage: x-harness coord board <workstream> --append <text> [--kind note|decision|report|routed|answer|handback]");
@@ -1682,7 +1742,7 @@ export async function runCoord(argv) {
     }
 
     if (sub === "sessions") {
-      const ws = rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null);
+      const ws = cliWs(rest[0] || (typeof flags.workstream === "string" ? flags.workstream : null));
       const data = listWorkstreamSessions(db, {
         workstream: ws || undefined,
         includeOffline: Boolean(flags.all),
@@ -1821,7 +1881,17 @@ export async function runOrch(argv) {
               .map((s) => s.trim())
               .filter(Boolean)
           : [];
-      const res = recordOrchAction(db, { kind, workstream, text, ids });
+      // A bare name nobody uses yet takes this folder's project, as on the MCP path.
+      let wsKey = workstream;
+      try {
+        const cwd = process.cwd();
+        wsKey =
+          resolveWorkstreamKey(db, workstream, { project: projectOf(cwd, detectGitContext(cwd).gitCommonDir) }) ||
+          workstream;
+      } catch {
+        // recordOrchAction reports the ambiguity
+      }
+      const res = recordOrchAction(db, { kind, workstream: wsKey, text, ids });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
       } else {
@@ -1934,9 +2004,14 @@ export async function runPrWatch(argv) {
   const intervalSec = flags.interval ? Math.max(15, Number(flags.interval) || 120) : 0;
 
   const db = await openDatabase(resolveDbPath());
+  // A bare name nobody uses yet takes this folder's project, as on the MCP path.
+  const cwdNow = process.cwd();
+  const wsKey = workstream
+    ? requireWorkstreamKey(db, workstream, { project: projectOf(cwdNow, detectGitContext(cwdNow).gitCommonDir) })
+    : undefined;
   try {
     do {
-      const res = pollTrackedPrs(db, { workstream, prUrl, targetAgent, dryRun });
+      const res = pollTrackedPrs(db, { workstream: wsKey, prUrl, targetAgent, dryRun });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
       } else {
