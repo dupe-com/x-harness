@@ -8,6 +8,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { agyRemoteControlEnabled, promptMarker, spawnRemoteControlWaiter } from "./agy-remote-control.mjs";
 import { sanitizeSegment } from "./core.mjs";
 import {
   cleanWorkstreamKey,
@@ -380,8 +381,10 @@ export function buildLaunchPlan({
         process.env.INBOX_SESSION ||
         (detectTmux ? detectCurrentTmuxSession() : null);
   const tmuxArgs = targetSession
-    ? ["new-window", "-t", targetSession, "-n", windowTitle, "-c", absCwd, shellCommand]
+    ? ["new-window", "-P", "-F", "#{pane_id}", "-t", targetSession, "-n", windowTitle, "-c", absCwd, shellCommand]
     : null;
+  // agy: type /remote-control once the starter prompt shows (see agy-remote-control.mjs).
+  const remoteControl = harness === "agy" && agyRemoteControlEnabled();
 
   return {
     name: resolvedName,
@@ -401,6 +404,8 @@ export function buildLaunchPlan({
     shell_command: shellCommand,
     tmux_session: targetSession,
     tmux_args: tmuxArgs,
+    remote_control: remoteControl,
+    remote_control_wait_for: remoteControl ? promptMarker(starterPrompt) : null,
   };
 }
 
@@ -428,6 +433,9 @@ export function executeLaunch(plan, { dryRun = false, useTmux = Boolean(plan.tmu
         plan,
       };
     }
+    if (plan.remote_control) {
+      spawnRemoteControlWaiter({ pane: String(res.stdout).trim(), waitFor: plan.remote_control_wait_for });
+    }
     spawnSync("tmux", [
       "set-window-option",
       "-t",
@@ -441,6 +449,9 @@ export function executeLaunch(plan, { dryRun = false, useTmux = Boolean(plan.tmu
   const directEnv = { ...process.env, ...plan.env };
   for (const key of plan.unset_env || []) {
     delete directEnv[key];
+  }
+  if (plan.remote_control && process.env.TMUX_PANE) {
+    spawnRemoteControlWaiter({ pane: process.env.TMUX_PANE, waitFor: plan.remote_control_wait_for });
   }
   const res = spawnSync(plan.binary, plan.args, {
     cwd: plan.cwd,

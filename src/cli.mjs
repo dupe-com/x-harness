@@ -2226,6 +2226,20 @@ export async function runOrch(argv) {
   }
 }
 
+export async function runAgyRemoteControl(argv) {
+  const flags = parseFlags(argv);
+  const { enableWhenPromptShows } = await import("./agy-remote-control.mjs");
+  const res = await enableWhenPromptShows({
+    pane: typeof flags.pane === "string" ? flags.pane : process.env.TMUX_PANE,
+    waitFor: typeof flags["wait-for"] === "string" ? flags["wait-for"] : process.env.X_HARNESS_AGY_RC_WAIT_FOR || "",
+    timeoutMs: flags.timeout ? Number(flags.timeout) * 1000 : undefined,
+  });
+  if (!res.ok) {
+    console.error(`agy-remote-control: ${res.reason}`);
+    process.exit(1);
+  }
+}
+
 export async function runLaunch(argv) {
   const flags = parseFlags(argv);
   const [nameArg] = flags._;
