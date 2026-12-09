@@ -58,9 +58,8 @@ import {
   resolveDelegatedPermissionMode,
   startDelegation,
 } from "../src/delegate.mjs";
+import { agyRemoteControlEnabled, enableWhenPromptShows, promptMarker } from "../src/agy-remote-control.mjs";
 import {
-  agyRemoteControlEnabled,
-  buildHarnessCommand,
   buildLaunchPlan,
   buildWindowTitle,
   ensureWorktree,
@@ -1457,11 +1456,9 @@ try {
     assert.ok(cliLaunchData.plan.args.includes("--mode"));
     assert.ok(cliLaunchData.plan.args.includes("plan"));
     assert.ok(cliLaunchData.plan.args.includes("-i"), "agy should pass interactive prompt via -i");
-    assert.equal(
-      cliLaunchData.plan.args.filter((a) => a === "--remote-control").length,
-      1,
-      "interactive agy sessions start with Remote Control on, once"
-    );
+    assert.equal(cliLaunchData.plan.args.includes("--remote-control"), false, "the launch flag drops prompts");
+    assert.equal(cliLaunchData.plan.remote_control, true);
+    assert.ok(cliLaunchData.plan.remote_control_wait_for.length > 0);
 
     const claudeLaunchPlan = buildLaunchPlan({
       harness: "claude",
@@ -2918,23 +2915,45 @@ try {
   const agyNoModeLaunch = buildLaunchPlan({ harness: "agy", tmuxSession: null });
   assert.equal(agyNoModeLaunch.env.X_HARNESS_PERMISSION_MODE, undefined);
 
-  // Remote Control: on by default for agy, never duplicated, off via X_HARNESS_AGY_REMOTE_CONTROL
+  // Remote Control: typed into the pane after the prompt shows, never the launch flag
   assert.equal(agyRemoteControlEnabled({}), true);
   assert.equal(agyRemoteControlEnabled({ X_HARNESS_AGY_REMOTE_CONTROL: "1" }), true);
   for (const off of ["0", "false", "OFF", "no"]) {
     assert.equal(agyRemoteControlEnabled({ X_HARNESS_AGY_REMOTE_CONTROL: off }), false, off);
   }
-  assert.ok(agyNoModeLaunch.args.includes("--remote-control"));
-  const agyRcDup = buildHarnessCommand({ harness: "agy", extraArgs: ["--remote-control"] });
-  assert.equal(agyRcDup.args.filter((a) => a === "--remote-control").length, 1);
-  assert.equal(buildHarnessCommand({ harness: "claude" }).args.includes("--remote-control"), false);
+  assert.equal(agyNoModeLaunch.args.includes("--remote-control"), false);
+  assert.equal(agyNoModeLaunch.remote_control, true);
+  assert.equal(buildLaunchPlan({ harness: "claude", tmuxSession: null }).remote_control, false);
+  assert.equal(promptMarker("\n  Fix the very long bug in the checkout flow today\nmore"), "Fix the very long bug in the c");
+  assert.equal(promptMarker(""), "");
   const prevAgyRc = process.env.X_HARNESS_AGY_REMOTE_CONTROL;
   process.env.X_HARNESS_AGY_REMOTE_CONTROL = "0";
   try {
-    assert.equal(buildHarnessCommand({ harness: "agy" }).args.includes("--remote-control"), false);
+    assert.equal(buildLaunchPlan({ harness: "agy", tmuxSession: null }).remote_control, false);
   } finally {
     if (prevAgyRc === undefined) delete process.env.X_HARNESS_AGY_REMOTE_CONTROL;
     else process.env.X_HARNESS_AGY_REMOTE_CONTROL = prevAgyRc;
+  }
+  {
+    const calls = [];
+    let polls = 0;
+    const runner = (cmd, args) => {
+      calls.push(args);
+      if (args[0] === "capture-pane") return { status: 0, stdout: ++polls < 3 ? "$ x --prompt \"Fix the bug\"" : "> Fix the bug" };
+      return { status: 0, stdout: "" };
+    };
+    const res = await enableWhenPromptShows({ pane: "%1", waitFor: "Fix the bug", pollMs: 1, runner });
+    assert.equal(res.ok, true);
+    const sent = calls.filter((c) => c[0] === "send-keys");
+    assert.deepEqual(sent, [["send-keys", "-t", "%1", "-l", "/remote-control"], ["send-keys", "-t", "%1", "Enter"]]);
+    const neverShown = await enableWhenPromptShows({
+      pane: "%1",
+      waitFor: "Fix the bug",
+      timeoutMs: 20,
+      pollMs: 1,
+      runner: (cmd, args) => (args[0] === "capture-pane" ? { status: 0, stdout: "Do you trust this folder?" } : assert.fail("typed into a dialog")),
+    });
+    assert.equal(neverShown.ok, false);
   }
 
   const permHookDb = await openDatabase(DB_PATH);

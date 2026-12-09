@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {
+  runAgyRemoteControl,
   runCall,
   runCoord,
   runHandoff,
@@ -61,6 +62,9 @@ switch (cmd) {
     break;
   case "orch":
     await runOrch(rest);
+    break;
+  case "agy-remote-control":
+    await runAgyRemoteControl(rest);
     break;
   case "launch":
     await runLaunch(rest);
