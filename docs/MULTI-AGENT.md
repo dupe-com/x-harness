@@ -75,6 +75,8 @@ x-harness launch --harness codex --role builder --workstream chat --tmux-session
 x-harness pr-watch --once                           # Route new CI/review/conflict events via gh
 ```
 
+An agy session started by `x-harness launch` starts with Remote Control on (`agy --remote-control`), so you can follow and steer it from Antigravity's web or mobile app; the session prints its own link when it starts. It needs no daemon. Set `X_HARNESS_AGY_REMOTE_CONTROL=0` to launch without it. (The separate `agy remote-control start` daemon is only for starting new sessions on this machine from your phone.)
+
 ## Auto-Wake an Idle Session
 
 ```bash

@@ -58,7 +58,14 @@ import {
   resolveDelegatedPermissionMode,
   startDelegation,
 } from "../src/delegate.mjs";
-import { buildLaunchPlan, buildWindowTitle, ensureWorktree, resolveWorktreeTarget } from "../src/launcher.mjs";
+import {
+  agyRemoteControlEnabled,
+  buildHarnessCommand,
+  buildLaunchPlan,
+  buildWindowTitle,
+  ensureWorktree,
+  resolveWorktreeTarget,
+} from "../src/launcher.mjs";
 import { ALL_TOOLS, createToolDispatcher, getExposedTools, searchTools } from "../src/mcp-server.mjs";
 import {
   claudeProjectSlug,
@@ -1450,6 +1457,11 @@ try {
     assert.ok(cliLaunchData.plan.args.includes("--mode"));
     assert.ok(cliLaunchData.plan.args.includes("plan"));
     assert.ok(cliLaunchData.plan.args.includes("-i"), "agy should pass interactive prompt via -i");
+    assert.equal(
+      cliLaunchData.plan.args.filter((a) => a === "--remote-control").length,
+      1,
+      "interactive agy sessions start with Remote Control on, once"
+    );
 
     const claudeLaunchPlan = buildLaunchPlan({
       harness: "claude",
@@ -2905,6 +2917,25 @@ try {
   assert.equal(agyPlanLaunch.env.X_HARNESS_PERMISSION_MODE, "plan");
   const agyNoModeLaunch = buildLaunchPlan({ harness: "agy", tmuxSession: null });
   assert.equal(agyNoModeLaunch.env.X_HARNESS_PERMISSION_MODE, undefined);
+
+  // Remote Control: on by default for agy, never duplicated, off via X_HARNESS_AGY_REMOTE_CONTROL
+  assert.equal(agyRemoteControlEnabled({}), true);
+  assert.equal(agyRemoteControlEnabled({ X_HARNESS_AGY_REMOTE_CONTROL: "1" }), true);
+  for (const off of ["0", "false", "OFF", "no"]) {
+    assert.equal(agyRemoteControlEnabled({ X_HARNESS_AGY_REMOTE_CONTROL: off }), false, off);
+  }
+  assert.ok(agyNoModeLaunch.args.includes("--remote-control"));
+  const agyRcDup = buildHarnessCommand({ harness: "agy", extraArgs: ["--remote-control"] });
+  assert.equal(agyRcDup.args.filter((a) => a === "--remote-control").length, 1);
+  assert.equal(buildHarnessCommand({ harness: "claude" }).args.includes("--remote-control"), false);
+  const prevAgyRc = process.env.X_HARNESS_AGY_REMOTE_CONTROL;
+  process.env.X_HARNESS_AGY_REMOTE_CONTROL = "0";
+  try {
+    assert.equal(buildHarnessCommand({ harness: "agy" }).args.includes("--remote-control"), false);
+  } finally {
+    if (prevAgyRc === undefined) delete process.env.X_HARNESS_AGY_REMOTE_CONTROL;
+    else process.env.X_HARNESS_AGY_REMOTE_CONTROL = prevAgyRc;
+  }
 
   const permHookDb = await openDatabase(DB_PATH);
   const permHookDirs = [];

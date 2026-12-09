@@ -140,6 +140,15 @@ export function mapHarnessModeArgs(harness, mode, { headless = false } = {}) {
 }
 
 /**
+ * Interactive agy sessions start with Remote Control on, so they can be picked up from
+ * Antigravity's web/mobile app. X_HARNESS_AGY_REMOTE_CONTROL=0 (or false/off/no) turns it off.
+ */
+export function agyRemoteControlEnabled(env = process.env) {
+  const v = String(env.X_HARNESS_AGY_REMOTE_CONTROL ?? "").trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(v);
+}
+
+/**
  * Resolve the harness binary and CLI arguments for launching an interactive session.
  */
 export function buildHarnessCommand({ harness, prompt, model, effort, mode, extraArgs = [] }) {
@@ -171,6 +180,7 @@ export function buildHarnessCommand({ harness, prompt, model, effort, mode, extr
           ...(m ? ["--model", m] : []),
           ...(eff ? ["--effort", eff] : []),
           ...modeArgs,
+          ...(agyRemoteControlEnabled() && !extraArgs.includes("--remote-control") ? ["--remote-control"] : []),
           ...extraArgs,
           ...(prompt ? ["-i", prompt] : []),
         ],
