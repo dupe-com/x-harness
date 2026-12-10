@@ -3692,6 +3692,10 @@ try {
       const b2d = createToolDispatcher(opsDb, b2);
       assert.equal((await b2d("coord_status", { upsert: [{ id: "b2q", section: "waiting", text: "Which?" }] })).workstream, "_ops/agy");
       assert.equal((await b2d("inbox_report", { state: "working", workstream: "dupe-com/agy" })).state, "working");
+      // It cannot turn into the _ops coordinator by changing only its role.
+      await assert.rejects(b2d("inbox_register", { name: "claude-agy-b2", role: "coordinator" }), /pass workstream: "_ops\/agy" explicitly/);
+      assert.equal(opsDb.get("SELECT role FROM agents WHERE name = 'claude-agy-b2'").role, "builder");
+      assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, "claude-agy-coord");
       // A coordinator started in a project lane with the bare name keeps its folder's key, not _ops.
       const laneCoord = createInboxSession(opsDb, {
         harness: "claude", name: "claude-agy-lane-coord", cwd: keyDir, branch: null, pid: process.pid,
@@ -3729,6 +3733,22 @@ try {
       const restarts = runOrchCheck(opsDb, { now: tOps + 60_000 }).candidates.filter((c) => c.kind === "restart");
       assert.deepEqual(restarts.map((c) => c.workstream), ["_ops/agy"]);
       assert.equal(resolveWorkstreamKey(opsDb, "agy"), "_ops/agy");
+      // Offline for a day, its session row is pruned; the _ops board's recorded owner keeps the claim.
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-coord'");
+      assert.equal(resolveWorkstreamKey(opsDb, "agy"), "_ops/agy");
+      const b3 = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-b3", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "builder",
+      });
+      assert.equal(b3.whoami().workstream, "_ops/agy");
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-b3'");
+      // If that handle comes back as a project coordinator, the claim lapses and the bare name is ambiguous again.
+      opsDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, pid, role, workstream, registered_at, last_seen_at)
+         VALUES ('back-coord', 'claude-agy-coord', 'claude', '/W/dupe-com/branches/agy-coord', ?, 'coordinator', 'dupe-com/agy', 1, 1)`,
+        DEAD_PID
+      );
+      assert.throws(() => resolveWorkstreamKey(opsDb, "agy"), /ambiguous: _ops\/agy, dupe-com\/agy/);
       // `_ops/x` with a coordinator claims `x` from two projects ...
       updateWorkstreamStatus(opsDb, { workstream: "alpha/x", upsert: [{ id: "a", section: "queued", text: "A" }] });
       updateWorkstreamStatus(opsDb, { workstream: "beta/x", upsert: [{ id: "b", section: "queued", text: "B" }] });

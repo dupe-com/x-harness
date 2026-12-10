@@ -460,6 +460,18 @@ export function createInboxSession(db, opts = {}) {
     let nextWorkstream;
     if (meta.workstream === undefined) {
       nextWorkstream = keptWorkstream();
+      // A builder that joined `_ops/<ws>` from a project lane cannot turn into its coordinator implicitly.
+      if (
+        isCoordinatorRole(nextRole) &&
+        !isCoordinatorRole(myRole) &&
+        workstreamProject(nextWorkstream) === OPS_PROJECT &&
+        project &&
+        project !== OPS_PROJECT
+      ) {
+        throw new Error(
+          `This session joined ${nextWorkstream} as a builder from project ${project}. To coordinate it, pass workstream: "${nextWorkstream}" explicitly.`
+        );
+      }
     } else {
       const key = meta.workstream ? resolveWorkstreamKey(db, meta.workstream, { project }) : null;
       if (key && claimsOpsFromProject(nextRole, meta.workstream, key)) {
