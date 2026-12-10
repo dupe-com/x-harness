@@ -20,6 +20,7 @@ import {
   STATUS_BUCKET_LABELS,
   STATUS_BUCKET_ORDER,
   workstreamBare,
+  workstreamFamily,
 } from "./workstream.mjs";
 
 const ESC = "\x1b[";
@@ -207,7 +208,9 @@ export function loadTriageData(db, { workstream: wsInput, now = Date.now() } = {
   try {
     const session = createInboxSession(db, { autoRegister: false });
     const online = session.listAgents(false);
-    agents = workstream ? online.filter((a) => a.workstream === workstream) : online;
+    // An `_ops/<ws>` coordinator's builders may still be registered under `<project>/<ws>`.
+    const family = workstream ? new Set(workstreamFamily(db, workstream)) : null;
+    agents = family ? online.filter((a) => family.has(a.workstream)) : online;
   } catch {
     agents = [];
   }

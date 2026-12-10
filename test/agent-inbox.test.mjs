@@ -112,6 +112,7 @@ import {
   projectOf,
   nudgeIdleTmuxPane,
   requireWorkstreamKey,
+  coordinatorRouteKey,
   resolveWorkstreamKey,
   STATUS_BUCKET_ORDER,
   whereIs,
@@ -3631,6 +3632,164 @@ try {
       await assert.rejects(ambDispatch("inbox_list_agents", { workstream: "alpha/" }), /Invalid workstream/);
     } finally {
       ambDb.close();
+    }
+
+    // 40d3. A coordinator moved to ~/Work/_ops (`_ops/agy`) while its builders stay in a project
+    // (`dupe-com/agy`): bare `agy` reaches the _ops coordinator and lists the project builders.
+    const opsDb = await openDatabase(join(keyDir, "ops.db"));
+    try {
+      const DEAD_PID = 2 ** 22 + 12345;
+      const b1 = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-b1", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "builder",
+      });
+      assert.equal(b1.whoami().workstream, "dupe-com/agy");
+      // The old coordinator, registered in the project, has exited (step 2 of the move).
+      opsDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, pid, role, workstream, registered_at, last_seen_at)
+         VALUES ('old-coord', 'claude-agy-coord', 'claude', '/W/dupe-com/branches/agy-coord', ?, 'coordinator', 'dupe-com/agy', 1, 1)`,
+        DEAD_PID
+      );
+      // An `_ops/agy` row with no coordinator session claims nothing: still ambiguous.
+      opsDb.run(`INSERT INTO workstreams (name, repo_root, pattern, owner_agent, updated_at) VALUES ('_ops/agy', '/W/_ops/agy-coord', 'agy-*', 'claude-agy-coord', 1)`);
+      assert.throws(() => resolveWorkstreamKey(opsDb, "agy"), /ambiguous: _ops\/agy, dupe-com\/agy/);
+      // The coordinator starts in ~/Work/_ops under the same handle, so its row moves to `_ops/agy`.
+      opsDb.run("DELETE FROM agents WHERE id = 'old-coord'");
+      const coord = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-coord", cwd: keyDir, branch: null, pid: process.pid,
+        project: "_ops", workstream: "_ops/agy", role: "coordinator",
+      });
+      assert.equal(coord.whoami().workstream, "_ops/agy");
+      assert.equal(resolveWorkstreamKey(opsDb, "agy"), "_ops/agy");
+      // Full names still mean exactly what they say (coord:retire uses them).
+      assert.equal(resolveWorkstreamKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
+      const cd = createToolDispatcher(opsDb, coord);
+      const sess = await cd("coord_sessions", { workstream: "agy", include_offline: true });
+      assert.equal(sess.workstream, "_ops/agy");
+      assert.deepEqual(sess.sessions.map((x) => x.name).sort(), ["claude-agy-b1", "claude-agy-coord"]);
+      // With no argument the coordinator sees its own family too.
+      assert.deepEqual((await cd("coord_sessions", { include_offline: true })).sessions.map((x) => x.name).sort(), ["claude-agy-b1", "claude-agy-coord"]);
+      const st = await cd("coord_status", { workstream: "agy", upsert: [{ id: "q1", section: "waiting", text: "Merge?" }] });
+      assert.equal(st.workstream, "_ops/agy");
+      assert.equal(st.owner_agent, "claude-agy-coord");
+      assert.equal(st.owner_online, true);
+      const listed = await cd("inbox_list_agents", { workstream: "agy", include_offline: true });
+      assert.deepEqual(listed.agents.map((a) => a.name).sort(), ["claude-agy-b1", "claude-agy-coord"]);
+      // A builder's report reaches the _ops coordinator and lands on its board.
+      const rep = await b1.reportStatus({ state: "needs_input", note: "Which DB?", workstream: "agy" });
+      assert.equal(rep.notified?.coordinator, "claude-agy-coord");
+      assert.ok(opsDb.get("SELECT 1 AS ok FROM messages WHERE to_name = 'claude-agy-coord' AND subject LIKE 'Report: claude-agy-b1%'"));
+      const board = await cd("coord_board", { workstream: "agy" });
+      assert.ok(board.events.some((e) => e.actor === "claude-agy-b1" && e.kind === "report"));
+      // The builder's own coordinator lookup also finds it, even under its project key.
+      const bd = createToolDispatcher(opsDb, b1);
+      assert.equal((await bd("coord_status", { workstream: "dupe-com/agy" })).owner_agent, "claude-agy-coord");
+      // A builder that starts after the move, from a project folder, joins the _ops key.
+      const b2 = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-b2", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "builder",
+      });
+      assert.equal(b2.whoami().workstream, "_ops/agy");
+      const b2d = createToolDispatcher(opsDb, b2);
+      assert.equal((await b2d("coord_status", { upsert: [{ id: "b2q", section: "waiting", text: "Which?" }] })).workstream, "_ops/agy");
+      assert.equal((await b2d("inbox_report", { state: "working", workstream: "dupe-com/agy" })).state, "working");
+      // It cannot turn into the _ops coordinator by changing only its role.
+      await assert.rejects(b2d("inbox_register", { name: "claude-agy-b2", role: "coordinator" }), /pass workstream: "_ops\/agy" explicitly/);
+      // Becoming an orchestrator is not a board takeover, so it is allowed.
+      await b2d("inbox_register", { name: "claude-agy-b2", role: "orchestrator" });
+      assert.equal(opsDb.get("SELECT role FROM agents WHERE name = 'claude-agy-b2'").role, "orchestrator");
+      await b2d("inbox_register", { name: "claude-agy-b2", role: "builder" });
+      assert.equal(opsDb.get("SELECT role FROM agents WHERE name = 'claude-agy-b2'").role, "builder");
+      assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, "claude-agy-coord");
+      // A coordinator started in a project lane with the bare name keeps its folder's key, not _ops.
+      const laneCoord = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-lane-coord", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "agy", role: "coordinator",
+      });
+      assert.equal(laneCoord.whoami().workstream, null);
+      assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, "claude-agy-coord");
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-lane-coord'");
+      // PR watch by bare name checks the pre-move builder's PR and logs to the _ops board.
+      opsDb.run("UPDATE agents SET pr_url = 'https://github.com/o/r/pull/7' WHERE name = 'claude-agy-b1'");
+      const snap = (state) => normalizePrSnapshot({ url: "https://github.com/o/r/pull/7", number: 7, title: "t", state, mergeable: "MERGEABLE", reviewDecision: "APPROVED", statusCheckRollup: [], reviews: [] });
+      assert.equal(pollTrackedPrs(opsDb, { workstream: "agy", fetcher: () => snap("OPEN") }).checked, 1);
+      pollTrackedPrs(opsDb, { workstream: "agy", fetcher: () => snap("MERGED") });
+      assert.ok(opsDb.get("SELECT 1 AS ok FROM board_events WHERE workstream = '_ops/agy' AND actor = 'pr-watch'"));
+      // ... and inbox_register cannot do it either: the bare name is the _ops coordinator's.
+      const laneD = createToolDispatcher(opsDb, createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-lane-b", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "builder",
+      }));
+      await assert.rejects(laneD("inbox_register", { name: "claude-agy-lane-b", role: "coordinator", workstream: "agy" }), /full <project>\/<ws> name/);
+      assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, "claude-agy-coord");
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-lane-b'");
+      // Answering an _ops item does not clear an alert raised under the project key: it may be a different question.
+      opsDb.run("UPDATE agents SET pid = ? WHERE name = 'claude-agy-b2'", DEAD_PID);
+      await b1.sendMessage({ to: "claude-agy-coord", body: "db?", requestId: "dupe-com/agy:q1", deliverMode: "passive" });
+      submitHumanAnswer(opsDb, { workstream: "agy", itemId: "q1", answer: "yes", notifyCoordinator: false });
+      assert.equal(opsDb.get("SELECT resolved_at FROM messages WHERE request_id = 'dupe-com/agy:q1'").resolved_at, null);
+      // When it exits with open work only on the project board, the Orchestrator offers one restart, for _ops/agy.
+      opsDb.run("DELETE FROM workstream_items WHERE workstream = '_ops/agy'");
+      updateWorkstreamStatus(opsDb, { workstream: "dupe-com/agy", upsert: [{ id: "old", section: "queued", text: "Old" }] });
+      const tOps = Date.now();
+      runOrchCheck(opsDb, { now: tOps });
+      // A coordinator restart (process gone) does not bring the ambiguity back.
+      opsDb.run("UPDATE agents SET pid = ? WHERE name = 'claude-agy-coord'", DEAD_PID);
+      const restarts = runOrchCheck(opsDb, { now: tOps + 60_000 }).candidates.filter((c) => c.kind === "restart");
+      assert.deepEqual(restarts.map((c) => c.workstream), ["_ops/agy"]);
+      assert.equal(resolveWorkstreamKey(opsDb, "agy"), "_ops/agy");
+      // Offline for a day, its session row is pruned; the _ops board's recorded owner keeps the claim.
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-coord'");
+      assert.equal(resolveWorkstreamKey(opsDb, "agy"), "_ops/agy");
+      const b3 = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-b3", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "builder",
+      });
+      assert.equal(b3.whoami().workstream, "_ops/agy");
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-b3'");
+      // If that handle comes back as a project coordinator, the claim lapses and the bare name is ambiguous again.
+      opsDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, pid, role, workstream, registered_at, last_seen_at)
+         VALUES ('back-coord', 'claude-agy-coord', 'claude', '/W/dupe-com/branches/agy-coord', ?, 'coordinator', 'dupe-com/agy', 1, 1)`,
+        DEAD_PID
+      );
+      assert.throws(() => resolveWorkstreamKey(opsDb, "agy"), /ambiguous: _ops\/agy, dupe-com\/agy/);
+      // A former owner now running as a builder on the _ops key does not count as its coordinator.
+      opsDb.run("UPDATE agents SET role = 'builder', workstream = '_ops/agy' WHERE name = 'claude-agy-coord'");
+      assert.equal(coordinatorRouteKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-coord'");
+      // An _ops coordinator that moves to a project gives up the _ops board, so a later prune does not revive it.
+      const mover = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-coord", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "coordinator",
+      });
+      assert.equal(mover.whoami().workstream, "dupe-com/agy");
+      assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, null);
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-coord'");
+      assert.equal(coordinatorRouteKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
+      // `_ops/x` with a coordinator claims `x` from two projects ...
+      updateWorkstreamStatus(opsDb, { workstream: "alpha/x", upsert: [{ id: "a", section: "queued", text: "A" }] });
+      updateWorkstreamStatus(opsDb, { workstream: "beta/x", upsert: [{ id: "b", section: "queued", text: "B" }] });
+      opsDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, pid, role, workstream, registered_at, last_seen_at)
+         VALUES ('x-coord', 'claude-x-coord', 'claude', '/W/_ops/x-coord', ?, 'coordinator', '_ops/x', 1, 1)`,
+        DEAD_PID
+      );
+      assert.equal(resolveWorkstreamKey(opsDb, "x"), "_ops/x");
+      // ... but not one whose own coordinator is still registered there: then it stays an error.
+      opsDb.run(
+        `INSERT INTO agents (id, name, harness, cwd, pid, role, workstream, registered_at, last_seen_at)
+         VALUES ('bx-coord', 'claude-bx-coord', 'claude', '/W/beta/branches/x-coord', ?, 'coordinator', 'beta/x', 1, 1)`,
+        DEAD_PID
+      );
+      assert.throws(() => resolveWorkstreamKey(opsDb, "x"), /ambiguous: _ops\/x, alpha\/x, beta\/x/);
+      // Names that no `_ops` key shares behave as before.
+      updateWorkstreamStatus(opsDb, { workstream: "alpha/misc", upsert: [{ id: "a", section: "queued", text: "A" }] });
+      updateWorkstreamStatus(opsDb, { workstream: "beta/misc", upsert: [{ id: "b", section: "queued", text: "B" }] });
+      assert.throws(() => resolveWorkstreamKey(opsDb, "misc"), /ambiguous: alpha\/misc, beta\/misc\. Use the full/);
+      assert.equal(resolveWorkstreamKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
+    } finally {
+      opsDb.close();
     }
 
     // 40e. Migration on a fixture DB: dry run, apply, re-run.

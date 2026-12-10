@@ -10,10 +10,14 @@ import {
   inferWorkstreamKey,
   nudgeIdleTmuxPane,
   projectOf,
+  coordinatorRouteKey,
+  OPS_PROJECT,
   requireWorkstreamKey,
   resolveWorkstreamKey,
+  workstreamFamily,
   workstreamBare,
   workstreamEmoji,
+  workstreamProject,
   worktreeRootOf,
 } from "./workstream.mjs";
 
@@ -323,10 +327,23 @@ export function createInboxSession(db, opts = {}) {
   if (isDelegatedChild && (myRole === "coordinator" || myRole === "orchestrator")) {
     myRole = "builder";
   }
+  const isCoordinatorRole = (role) => role === "coordinator" || role === "orchestrator";
+  // A builder whose project key reports to an `_ops/<ws>` coordinator joins `_ops/<ws>`, so its
+  // board items, PRs and triage rows land where that coordinator reads. Coordinators keep theirs.
+  const attachWs = (key, role = myRole) =>
+    key && !isCoordinatorRole(role) ? coordinatorRouteKey(db, key) : key;
+  // A coordinator in a project lane naming a bare workstream must not take over the `_ops/<ws>`
+  // board that bare name now means. Sessions whose project is unknown are not judged.
+  const claimsOpsFromProject = (role, input, key) =>
+    isCoordinatorRole(role) &&
+    workstreamProject(key) === OPS_PROJECT &&
+    Boolean(project) &&
+    project !== OPS_PROJECT &&
+    !String(input).includes("/");
   const inferredWs = () => {
     const key = inferWorkstreamKey(cwd, gitCtx.gitCommonDir);
     try {
-      return key ? resolveWorkstreamKey(db, key, { project }) : null;
+      return key ? attachWs(resolveWorkstreamKey(db, key, { project })) : null;
     } catch {
       return null; // a bare folder name two projects share: register none rather than a third board
     }
@@ -335,7 +352,9 @@ export function createInboxSession(db, opts = {}) {
   // name must not kill the server, nor create a third bare row: use the folder's key, else none.
   const startupWs = (input) => {
     try {
-      return resolveWorkstreamKey(db, input, { project });
+      const key = resolveWorkstreamKey(db, input, { project });
+      if (claimsOpsFromProject(myRole, input, key)) return inferredWs(); // keep the folder's key
+      return attachWs(key);
     } catch (err) {
       const fallback = inferredWs();
       try {
@@ -398,6 +417,15 @@ export function createInboxSession(db, opts = {}) {
   function upsertWorkstreamOwner(wsName, ownerName) {
     if (!wsName) return;
     const now = Date.now();
+    // Owning `_ops/<ws>` claims project builders even after this session row is pruned, so a
+    // coordinator that registers elsewhere stops owning its other `_ops` boards.
+    db.run(
+      "UPDATE workstreams SET owner_agent = NULL, updated_at = ? WHERE owner_agent = ? AND name LIKE ? AND name != ?",
+      now,
+      ownerName,
+      `${OPS_PROJECT}/%`,
+      wsName
+    );
     const existing = db.get("SELECT * FROM workstreams WHERE name = ?", wsName);
     if (existing) {
       db.run("UPDATE workstreams SET owner_agent = ?, updated_at = ? WHERE name = ?", ownerName, now, wsName);
@@ -438,12 +466,30 @@ export function createInboxSession(db, opts = {}) {
     if (process.env.X_HARNESS_DELEGATE_TASK_ID && (nextRole === "coordinator" || nextRole === "orchestrator")) {
       nextRole = "builder";
     }
-    let nextWorkstream =
-      meta.workstream !== undefined
-        ? meta.workstream
-          ? resolveWorkstreamKey(db, meta.workstream, { project })
-          : null
-        : keptWorkstream();
+    let nextWorkstream;
+    if (meta.workstream === undefined) {
+      nextWorkstream = keptWorkstream();
+      // A builder that joined `_ops/<ws>` from a project lane cannot turn into its coordinator implicitly.
+      if (
+        nextRole === "coordinator" &&
+        myRole !== "coordinator" &&
+        workstreamProject(nextWorkstream) === OPS_PROJECT &&
+        project &&
+        project !== OPS_PROJECT
+      ) {
+        throw new Error(
+          `This session joined ${nextWorkstream} as a builder from project ${project}. To coordinate it, pass workstream: "${nextWorkstream}" explicitly.`
+        );
+      }
+    } else {
+      const key = meta.workstream ? resolveWorkstreamKey(db, meta.workstream, { project }) : null;
+      if (key && claimsOpsFromProject(nextRole, meta.workstream, key)) {
+        throw new Error(
+          `"${meta.workstream}" is the ${key} coordinator's workstream. A coordinator in project ${project} must use the full <project>/<ws> name.`
+        );
+      }
+      nextWorkstream = key ? attachWs(key, nextRole) : null;
+    }
     const nextPrUrl = meta.prUrl !== undefined ? (meta.prUrl ? String(meta.prUrl).trim() : null) : myPrUrl;
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;
@@ -913,7 +959,8 @@ export function createInboxSession(db, opts = {}) {
     if (requestedWs && !sameWs) {
       // e.g. `dupe-com/frag` on an unmigrated database, where the session joined bare `frag`.
       try {
-        sameWs = resolveWorkstreamKey(db, requestedWs, { project }) === registeredWs;
+        const requestedKey = resolveWorkstreamKey(db, requestedWs, { project });
+        sameWs = requestedKey === registeredWs || coordinatorRouteKey(db, requestedKey) === registeredWs;
       } catch {
         sameWs = false;
       }
@@ -944,6 +991,8 @@ export function createInboxSession(db, opts = {}) {
         now,
         sessionId
       );
+      // A builder whose coordinator lives in ~/Work/_ops reports to that coordinator's board.
+      if (ws) ws = coordinatorRouteKey(db, ws);
       if (ws) {
         const line = [state, cleanPr, cleanNote].filter(Boolean).join(" — ");
         db.run(
@@ -1039,7 +1088,8 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function listAgents(includeOffline = false, { workstream, includeWaiting = false } = {}) {
-    const wsFilter = workstream ? requireWorkstreamKey(db, workstream, { project }) : null;
+    const wsKey = workstream ? requireWorkstreamKey(db, workstream, { project }) : null;
+    const wsFilter = wsKey ? new Set(workstreamFamily(db, wsKey)) : null;
     const rows = db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
     const now = Date.now();
     return rows
@@ -1073,7 +1123,7 @@ export function createInboxSession(db, opts = {}) {
         }
         return item;
       })
-      .filter((a) => (includeOffline || a.online) && (!wsFilter || a.workstream === wsFilter));
+      .filter((a) => (includeOffline || a.online) && (!wsFilter || wsFilter.has(a.workstream)));
   }
 
   function whoami() {
