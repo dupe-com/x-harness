@@ -6,7 +6,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { agyRemoteControlEnabled, promptMarker, spawnRemoteControlWaiter } from "./agy-remote-control.mjs";
 import { sanitizeSegment } from "./core.mjs";
@@ -209,14 +209,28 @@ export function buildHarnessCommand({ harness, prompt, model, effort, mode, extr
   }
 }
 
+function realCwd(cwd) {
+  const abs = resolve(cwd);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
 export function resolveWorktreeTarget({ name, cwd = process.cwd() } = {}) {
   const cleanName = sanitizeSegment(name, 64);
   if (!cleanName) throw new Error("Worktree name is required.");
-  const absCwd = resolve(cwd);
+  // `<project>/main` is often a symlink to `branches/main`: without this the root is guessed wrong.
+  const absCwd = realCwd(cwd);
   const git = detectGitContext(absCwd);
   const root = worktreeRootOf(absCwd, git.gitCommonDir);
   if (existsSync(join(root, "branches"))) {
-    return { repoRoot: root, worktreeDir: join(root, "branches", cleanName), branch: `feature/${cleanName}` };
+    // In a `branches/` layout the repo is `branches/main`. A leftover checkout at the project root
+    // has its own .git, and adding lanes from it would tie them to the wrong repo.
+    const layoutMain = join(root, "branches", "main");
+    const repoRoot = existsSync(join(layoutMain, ".git")) ? layoutMain : root;
+    return { repoRoot, worktreeDir: join(root, "branches", cleanName), branch: `feature/${cleanName}` };
   }
   if (existsSync(join(root, ".worktrees"))) {
     return { repoRoot: root, worktreeDir: join(root, ".worktrees", cleanName), branch: `feature/${cleanName}` };

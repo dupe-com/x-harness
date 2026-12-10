@@ -1905,12 +1905,29 @@ try {
     receiptDb.close();
   }
 
-  const testWtRoot = join(tmpdir(), `x-harness-wt-${process.pid}`);
+  const testWtRoot = join(realpathSync(tmpdir()), `x-harness-wt-${process.pid}`);
   try {
     mkdirSync(join(testWtRoot, "branches", "chat-existing"), { recursive: true });
     const target = resolveWorktreeTarget({ name: "chat-move5", cwd: join(testWtRoot, "branches", "chat-existing") });
     assert.equal(target.worktreeDir, join(testWtRoot, "branches", "chat-move5"));
     assert.equal(target.branch, "feature/chat-move5");
+    assert.equal(target.repoRoot, testWtRoot);
+
+    // Layout with a real `branches/main` repo, a leftover checkout at the root, and a `main` symlink.
+    const sh = (dir, ...args) => {
+      const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    const layoutMain = join(testWtRoot, "branches", "main");
+    mkdirSync(layoutMain, { recursive: true });
+    sh(layoutMain, "init", "-q", "-b", "main");
+    sh(testWtRoot, "init", "-q", "-b", "main");
+    symlinkSync(join("branches", "main"), join(testWtRoot, "main"));
+    for (const from of [testWtRoot, join(testWtRoot, "main"), layoutMain, join(testWtRoot, "branches", "chat-existing")]) {
+      const t = resolveWorktreeTarget({ name: "chat-move6", cwd: from });
+      assert.equal(t.repoRoot, layoutMain, `repo from ${from}`);
+      assert.equal(t.worktreeDir, join(testWtRoot, "branches", "chat-move6"), `dir from ${from}`);
+    }
 
     const reused = ensureWorktree({ name: "chat-existing", cwd: join(testWtRoot, "branches", "chat-existing") });
     assert.equal(reused.ok, true);
