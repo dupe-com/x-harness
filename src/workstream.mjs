@@ -609,10 +609,11 @@ function hasCoordinatorRow(db, key) {
  * workstream has no coordinator session goes to `_ops/<ws>` when a coordinator is registered
  * there. The signal is the coordinator's own agents row (names are unique, so moving the
  * coordinator moves its row), not whether its process is alive, so a restart changes nothing.
- * Every other key is returned as is.
+ * Every other key, bare legacy keys included, is returned as is.
  */
 export function coordinatorRouteKey(db, key) {
-  if (!key || workstreamProject(key) === OPS_PROJECT) return key;
+  // Bare legacy keys (`agy`, unmigrated databases) keep their own board.
+  if (!key || !workstreamProject(key) || workstreamProject(key) === OPS_PROJECT) return key;
   if (hasCoordinatorRow(db, key)) return key;
   const ops = `${OPS_PROJECT}/${workstreamBare(key)}`;
   return hasCoordinatorRow(db, ops) ? ops : key;

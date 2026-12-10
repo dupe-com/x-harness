@@ -51,6 +51,10 @@ function requestIdsFor(db, ws, id) {
   } catch {
     bareIsWs = false; // two projects share the name
   }
+  // Builders that registered under a project key before the coordinator moved to _ops.
+  for (const k of workstreamFamily(db, ws)) {
+    if (k !== ws) ids.push(`triage:${k}:${id}`, `${k}:${id}`);
+  }
   if (bareIsWs) {
     ids.push(`triage:${bare}:${id}`, `${bare}:${id}`);
   }

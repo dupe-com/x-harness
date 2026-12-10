@@ -11,11 +11,13 @@ import {
   nudgeIdleTmuxPane,
   projectOf,
   coordinatorRouteKey,
+  OPS_PROJECT,
   requireWorkstreamKey,
   resolveWorkstreamKey,
   workstreamFamily,
   workstreamBare,
   workstreamEmoji,
+  workstreamProject,
   worktreeRootOf,
 } from "./workstream.mjs";
 
@@ -325,10 +327,15 @@ export function createInboxSession(db, opts = {}) {
   if (isDelegatedChild && (myRole === "coordinator" || myRole === "orchestrator")) {
     myRole = "builder";
   }
+  const isCoordinatorRole = (role) => role === "coordinator" || role === "orchestrator";
+  // A builder whose project key reports to an `_ops/<ws>` coordinator joins `_ops/<ws>`, so its
+  // board items, PRs and triage rows land where that coordinator reads. Coordinators keep theirs.
+  const attachWs = (key, role = myRole) =>
+    key && !isCoordinatorRole(role) ? coordinatorRouteKey(db, key) : key;
   const inferredWs = () => {
     const key = inferWorkstreamKey(cwd, gitCtx.gitCommonDir);
     try {
-      return key ? resolveWorkstreamKey(db, key, { project }) : null;
+      return key ? attachWs(resolveWorkstreamKey(db, key, { project })) : null;
     } catch {
       return null; // a bare folder name two projects share: register none rather than a third board
     }
@@ -337,7 +344,18 @@ export function createInboxSession(db, opts = {}) {
   // name must not kill the server, nor create a third bare row: use the folder's key, else none.
   const startupWs = (input) => {
     try {
-      return resolveWorkstreamKey(db, input, { project });
+      const key = resolveWorkstreamKey(db, input, { project });
+      // A coordinator started in a project lane with a bare name must not take over the
+      // `_ops/<ws>` board that bare name now means: it keeps its folder's key.
+      if (
+        isCoordinatorRole(myRole) &&
+        workstreamProject(key) === OPS_PROJECT &&
+        project !== OPS_PROJECT &&
+        !String(input).includes("/")
+      ) {
+        return inferredWs();
+      }
+      return attachWs(key);
     } catch (err) {
       const fallback = inferredWs();
       try {
@@ -443,7 +461,7 @@ export function createInboxSession(db, opts = {}) {
     let nextWorkstream =
       meta.workstream !== undefined
         ? meta.workstream
-          ? resolveWorkstreamKey(db, meta.workstream, { project })
+          ? attachWs(resolveWorkstreamKey(db, meta.workstream, { project }), nextRole)
           : null
         : keptWorkstream();
     const nextPrUrl = meta.prUrl !== undefined ? (meta.prUrl ? String(meta.prUrl).trim() : null) : myPrUrl;
@@ -915,7 +933,8 @@ export function createInboxSession(db, opts = {}) {
     if (requestedWs && !sameWs) {
       // e.g. `dupe-com/frag` on an unmigrated database, where the session joined bare `frag`.
       try {
-        sameWs = resolveWorkstreamKey(db, requestedWs, { project }) === registeredWs;
+        const requestedKey = resolveWorkstreamKey(db, requestedWs, { project });
+        sameWs = requestedKey === registeredWs || coordinatorRouteKey(db, requestedKey) === registeredWs;
       } catch {
         sameWs = false;
       }

@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { findCoordinatorForWorkstream } from "./coord.mjs";
 import { isPidAlive } from "./core.mjs";
-import { resolveWorkstreamKey } from "./workstream.mjs";
+import { coordinatorRouteKey, resolveWorkstreamKey, workstreamFamily } from "./workstream.mjs";
 
 const FAIL_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "CANCELLED", "ERROR"]);
 
@@ -145,10 +145,14 @@ export function pollTrackedPrs(
       online: true,
     });
   } else {
+    // An `_ops/<ws>` coordinator's builders may still be registered under `<project>/<ws>`.
+    const family = workstream ? workstreamFamily(db, workstream) : [];
     const rows = workstream
       ? db.all(
-          "SELECT name, pid, workstream, pr_url FROM agents WHERE pr_url IS NOT NULL AND workstream = ? ORDER BY last_seen_at DESC",
-          workstream
+          `SELECT name, pid, workstream, pr_url FROM agents
+           WHERE pr_url IS NOT NULL AND workstream IN (${family.map(() => "?").join(", ")})
+           ORDER BY last_seen_at DESC`,
+          ...family
         )
       : db.all(
           "SELECT name, pid, workstream, pr_url FROM agents WHERE pr_url IS NOT NULL ORDER BY last_seen_at DESC"
@@ -259,7 +263,7 @@ export function pollTrackedPrs(
             db.run(
               `INSERT INTO board_events (workstream, actor, kind, body, created_at)
                VALUES (?, 'pr-watch', 'routed', ?, ?)`,
-              t.workstream,
+              coordinatorRouteKey(db, t.workstream),
               `${next.url || t.pr_url}: ${events.map((e) => e.summary).join("; ")}`,
               now
             );
