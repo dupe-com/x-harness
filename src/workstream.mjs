@@ -596,6 +596,41 @@ export function qualifiedKeysFor(db, bare) {
     .sort();
 }
 
+/** The project folder for coordinators that live outside any repo (`~/Work/_ops/<ws>-coord`). */
+export const OPS_PROJECT = "_ops";
+
+function hasCoordinatorRow(db, key) {
+  return Boolean(db.get("SELECT 1 AS ok FROM agents WHERE role = 'coordinator' AND workstream = ? LIMIT 1", key));
+}
+
+/**
+ * Which coordinator a workstream key reports to. A coordinator in `~/Work/_ops` registers as
+ * `_ops/agy`, while its builders in project folders register as `dupe-com/agy`. A key whose own
+ * workstream has no coordinator session goes to `_ops/<ws>` when a coordinator is registered
+ * there. The signal is the coordinator's own agents row (names are unique, so moving the
+ * coordinator moves its row), not whether its process is alive, so a restart changes nothing.
+ * Every other key is returned as is.
+ */
+export function coordinatorRouteKey(db, key) {
+  if (!key || workstreamProject(key) === OPS_PROJECT) return key;
+  if (hasCoordinatorRow(db, key)) return key;
+  const ops = `${OPS_PROJECT}/${workstreamBare(key)}`;
+  return hasCoordinatorRow(db, ops) ? ops : key;
+}
+
+/**
+ * The keys a coordinator for `key` sees sessions under: the key itself and, for an `_ops/<ws>`
+ * key, every `<project>/<ws>` that reports to it (see coordinatorRouteKey).
+ */
+export function workstreamFamily(db, key) {
+  if (!key) return [];
+  if (workstreamProject(key) !== OPS_PROJECT || !hasCoordinatorRow(db, key)) return [key];
+  const siblings = qualifiedKeysFor(db, workstreamBare(key)).filter(
+    (k) => k !== key && coordinatorRouteKey(db, k) === key
+  );
+  return [key, ...siblings];
+}
+
 /** Like resolveWorkstreamKey, but a non-empty input that cleans to nothing (`alpha/`) is an error. */
 export function requireWorkstreamKey(db, input, opts = {}) {
   const key = resolveWorkstreamKey(db, input, opts);
@@ -609,7 +644,8 @@ export function requireWorkstreamKey(db, input, opts = {}) {
  *  2. Unmigrated database: `dupe-com/frag` joins the legacy bare `frag` row when that row's
  *     repo_root is in project dupe-com.
  *  3. A bare name resolves to the one qualified key that ends with `/<name>`.
- *  4. Two or more such keys (two projects) is an error naming them.
+ *  4. Two or more such keys (two projects) is an error naming them, unless one is `_ops/<name>`
+ *     with a coordinator and the others report to it (coordinatorRouteKey): then `_ops/<name>`.
  *  5. Otherwise the name is qualified with the caller's project, or stays bare if unknown.
  */
 export function resolveWorkstreamKey(db, input, { project = null, projectFor = projectForRoot } = {}) {
@@ -624,6 +660,16 @@ export function resolveWorkstreamKey(db, input, { project = null, projectFor = p
     return clean;
   }
   if (qualified.length === 1) return qualified[0];
+  // An `_ops` coordinator claims the bare name when every other key with it reports to it.
+  const ops = `${OPS_PROJECT}/${bare}`;
+  if (
+    qualified.length > 1 &&
+    qualified.includes(ops) &&
+    hasCoordinatorRow(db, ops) &&
+    qualified.every((k) => k === ops || coordinatorRouteKey(db, k) === ops)
+  ) {
+    return ops;
+  }
   if (qualified.length > 1) {
     throw new Error(
       `Workstream "${clean}" is ambiguous: ${qualified.join(", ")}. Use the full <project>/<ws> name.`

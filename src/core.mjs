@@ -10,8 +10,10 @@ import {
   inferWorkstreamKey,
   nudgeIdleTmuxPane,
   projectOf,
+  coordinatorRouteKey,
   requireWorkstreamKey,
   resolveWorkstreamKey,
+  workstreamFamily,
   workstreamBare,
   workstreamEmoji,
   worktreeRootOf,
@@ -944,6 +946,8 @@ export function createInboxSession(db, opts = {}) {
         now,
         sessionId
       );
+      // A builder whose coordinator lives in ~/Work/_ops reports to that coordinator's board.
+      if (ws) ws = coordinatorRouteKey(db, ws);
       if (ws) {
         const line = [state, cleanPr, cleanNote].filter(Boolean).join(" — ");
         db.run(
@@ -1039,7 +1043,8 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function listAgents(includeOffline = false, { workstream, includeWaiting = false } = {}) {
-    const wsFilter = workstream ? requireWorkstreamKey(db, workstream, { project }) : null;
+    const wsKey = workstream ? requireWorkstreamKey(db, workstream, { project }) : null;
+    const wsFilter = wsKey ? new Set(workstreamFamily(db, wsKey)) : null;
     const rows = db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
     const now = Date.now();
     return rows
@@ -1073,7 +1078,7 @@ export function createInboxSession(db, opts = {}) {
         }
         return item;
       })
-      .filter((a) => (includeOffline || a.online) && (!wsFilter || a.workstream === wsFilter));
+      .filter((a) => (includeOffline || a.online) && (!wsFilter || wsFilter.has(a.workstream)));
   }
 
   function whoami() {

@@ -13,11 +13,12 @@ import { dirname } from "node:path";
 import { isPidAlive, resolveRequestMessages } from "./core.mjs";
 import {
   computeWaitingStatus,
-  qualifiedKeysFor,
+  coordinatorRouteKey,
   resolveWorkstreamKey,
   workstreamBare,
   workstreamEmoji,
   workstreamExists,
+  workstreamFamily,
 } from "./workstream.mjs";
 
 export const VALID_SECTIONS = ["waiting", "broken", "in_flight", "queued", "done"];
@@ -40,11 +41,17 @@ function cleanSingleLine(text, maxLen = MAX_ITEM_TEXT) {
 }
 
 // Alert request ids tied to a board item. Builders may use the bare name (`frag:id`) or the
-// key (`dupe-com/frag:id`). The bare form is cleared only while one project owns that name.
+// key (`dupe-com/frag:id`). The bare form is cleared only while the bare name resolves to `ws`.
 function requestIdsFor(db, ws, id) {
   const ids = [`triage:${ws}:${id}`, `${ws}:${id}`];
   const bare = workstreamBare(ws);
-  if (bare !== ws && qualifiedKeysFor(db, bare).length === 1 && !workstreamExists(db, bare)) {
+  let bareIsWs = false;
+  try {
+    bareIsWs = bare !== ws && !workstreamExists(db, bare) && resolveWorkstreamKey(db, bare) === ws;
+  } catch {
+    bareIsWs = false; // two projects share the name
+  }
+  if (bareIsWs) {
     ids.push(`triage:${bare}:${id}`, `${bare}:${id}`);
   }
   return ids;
@@ -99,7 +106,9 @@ export function ensureWorkstream(db, workstream, opts = {}) {
 }
 
 export function findCoordinatorForWorkstream(db, workstream) {
-  const ws = cleanWorkstream(db, workstream);
+  const named = cleanWorkstream(db, workstream);
+  // `dupe-com/agy` builders whose coordinator moved to ~/Work/_ops report to `_ops/agy`.
+  const ws = coordinatorRouteKey(db, named);
   const wsRow = db.get("SELECT owner_agent FROM workstreams WHERE name = ?", ws);
 
   // Prefer live coordinator agent row matching this workstream
@@ -546,8 +555,13 @@ export function listWorkstreamSessions(
   { workstream, viewerName, includeOffline = false, now = Date.now() } = {}
 ) {
   const ws = workstream ? cleanWorkstream(db, workstream) : null;
+  // An `_ops/<ws>` coordinator also sees the `<project>/<ws>` builders that report to it.
+  const family = ws ? workstreamFamily(db, ws) : [];
   const rows = ws
-    ? db.all("SELECT * FROM agents WHERE workstream = ? ORDER BY last_seen_at DESC", ws)
+    ? db.all(
+        `SELECT * FROM agents WHERE workstream IN (${family.map(() => "?").join(", ")}) ORDER BY last_seen_at DESC`,
+        ...family
+      )
     : db.all("SELECT * FROM agents ORDER BY last_seen_at DESC");
 
   const coord = ws ? findCoordinatorForWorkstream(db, ws) : null;
