@@ -603,11 +603,10 @@ function hasCoordinatorRow(db, key) {
   if (db.get("SELECT 1 AS ok FROM agents WHERE role = 'coordinator' AND workstream = ? LIMIT 1", key)) return true;
   if (workstreamProject(key) !== OPS_PROJECT) return false;
   // Sessions offline for a day are pruned. An `_ops` board keeps its claim through its recorded
-  // owner, unless that handle has since registered under another workstream (moved back).
+  // owner while that handle has no session row at all; a coordinator that registers on another
+  // board gives up its `_ops` boards (core.mjs upsertWorkstreamOwner).
   const owner = db.get("SELECT owner_agent FROM workstreams WHERE name = ?", key)?.owner_agent;
-  if (!owner) return false;
-  const row = db.get("SELECT workstream FROM agents WHERE name = ?", owner);
-  return !row || row.workstream === key;
+  return Boolean(owner) && !db.get("SELECT 1 AS ok FROM agents WHERE name = ?", owner);
 }
 
 /**

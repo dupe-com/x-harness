@@ -112,6 +112,7 @@ import {
   projectOf,
   nudgeIdleTmuxPane,
   requireWorkstreamKey,
+  coordinatorRouteKey,
   resolveWorkstreamKey,
   STATUS_BUCKET_ORDER,
   whereIs,
@@ -3694,6 +3695,10 @@ try {
       assert.equal((await b2d("inbox_report", { state: "working", workstream: "dupe-com/agy" })).state, "working");
       // It cannot turn into the _ops coordinator by changing only its role.
       await assert.rejects(b2d("inbox_register", { name: "claude-agy-b2", role: "coordinator" }), /pass workstream: "_ops\/agy" explicitly/);
+      // Becoming an orchestrator is not a board takeover, so it is allowed.
+      await b2d("inbox_register", { name: "claude-agy-b2", role: "orchestrator" });
+      assert.equal(opsDb.get("SELECT role FROM agents WHERE name = 'claude-agy-b2'").role, "orchestrator");
+      await b2d("inbox_register", { name: "claude-agy-b2", role: "builder" });
       assert.equal(opsDb.get("SELECT role FROM agents WHERE name = 'claude-agy-b2'").role, "builder");
       assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, "claude-agy-coord");
       // A coordinator started in a project lane with the bare name keeps its folder's key, not _ops.
@@ -3749,6 +3754,19 @@ try {
         DEAD_PID
       );
       assert.throws(() => resolveWorkstreamKey(opsDb, "agy"), /ambiguous: _ops\/agy, dupe-com\/agy/);
+      // A former owner now running as a builder on the _ops key does not count as its coordinator.
+      opsDb.run("UPDATE agents SET role = 'builder', workstream = '_ops/agy' WHERE name = 'claude-agy-coord'");
+      assert.equal(coordinatorRouteKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-coord'");
+      // An _ops coordinator that moves to a project gives up the _ops board, so a later prune does not revive it.
+      const mover = createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-coord", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "coordinator",
+      });
+      assert.equal(mover.whoami().workstream, "dupe-com/agy");
+      assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, null);
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-coord'");
+      assert.equal(coordinatorRouteKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
       // `_ops/x` with a coordinator claims `x` from two projects ...
       updateWorkstreamStatus(opsDb, { workstream: "alpha/x", upsert: [{ id: "a", section: "queued", text: "A" }] });
       updateWorkstreamStatus(opsDb, { workstream: "beta/x", upsert: [{ id: "b", section: "queued", text: "B" }] });

@@ -417,6 +417,15 @@ export function createInboxSession(db, opts = {}) {
   function upsertWorkstreamOwner(wsName, ownerName) {
     if (!wsName) return;
     const now = Date.now();
+    // Owning `_ops/<ws>` claims project builders even after this session row is pruned, so a
+    // coordinator that registers elsewhere stops owning its other `_ops` boards.
+    db.run(
+      "UPDATE workstreams SET owner_agent = NULL, updated_at = ? WHERE owner_agent = ? AND name LIKE ? AND name != ?",
+      now,
+      ownerName,
+      `${OPS_PROJECT}/%`,
+      wsName
+    );
     const existing = db.get("SELECT * FROM workstreams WHERE name = ?", wsName);
     if (existing) {
       db.run("UPDATE workstreams SET owner_agent = ?, updated_at = ? WHERE name = ?", ownerName, now, wsName);
@@ -462,8 +471,8 @@ export function createInboxSession(db, opts = {}) {
       nextWorkstream = keptWorkstream();
       // A builder that joined `_ops/<ws>` from a project lane cannot turn into its coordinator implicitly.
       if (
-        isCoordinatorRole(nextRole) &&
-        !isCoordinatorRole(myRole) &&
+        nextRole === "coordinator" &&
+        myRole !== "coordinator" &&
         workstreamProject(nextWorkstream) === OPS_PROJECT &&
         project &&
         project !== OPS_PROJECT
