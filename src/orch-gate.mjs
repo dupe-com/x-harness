@@ -15,7 +15,7 @@ import {
   ownerLabel,
 } from "./coord.mjs";
 import { resolveTimezone } from "./triage.mjs";
-import { coordinatorRouteKey, resolveWorkstreamKey } from "./workstream.mjs";
+import { coordinatorRouteKey, resolveWorkstreamKey, workstreamFamily } from "./workstream.mjs";
 
 export const PUSH_AFTER_MS = 30 * 60_000;
 export const STUCK_AFTER_MS = 60 * 60_000;
@@ -265,7 +265,10 @@ export function runOrchCheck(
       // 4. Dead-coordinator restart: live at last check (within staleAfterMs), gone now, open work > 0, <= 1/day
       // A project key that reports to an `_ops/<ws>` coordinator is restarted once, under `_ops/<ws>`.
       const restartKey = `restart:${ws}:${today}`;
-      const open = openWorkCount(status);
+      const open = workstreamFamily(db, ws).reduce(
+        (n, k) => n + (k === ws ? openWorkCount(status) : openWorkCount(getWorkstreamStatus(db, k))),
+        0
+      );
       if (
         coordinatorRouteKey(db, ws) === ws &&
         ((wasLive && fresh) || retryKeys.has(restartKey)) &&

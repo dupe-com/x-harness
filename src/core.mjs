@@ -332,6 +332,14 @@ export function createInboxSession(db, opts = {}) {
   // board items, PRs and triage rows land where that coordinator reads. Coordinators keep theirs.
   const attachWs = (key, role = myRole) =>
     key && !isCoordinatorRole(role) ? coordinatorRouteKey(db, key) : key;
+  // A coordinator in a project lane naming a bare workstream must not take over the `_ops/<ws>`
+  // board that bare name now means. Sessions whose project is unknown are not judged.
+  const claimsOpsFromProject = (role, input, key) =>
+    isCoordinatorRole(role) &&
+    workstreamProject(key) === OPS_PROJECT &&
+    Boolean(project) &&
+    project !== OPS_PROJECT &&
+    !String(input).includes("/");
   const inferredWs = () => {
     const key = inferWorkstreamKey(cwd, gitCtx.gitCommonDir);
     try {
@@ -345,16 +353,7 @@ export function createInboxSession(db, opts = {}) {
   const startupWs = (input) => {
     try {
       const key = resolveWorkstreamKey(db, input, { project });
-      // A coordinator started in a project lane with a bare name must not take over the
-      // `_ops/<ws>` board that bare name now means: it keeps its folder's key.
-      if (
-        isCoordinatorRole(myRole) &&
-        workstreamProject(key) === OPS_PROJECT &&
-        project !== OPS_PROJECT &&
-        !String(input).includes("/")
-      ) {
-        return inferredWs();
-      }
+      if (claimsOpsFromProject(myRole, input, key)) return inferredWs(); // keep the folder's key
       return attachWs(key);
     } catch (err) {
       const fallback = inferredWs();
@@ -458,12 +457,18 @@ export function createInboxSession(db, opts = {}) {
     if (process.env.X_HARNESS_DELEGATE_TASK_ID && (nextRole === "coordinator" || nextRole === "orchestrator")) {
       nextRole = "builder";
     }
-    let nextWorkstream =
-      meta.workstream !== undefined
-        ? meta.workstream
-          ? attachWs(resolveWorkstreamKey(db, meta.workstream, { project }), nextRole)
-          : null
-        : keptWorkstream();
+    let nextWorkstream;
+    if (meta.workstream === undefined) {
+      nextWorkstream = keptWorkstream();
+    } else {
+      const key = meta.workstream ? resolveWorkstreamKey(db, meta.workstream, { project }) : null;
+      if (key && claimsOpsFromProject(nextRole, meta.workstream, key)) {
+        throw new Error(
+          `"${meta.workstream}" is the ${key} coordinator's workstream. A coordinator in project ${project} must use the full <project>/<ws> name.`
+        );
+      }
+      nextWorkstream = key ? attachWs(key, nextRole) : null;
+    }
     const nextPrUrl = meta.prUrl !== undefined ? (meta.prUrl ? String(meta.prUrl).trim() : null) : myPrUrl;
     const nextState =
       meta.state !== undefined && VALID_STATES.has(meta.state) ? meta.state : myState;

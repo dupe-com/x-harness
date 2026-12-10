@@ -3706,12 +3706,21 @@ try {
       assert.equal(pollTrackedPrs(opsDb, { workstream: "agy", fetcher: () => snap("OPEN") }).checked, 1);
       pollTrackedPrs(opsDb, { workstream: "agy", fetcher: () => snap("MERGED") });
       assert.ok(opsDb.get("SELECT 1 AS ok FROM board_events WHERE workstream = '_ops/agy' AND actor = 'pr-watch'"));
-      // Answering the routed report's item clears the alert the builder raised under its project key.
+      // ... and inbox_register cannot do it either: the bare name is the _ops coordinator's.
+      const laneD = createToolDispatcher(opsDb, createInboxSession(opsDb, {
+        harness: "claude", name: "claude-agy-lane-b", cwd: keyDir, branch: null, pid: process.pid,
+        project: "dupe-com", workstream: "dupe-com/agy", role: "builder",
+      }));
+      await assert.rejects(laneD("inbox_register", { name: "claude-agy-lane-b", role: "coordinator", workstream: "agy" }), /full <project>\/<ws> name/);
+      assert.equal(opsDb.get("SELECT owner_agent FROM workstreams WHERE name = '_ops/agy'").owner_agent, "claude-agy-coord");
+      opsDb.run("DELETE FROM agents WHERE name = 'claude-agy-lane-b'");
+      // Answering an _ops item does not clear an alert raised under the project key: it may be a different question.
       opsDb.run("UPDATE agents SET pid = ? WHERE name = 'claude-agy-b2'", DEAD_PID);
       await b1.sendMessage({ to: "claude-agy-coord", body: "db?", requestId: "dupe-com/agy:q1", deliverMode: "passive" });
       submitHumanAnswer(opsDb, { workstream: "agy", itemId: "q1", answer: "yes", notifyCoordinator: false });
-      assert.ok(opsDb.get("SELECT resolved_at FROM messages WHERE request_id = 'dupe-com/agy:q1'").resolved_at);
-      // When it exits with open work on both boards, the Orchestrator offers one restart, for _ops/agy.
+      assert.equal(opsDb.get("SELECT resolved_at FROM messages WHERE request_id = 'dupe-com/agy:q1'").resolved_at, null);
+      // When it exits with open work only on the project board, the Orchestrator offers one restart, for _ops/agy.
+      opsDb.run("DELETE FROM workstream_items WHERE workstream = '_ops/agy'");
       updateWorkstreamStatus(opsDb, { workstream: "dupe-com/agy", upsert: [{ id: "old", section: "queued", text: "Old" }] });
       const tOps = Date.now();
       runOrchCheck(opsDb, { now: tOps });
