@@ -291,7 +291,7 @@ export function createInboxSession(db, opts = {}) {
     opts.harness || process.env.X_HARNESS_HARNESS || process.env.AGENT_INBOX_HARNESS || "unknown";
   const cwd = opts.cwd || process.cwd();
   const pid = opts.pid ?? process.pid;
-  let sessionId = opts.sessionId || randomBytes(6).toString("hex");
+  const sessionId = opts.sessionId || randomBytes(6).toString("hex");
   const gitCtx = opts.branch !== undefined ? { branch: opts.branch, gitCommonDir: null } : detectGitContext(cwd);
   const branch = gitCtx.branch;
   const worktreeRoot = opts.worktreeRoot ?? worktreeRootOf(cwd, gitCtx.gitCommonDir);
@@ -304,13 +304,11 @@ export function createInboxSession(db, opts = {}) {
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
   const isDelegatedChild = Boolean(process.env.X_HARNESS_DELEGATE_TASK_ID);
-  // A one-shot call never auto-registers with a numeric suffix, so it keeps the full length.
-  const nameLen = opts.oneShot ? MAX_HANDLE_LEN : MAX_HANDLE_LEN - 4;
   const envName =
     opts.name !== undefined
-      ? sanitizeSegment(opts.name, nameLen)
+      ? sanitizeSegment(opts.name, opts.oneShot ? MAX_HANDLE_LEN : MAX_HANDLE_LEN - 4)
       : !isDelegatedChild && process.env.X_HARNESS_NAME
-        ? sanitizeSegment(process.env.X_HARNESS_NAME, nameLen)
+        ? sanitizeSegment(process.env.X_HARNESS_NAME, MAX_HANDLE_LEN - 4)
         : "";
   if (opts.oneShot && opts.name !== undefined && (!envName || envName === "*")) {
     throw new Error("Invalid agent name. Use letters, digits, '.', '_', or '-' (not '*').");
@@ -333,20 +331,10 @@ export function createInboxSession(db, opts = {}) {
     myRole = "builder";
   }
   const isCoordinatorRole = (role) => role === "coordinator" || role === "orchestrator";
-  // A one-shot `x-harness call` runs one tool call. Unless given an explicit role, it never
-  // claims coordinator or orchestrator from the folder or the env. If its name already has a
-  // row (live or stale), it borrows that row: it acts as it, under its id, and never writes
-  // its pid or last_seen_at. registerSelf ends the borrow and goes back to its own identity.
+  // A one-shot `x-harness call` never claims coordinator or orchestrator from the folder or
+  // the env; only an explicit role (flag or tool argument) does.
   const explicitRole = Boolean(opts.role && VALID_ROLES.has(opts.role));
   if (opts.oneShot && !explicitRole && isCoordinatorRole(myRole)) myRole = "solo";
-  let borrowed =
-    opts.oneShot && !explicitRole ? db.get("SELECT * FROM agents WHERE name = ?", myName) ?? null : null;
-  const ownIdentity = { sessionId, role: myRole };
-  if (borrowed) {
-    sessionId = borrowed.id;
-    myRole = VALID_ROLES.has(borrowed.role) ? borrowed.role : "solo";
-    if (isDelegatedChild && isCoordinatorRole(myRole)) myRole = "builder";
-  }
   // A builder whose project key reports to an `_ops/<ws>` coordinator joins `_ops/<ws>`, so its
   // board items, PRs and triage rows land where that coordinator reads. Coordinators keep theirs.
   const attachWs = (key, role = myRole) =>
@@ -397,40 +385,35 @@ export function createInboxSession(db, opts = {}) {
       : envWs
         ? startupWs(envWs)
         : inferredWs();
-  ownIdentity.workstream = myWorkstream;
+  // A one-shot call whose name already has a row (live or stale) acts with that row's role and
+  // workstream. It keeps its own session id, so it never writes the row; registerSelf drops
+  // this overlay and goes back to the call's own role and workstream.
+  const own = { role: myRole, workstream: myWorkstream };
+  let borrowed =
+    opts.oneShot && !explicitRole
+      ? db.get("SELECT role, workstream FROM agents WHERE name = ?", myName) ?? null
+      : null;
+  if (borrowed) {
+    myRole = VALID_ROLES.has(borrowed.role) ? borrowed.role : "solo";
+    if (isDelegatedChild && isCoordinatorRole(myRole)) myRole = "builder";
+    myWorkstream = borrowed.workstream || null;
+  }
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
   let myPermissionMode = normalizePermissionMode(
     opts.permissionMode !== undefined ? opts.permissionMode : process.env.X_HARNESS_PERMISSION_MODE
   );
-  ownIdentity.permissionMode = myPermissionMode;
   // The mode the harness reported most recently (hook-written). Kept apart from
   // myPermissionMode, which is the recorded ceiling and is written back by registerSelf.
   let myLivePermissionMode = null;
-  if (borrowed) {
-    myWorkstream = borrowed.workstream || null;
-    myState = VALID_STATES.has(borrowed.state) ? borrowed.state : "idle";
-    myStateNote = borrowed.state_note ?? null;
-    myPrUrl = borrowed.pr_url ?? null;
-    mySummary = borrowed.summary ?? null;
-    // No narrower than the row: its recorded mode, else the "ask" default its owner runs under.
-    // syncPermissionFromDb applies its live mode, read fresh before each check.
-    myPermissionMode = lowerPermissionMode(
-      myPermissionMode,
-      safeNormalizePermissionMode(borrowed.permission_mode) ?? "ask"
-    );
-    myLivePermissionMode = safeNormalizePermissionMode(borrowed.live_permission_mode);
-    if (opts.oneShotPermissionMode !== undefined) {
-      const requested = normalizePermissionMode(opts.oneShotPermissionMode);
-      if (requested !== null) {
-        assertPermissionCeiling(
-          outgoingPermissionCeiling(myPermissionMode, myLivePermissionMode),
-          requested,
-          "x-harness call"
-        );
-        myPermissionMode = requested;
-      }
+  // One ceiling for the whole one-shot call: a requested mode is checked against the env's
+  // (or the "ask" default) up front, and nothing later widens it.
+  if (opts.oneShotPermissionMode !== undefined) {
+    const requested = normalizePermissionMode(opts.oneShotPermissionMode);
+    if (requested !== null) {
+      assertPermissionCeiling(myPermissionMode ?? "ask", requested, "x-harness call");
+      myPermissionMode = requested;
     }
   }
   const sessionStartedAt = Date.now();
@@ -441,6 +424,18 @@ export function createInboxSession(db, opts = {}) {
   // `strict` (used before wake/delegation ceiling checks) fails closed when the row cannot be read.
   function syncPermissionFromDb({ strict = false, ownRow } = {}) {
     try {
+      if (borrowed) {
+        // The borrowed row's modes only ever narrow this call; a missing row changes nothing.
+        const row = db.get("SELECT permission_mode, live_permission_mode FROM agents WHERE name = ?", myName);
+        if (row) {
+          myPermissionMode = lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(row.permission_mode));
+          myLivePermissionMode = lowerPermissionMode(
+            myLivePermissionMode,
+            safeNormalizePermissionMode(row.live_permission_mode)
+          );
+        }
+        return outgoingPermissionCeiling(myPermissionMode, myLivePermissionMode);
+      }
       const row =
         ownRow !== undefined
           ? ownRow
@@ -508,17 +503,9 @@ export function createInboxSession(db, opts = {}) {
       throw new Error("Invalid agent name. Use letters, digits, '.', '_', or '-' (not '*').");
     }
     if (borrowed) {
-      // Registering is this process's own act: drop the borrowed row's id, role and state.
       borrowed = null;
-      sessionId = ownIdentity.sessionId;
-      myRole = ownIdentity.role;
-      myWorkstream = ownIdentity.workstream;
-      myState = "idle";
-      myStateNote = null;
-      myPrUrl = null;
-      mySummary = null;
-      myPermissionMode = ownIdentity.permissionMode;
-      myLivePermissionMode = null;
+      myRole = own.role;
+      myWorkstream = own.workstream;
     }
     let nextRole =
       meta.role !== undefined ? (VALID_ROLES.has(meta.role) ? meta.role : myRole) : myRole;
@@ -679,7 +666,6 @@ export function createInboxSession(db, opts = {}) {
   }
 
   function touchSelf() {
-    if (borrowed) return;
     db.run("UPDATE agents SET last_seen_at = ? WHERE id = ?", Date.now(), sessionId);
   }
 
@@ -790,7 +776,10 @@ export function createInboxSession(db, opts = {}) {
     const deadline = Date.now() + cappedSec * 1000;
 
     try {
-      db.run("UPDATE agents SET watcher_pid = ? WHERE name = ?", process.pid, forName);
+      // A one-shot call acting as another session's row leaves that session's watcher alone.
+      if (!(borrowed && forName === myName)) {
+        db.run("UPDATE agents SET watcher_pid = ? WHERE name = ?", process.pid, forName);
+      }
     } catch {
       // Best-effort
     }
@@ -900,7 +889,8 @@ export function createInboxSession(db, opts = {}) {
           `Permission check failed: could not read this session's permission_mode (${err?.message || err}).`
         );
       }
-      const ownRow = pair.find((r) => r.id === sessionId) ?? null;
+      // While borrowing a row, syncPermissionFromDb reads that row by name instead.
+      const ownRow = borrowed ? undefined : pair.find((r) => r.id === sessionId) ?? null;
       const target = pair.find((r) => r.id === recipientRow.id) ?? recipientRow;
       const outgoing = syncPermissionFromDb({ strict: true, ownRow });
       if (outgoing) {
@@ -1008,10 +998,8 @@ export function createInboxSession(db, opts = {}) {
       throw new Error(`Invalid state "${state}". Expected one of: ${[...VALID_STATES].join(", ")}.`);
     }
     const cleanNote = note !== undefined && note !== null ? String(note).trim() : null;
-    const dbRow = db.get("SELECT workstream, pr_url FROM agents WHERE id = ?", sessionId);
-    // No PR link given: keep the row's, which another process (a one-shot call) may have set.
-    const cleanPr =
-      prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : dbRow ? dbRow.pr_url ?? null : myPrUrl;
+    const cleanPr = prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : myPrUrl;
+    const dbRow = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId);
     const registeredWs = dbRow ? dbRow.workstream || null : myWorkstream;
     const requestedWs =
       workstream !== undefined && workstream !== null && String(workstream).trim()
@@ -1046,15 +1034,14 @@ export function createInboxSession(db, opts = {}) {
       if (lockedRow && lockedRow.workstream && ws && workstreamBare(lockedRow.workstream) === workstreamBare(ws)) {
         ws = lockedRow.workstream;
       }
-      // A borrowed row keeps its owner's last_seen_at.
       db.run(
         `UPDATE agents
-         SET state = ?, state_note = ?, pr_url = ?, last_seen_at = COALESCE(?, last_seen_at)
+         SET state = ?, state_note = ?, pr_url = ?, last_seen_at = ?
          WHERE id = ?`,
         state,
         cleanNote,
         cleanPr,
-        borrowed ? null : now,
+        now,
         sessionId
       );
       // A builder whose coordinator lives in ~/Work/_ops reports to that coordinator's board.
@@ -1245,7 +1232,7 @@ export function createInboxSession(db, opts = {}) {
     get permissionMode() {
       return syncPermissionFromDb({ strict: true });
     },
-    // A one-shot session acting as the row already under its name, without re-registering.
+    // A one-shot session acting with the role of the row already under its name.
     get borrowsRow() {
       return Boolean(borrowed);
     },
