@@ -2921,8 +2921,7 @@ try {
   const checkCliMsg = await agy1.callTool("inbox_check");
   assert.equal(checkCliMsg.data.messages.some((m) => m.body === "Via CLI fallback"), true);
 
-  // 16h-2. A one-shot `x-harness call` never claims coordinator from the env or the folder,
-  // and never rewrites a row already under its name (live or stale).
+  // 16h-2. A one-shot `x-harness call` never claims coordinator from the env or the folder.
   {
     const runOneShot = (args, extraEnv = {}, cwd = undefined) =>
       new Promise((resolveCall, rejectCall) => {
@@ -3018,27 +3017,28 @@ try {
         assert.deepEqual(rowOf("oneshot-real-cwd"), liveBefore);
       }
 
-      // 4. A stale coordinator row is never taken over or demoted without a valid role.
+      // 4. A stale row named with --name is taken over, as on main; an own-shell call registers
+      // nothing; a role argument with --name is honored.
       createInboxSession(osDb, { name: "oneshot-stale", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
       setSeen("oneshot-stale", seenAt);
       const staleBefore = rowOf("oneshot-stale");
       assert.equal(staleBefore.role, "coordinator");
-      for (const [args, env] of [
-        [["inbox_whoami", "--name", "oneshot-stale"], {}],
-        [["inbox_report", JSON.stringify({ state: "done" }), "--name", "oneshot-stale"], {}],
-        [["inbox_whoami", "--permission-mode", "plan"], { X_HARNESS_NAME: "oneshot-stale" }],
-        [["inbox_whoami", "--name", "oneshot-stale", "--role", "Coordinator"], { X_HARNESS_ROLE: "coordinator" }],
-        [["inbox_register", JSON.stringify({ name: "oneshot-stale" })], {}],
-        [["inbox_register", JSON.stringify({ name: "oneshot-stale", role: "bogus" })], {}],
-      ]) {
-        const r = await runOneShot(args, env, coordDir);
-        assert.notEqual(r.code, 0, args.join(" "));
-        assert.match(r.err, /stale coordinator row.*pass --role/);
-        assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
-      }
       const ownShellStale = await runOneShot(["inbox_whoami"], { X_HARNESS_NAME: "oneshot-stale" }, coordDir);
       assert.equal(ownShellStale.code, 0, ownShellStale.err);
       assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
+      const takeOver = await runOneShot(["inbox_whoami", "--name", "oneshot-stale"], {}, coordDir);
+      assert.equal(takeOver.code, 0, takeOver.err);
+      assert.notEqual(rowOf("oneshot-stale").pid, DEAD_PID);
+      assert.equal(rowOf("oneshot-stale").role, "solo");
+      createInboxSession(osDb, { name: "oneshot-stale-2", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
+      const regNamed = await runOneShot(
+        ["inbox_register", JSON.stringify({ name: "oneshot-stale-2", role: "coordinator" }), "--name", "oneshot-stale-2"],
+        {},
+        coordDir
+      );
+      assert.equal(regNamed.code, 0, regNamed.err);
+      assert.notEqual(rowOf("oneshot-stale-2").pid, DEAD_PID);
+      assert.equal(rowOf("oneshot-stale-2").role, "coordinator");
 
       // 5. --permission-mode: checked against the env ceiling, else "ask"; clearing is refused;
       // the cap holds through a later inbox_register under a "full" env.
@@ -3072,23 +3072,7 @@ try {
       assert.equal(reported.state_note, "one-shot");
       assert.notEqual(reported.pid, DEAD_PID);
 
-      // 7. An explicit valid role takes over a stale coordinator row.
-      const regWithRole = await runOneShot(["inbox_register", JSON.stringify({ name: "oneshot-stale", role: "coordinator" })], {}, coordDir);
-      assert.equal(regWithRole.code, 0, regWithRole.err);
-      assert.notEqual(rowOf("oneshot-stale").pid, DEAD_PID);
-      assert.equal(rowOf("oneshot-stale").role, "coordinator");
-
-      // 7b. A delegated child cannot demote a stale coordinator row, even with --role coordinator.
-      createInboxSession(osDb, { name: "oneshot-stale-2", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
-      const stale2Before = rowOf("oneshot-stale-2");
-      const childDemote = await runOneShot(["inbox_whoami", "--name", "oneshot-stale-2", "--role", "coordinator"], {
-        X_HARNESS_DELEGATE_TASK_ID: "del-oneshot-child",
-      });
-      assert.notEqual(childDemote.code, 0);
-      assert.match(childDemote.err, /stale coordinator row/);
-      assert.deepEqual(rowOf("oneshot-stale-2"), stale2Before);
-
-      // 7c. A hand-run call from a coordinator folder keeps that folder's own project board, as
+      // 7. A hand-run call from a coordinator folder keeps that folder's own project board, as
       // on main, even when an `_ops/<ws>` coordinator exists.
       createInboxSession(osDb, { name: "oneshot-ops-coord", harness: "claude", project: "_ops", workstream: "_ops/oneshotrt", role: "coordinator" });
       process.env.X_HARNESS_ROLE = "coordinator";
@@ -3103,7 +3087,7 @@ try {
       await createToolDispatcher(osDb, handRun)("coord_board", { append: "hand-run note" });
       assert.equal(osDb.get("SELECT workstream FROM board_events WHERE body = 'hand-run note'").workstream, "oneshotproj/oneshotrt");
 
-      // 7d. On an `_ops/<ws>` board from a project folder, a coordinator env plus a valid role
+      // 7b. On an `_ops/<ws>` board from a project folder, a coordinator env plus a valid role
       // argument registers as coordinator, as on main; without one it still demotes to solo,
       // and a builder env still cannot turn into the coordinator.
       const repoDir = resolve(__dirname, "..");

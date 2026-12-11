@@ -550,24 +550,11 @@ export function createInboxSession(db, opts = {}) {
     db.transaction(() => {
       // Re-read under the write lock: a migration may have renamed this row since.
       if (meta.workstream === undefined) nextWorkstream = keptWorkstream();
-      const existing = db.get("SELECT id, pid, name, role FROM agents WHERE name = ?", clean);
+      const existing = db.get("SELECT id, pid, name FROM agents WHERE name = ?", clean);
       if (existing && existing.id !== sessionId) {
         if (isPidAlive(existing.pid)) {
           throw new Error(
             `Handle "${clean}" is already held by an active session (pid ${existing.pid}). Pick another name.`
-          );
-        }
-        // A one-shot call never takes over (or demotes) a stale coordinator or orchestrator row
-        // unless a valid role is given explicitly and the role actually written (after the
-        // delegated-child clamp) is still coordinator or orchestrator.
-        if (
-          opts.oneShot &&
-          isCoordinatorRole(existing.role) &&
-          ((!explicitRole && !(meta.role !== undefined && VALID_ROLES.has(meta.role))) ||
-            !isCoordinatorRole(nextRole))
-        ) {
-          throw new Error(
-            `Handle "${clean}" is a stale ${existing.role} row. A one-shot call won't take it over; pass --role (or a role argument) to do that.`
           );
         }
         db.run("DELETE FROM agents WHERE id = ?", existing.id);
