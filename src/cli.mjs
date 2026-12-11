@@ -2430,12 +2430,13 @@ export async function runCall(argv) {
       autoRegister: false,
       oneShot: true,
     });
-    // A row already under this name (live or stale) is used as it is: no new pid, no
+    // A name that already has a row (live or stale) is borrowed as it is: no new pid, no
     // last_seen bump, no takeover. Only an explicit --role registers over it.
-    if (role || ((handle || cliPermissionMode) && !session.actsAsExistingRow)) {
+    if (role || ((handle || cliPermissionMode) && !session.borrowsRow)) {
       session.registerSelf(session.name, undefined, {
         role,
         permissionMode: cliPermissionMode,
+        noTakeover: !role,
       });
     }
 
