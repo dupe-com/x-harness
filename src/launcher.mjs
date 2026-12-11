@@ -455,7 +455,7 @@ export function findTmuxPlacement(plan, runner = spawnSync) {
     const [id, ...title] = line.split("\t");
     if (!id) continue;
     if (!title.join("").trim() || title.join("").includes("@")) shells.set(id, (shells.get(id) || 0) + 1);
-    const m = clean(title.join("\t")).replace(/^feature\//, "").match(/^([\p{L}\p{N}]+)-coord(?![\p{L}\p{N}])/u);
+    const m = clean(title.join("\t")).replace(/^feature\//, "").match(/^([\p{L}\p{N}]+)-coord(?![\p{L}\p{N}-])/u);
     if (m && !coordOf.has(id)) coordOf.set(id, m[1]);
   }
   const tabs = [];

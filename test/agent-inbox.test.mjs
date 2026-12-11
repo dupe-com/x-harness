@@ -1447,6 +1447,8 @@ try {
     const misnamed = tmuxWindows([["@7", "2", "Opstest Coordinator"]], [["@7", "✳ feature/chat-coord"], ["@7", "me@host:~"]]);
     assert.deepEqual(findTmuxPlacement(builderPlan, misnamed)?.split, ["@7"]);
     assert.equal(findTmuxPlacement({ ...builderPlan, workstream: "opstest" }, misnamed), null);
+    // A builder named chat-coord-fix is not the coordinator.
+    assert.equal(findTmuxPlacement(builderPlan, tmuxWindows([["@8", "1", "chat-coord-fix"]], [["@8", "✳ feature/chat-coord-fix"]])), null);
     // A leftover shell doesn't use up a place, but only one extra pane fits.
     const chatTab = (n, panes) => tmuxWindows([["@7", String(n), "chat Coordinator"]], panes.map((t) => ["@7", t]));
     assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(3, ["chat-coord", "chat-a", "me@host:~"]))?.split, ["@7"]);
