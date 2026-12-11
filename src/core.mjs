@@ -332,7 +332,7 @@ export function createInboxSession(db, opts = {}) {
   }
   const isCoordinatorRole = (role) => role === "coordinator" || role === "orchestrator";
   // A one-shot `x-harness call` never claims coordinator or orchestrator from the folder or
-  // the env; only an explicit role (flag or tool argument) does.
+  // the env; only an explicit (valid) role does.
   const explicitRole = Boolean(opts.role && VALID_ROLES.has(opts.role));
   if (opts.oneShot && !explicitRole && isCoordinatorRole(myRole)) myRole = "solo";
   // A builder whose project key reports to an `_ops/<ws>` coordinator joins `_ops/<ws>`, so its
@@ -385,20 +385,6 @@ export function createInboxSession(db, opts = {}) {
       : envWs
         ? startupWs(envWs)
         : inferredWs();
-  // A one-shot call run from a session's own shell (its name from X_HARNESS_NAME or the
-  // default, not --name) acts with the role and workstream of the row already under that name.
-  // It keeps its own session id, so it never writes the row; registerSelf drops this overlay
-  // and goes back to the call's own role and workstream. An explicit --name never borrows.
-  // A delegated child never acts as another row (its parent's included): it registers as before.
-  const own = { role: myRole, workstream: myWorkstream };
-  let borrowed =
-    opts.oneShot && opts.name === undefined && !explicitRole && !isDelegatedChild
-      ? db.get("SELECT role, workstream FROM agents WHERE name = ?", myName) ?? null
-      : null;
-  if (borrowed) {
-    myRole = VALID_ROLES.has(borrowed.role) ? borrowed.role : "solo";
-    myWorkstream = borrowed.workstream || null;
-  }
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -408,9 +394,8 @@ export function createInboxSession(db, opts = {}) {
   // The mode the harness reported most recently (hook-written). Kept apart from
   // myPermissionMode, which is the recorded ceiling and is written back by registerSelf.
   let myLivePermissionMode = null;
-  // One ceiling for the whole one-shot call: a requested mode is checked against the env's
-  // (or the "ask" default) up front, and nothing later widens it. Like a session that keeps
-  // its own id, the call's ceiling never comes from another session's row.
+  // A one-shot call's --permission-mode is checked once against the env ceiling (or "ask"),
+  // and nothing later widens it. Clearing a ceiling is refused.
   if (opts.oneShotPermissionMode !== undefined) {
     const requested = normalizePermissionMode(opts.oneShotPermissionMode);
     if (requested === null && myPermissionMode !== null) {
@@ -497,11 +482,6 @@ export function createInboxSession(db, opts = {}) {
     if (!clean || clean === "*") {
       throw new Error("Invalid agent name. Use letters, digits, '.', '_', or '-' (not '*').");
     }
-    if (borrowed) {
-      borrowed = null;
-      myRole = own.role;
-      myWorkstream = own.workstream;
-    }
     let nextRole =
       meta.role !== undefined ? (VALID_ROLES.has(meta.role) ? meta.role : myRole) : myRole;
     if (process.env.X_HARNESS_DELEGATE_TASK_ID && (nextRole === "coordinator" || nextRole === "orchestrator")) {
@@ -565,17 +545,19 @@ export function createInboxSession(db, opts = {}) {
       if (meta.workstream === undefined) nextWorkstream = keptWorkstream();
       const existing = db.get("SELECT id, pid, name, role FROM agents WHERE name = ?", clean);
       if (existing && existing.id !== sessionId) {
-        if (meta.noTakeover && !process.env.X_HARNESS_DELEGATE_TASK_ID) {
-          throw new Error(`Handle "${clean}" was registered by another session meanwhile. Run the call again.`);
-        }
         if (isPidAlive(existing.pid)) {
           throw new Error(
             `Handle "${clean}" is already held by an active session (pid ${existing.pid}). Pick another name.`
           );
         }
         // A one-shot call never takes over (or demotes) a stale coordinator or orchestrator row
-        // unless a role is given explicitly.
-        if (opts.oneShot && !explicitRole && meta.role === undefined && isCoordinatorRole(existing.role)) {
+        // unless a valid role is given explicitly.
+        if (
+          opts.oneShot &&
+          !explicitRole &&
+          !(meta.role !== undefined && VALID_ROLES.has(meta.role)) &&
+          isCoordinatorRole(existing.role)
+        ) {
           throw new Error(
             `Handle "${clean}" is a stale ${existing.role} row. A one-shot call won't take it over; pass --role (or a role argument) to do that.`
           );
@@ -778,10 +760,7 @@ export function createInboxSession(db, opts = {}) {
     const deadline = Date.now() + cappedSec * 1000;
 
     try {
-      // A one-shot call acting as another session's row leaves that session's watcher alone.
-      if (!(borrowed && forName === myName)) {
-        db.run("UPDATE agents SET watcher_pid = ? WHERE name = ?", process.pid, forName);
-      }
+      db.run("UPDATE agents SET watcher_pid = ? WHERE name = ?", process.pid, forName);
     } catch {
       // Best-effort
     }
@@ -1232,10 +1211,6 @@ export function createInboxSession(db, opts = {}) {
     },
     get permissionMode() {
       return syncPermissionFromDb({ strict: true });
-    },
-    // A one-shot session acting with the role of the row already under its name.
-    get borrowsRow() {
-      return Boolean(borrowed);
     },
     whoami,
     registerSelf,

@@ -2974,12 +2974,18 @@ try {
       const noNameJson = JSON.parse(noName.out);
       assert.equal(noNameJson.role, "solo");
       assert.equal(rowOf(noNameJson.name), null);
-      // An explicit --role still wins.
+      // An explicit --role still wins; an invalid one does not count.
       const explicit = await runOneShot(["inbox_whoami", "--name", "oneshot-explicit", "--role", "coordinator"], {}, coordDir);
       assert.equal(explicit.code, 0, explicit.err);
       assert.equal(rowOf("oneshot-explicit").role, "coordinator");
+      const badRole = await runOneShot(["inbox_whoami", "--name", "oneshot-badrole", "--role", "Coordinator"], {
+        X_HARNESS_ROLE: "coordinator",
+      });
+      assert.equal(badRole.code, 0, badRole.err);
+      assert.equal(rowOf("oneshot-badrole").role, "solo");
 
-      // 2. The real coordinator session (MCP, no CLI flag) keeps its role, from env and from cwd.
+      // 2. The real coordinator session (MCP, no CLI flag) keeps its role, from env and from cwd,
+      // and keeps it when restarting over its own stale row.
       process.env.X_HARNESS_ROLE = "coordinator";
       const realEnv = createInboxSession(osDb, { name: "oneshot-real-env", harness: "claude", workstream: null });
       assert.equal(realEnv.role, "coordinator");
@@ -2987,60 +2993,55 @@ try {
       const realCwd = createInboxSession(osDb, { name: "oneshot-real-cwd", harness: "claude", cwd: coordDir, workstream: null });
       assert.equal(realCwd.role, "coordinator");
       assert.equal(rowOf("oneshot-real-cwd").role, "coordinator");
-
-      // 3. A coordinator restarting over its own stale row (dead pid) keeps the role.
       createInboxSession(osDb, { name: "oneshot-restart", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
-      assert.equal(rowOf("oneshot-restart").pid, DEAD_PID);
       const restarted = createInboxSession(osDb, { name: "oneshot-restart", harness: "claude", cwd: coordDir, workstream: null });
-      assert.equal(restarted.name, "oneshot-restart");
       assert.equal(restarted.role, "coordinator");
       assert.equal(rowOf("oneshot-restart").pid, process.pid);
 
-      // 4. A live session keeps its name. From its own shell (X_HARNESS_NAME) a call acts with
-      // its role and changes nothing; an explicit --name for it is refused, as before.
+      // 3. A live session's row is never rewritten: an own-shell call registers nothing, and an
+      // explicit --name is refused, as before.
       const setSeen = (name, at) => osDb.run("UPDATE agents SET last_seen_at = ? WHERE name = ?", at, name);
       const seenAt = Date.now() - 60_000;
       setSeen("oneshot-real-cwd", seenAt);
       const liveBefore = rowOf("oneshot-real-cwd");
-      const asLive = await runOneShot(["inbox_whoami"], { X_HARNESS_NAME: "oneshot-real-cwd" });
-      assert.equal(asLive.code, 0, asLive.err);
-      assert.equal(JSON.parse(asLive.out).role, "coordinator");
+      const ownShell = await runOneShot(["inbox_whoami"], { X_HARNESS_NAME: "oneshot-real-cwd", X_HARNESS_ROLE: "coordinator" }, coordDir);
+      assert.equal(ownShell.code, 0, ownShell.err);
+      assert.equal(JSON.parse(ownShell.out).role, "solo");
       assert.deepEqual(rowOf("oneshot-real-cwd"), liveBefore);
-      const namedLive = await runOneShot(["inbox_whoami", "--name", "oneshot-real-cwd"]);
-      assert.notEqual(namedLive.code, 0);
-      assert.match(namedLive.err, /already held by an active session/);
-      assert.deepEqual(rowOf("oneshot-real-cwd"), liveBefore);
+      for (const [args, env] of [
+        [["inbox_whoami", "--name", "oneshot-real-cwd"], {}],
+        [["inbox_whoami", "--permission-mode", "plan"], { X_HARNESS_NAME: "oneshot-real-cwd" }],
+      ]) {
+        const r = await runOneShot(args, env);
+        assert.notEqual(r.code, 0, args.join(" "));
+        assert.match(r.err, /already held by an active session/);
+        assert.deepEqual(rowOf("oneshot-real-cwd"), liveBefore);
+      }
 
-      // 5. --permission-mode with no --name (name from X_HARNESS_NAME) rewrites no row, live or stale.
-      const pmLive = await runOneShot(["inbox_whoami", "--permission-mode", "plan"], { X_HARNESS_NAME: "oneshot-real-cwd" });
-      assert.equal(pmLive.code, 0, pmLive.err);
-      assert.deepEqual(rowOf("oneshot-real-cwd"), liveBefore);
+      // 4. A stale coordinator row is never taken over or demoted without a valid role.
       createInboxSession(osDb, { name: "oneshot-stale", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
       setSeen("oneshot-stale", seenAt);
       const staleBefore = rowOf("oneshot-stale");
       assert.equal(staleBefore.role, "coordinator");
-      const pmStale = await runOneShot(["inbox_whoami", "--permission-mode", "plan"], { X_HARNESS_NAME: "oneshot-stale" });
-      assert.equal(pmStale.code, 0, pmStale.err);
-      assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
-
-      // 6. A stale coordinator row is never taken over or demoted without --role: from its own
-      // shell the call acts as it; an explicit --name is refused. pid and last_seen_at stay.
-      const asStale = await runOneShot(["inbox_whoami"], { X_HARNESS_NAME: "oneshot-stale" }, coordDir);
-      assert.equal(asStale.code, 0, asStale.err);
-      assert.equal(JSON.parse(asStale.out).role, "coordinator");
-      assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
-      for (const args of [
-        ["inbox_whoami", "--name", "oneshot-stale"],
-        ["inbox_report", JSON.stringify({ state: "done" }), "--name", "oneshot-stale"],
-        ["inbox_register", JSON.stringify({ name: "oneshot-stale" })],
+      for (const [args, env] of [
+        [["inbox_whoami", "--name", "oneshot-stale"], {}],
+        [["inbox_report", JSON.stringify({ state: "done" }), "--name", "oneshot-stale"], {}],
+        [["inbox_whoami", "--permission-mode", "plan"], { X_HARNESS_NAME: "oneshot-stale" }],
+        [["inbox_whoami", "--name", "oneshot-stale", "--role", "Coordinator"], { X_HARNESS_ROLE: "coordinator" }],
+        [["inbox_register", JSON.stringify({ name: "oneshot-stale" })], {}],
+        [["inbox_register", JSON.stringify({ name: "oneshot-stale", role: "bogus" })], {}],
       ]) {
-        const refused = await runOneShot(args, {}, coordDir);
-        assert.notEqual(refused.code, 0, args.join(" "));
-        assert.match(refused.err, /stale coordinator row.*pass --role/);
+        const r = await runOneShot(args, env, coordDir);
+        assert.notEqual(r.code, 0, args.join(" "));
+        assert.match(r.err, /stale coordinator row.*pass --role/);
         assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
       }
+      const ownShellStale = await runOneShot(["inbox_whoami"], { X_HARNESS_NAME: "oneshot-stale" }, coordDir);
+      assert.equal(ownShellStale.code, 0, ownShellStale.err);
+      assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
 
-      // 7. --permission-mode is checked against the env ceiling, else "ask", as before.
+      // 5. --permission-mode: checked against the env ceiling, else "ask"; clearing is refused;
+      // the cap holds through a later inbox_register under a "full" env.
       const pmEnv = await runOneShot(["inbox_whoami", "--name", "oneshot-pm-new", "--permission-mode", "full"], {
         X_HARNESS_PERMISSION_MODE: "plan",
       });
@@ -3049,14 +3050,20 @@ try {
       const pmDefault = await runOneShot(["inbox_whoami", "--name", "oneshot-pm-new", "--permission-mode", "full"]);
       assert.notEqual(pmDefault.code, 0);
       assert.match(pmDefault.err, /exceeds caller ceiling "ask"/);
-      const pmBorrowed = await runOneShot(["inbox_whoami", "--permission-mode", "full"], { X_HARNESS_NAME: "oneshot-stale" });
-      assert.notEqual(pmBorrowed.code, 0);
-      assert.match(pmBorrowed.err, /exceeds caller ceiling "ask"/);
-      assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
+      const clearPm = await runOneShot(["inbox_whoami", "--name", "oneshot-pm-new", "--permission-mode", "none"], {
+        X_HARNESS_PERMISSION_MODE: "plan",
+      });
+      assert.notEqual(clearPm.code, 0);
+      assert.match(clearPm.err, /cannot clear permission_mode ceiling "plan"/);
+      const keepCap = await runOneShot(
+        ["inbox_register", JSON.stringify({ name: "oneshot-pm-keep" }), "--permission-mode", "plan"],
+        { X_HARNESS_PERMISSION_MODE: "full" }
+      );
+      assert.equal(keepCap.code, 0, keepCap.err);
+      assert.equal(rowOf("oneshot-pm-keep").permission_mode, "plan");
 
-      // 8. The documented shell fallback still works: a builder whose MCP died reports with
-      // --name, takes over its own stale row, and the report lands. From its own shell
-      // (X_HARNESS_NAME) a report leaves the row alone, as on main's no-flag path.
+      // 6. The documented shell fallback still works: a builder whose MCP died reports with
+      // --name, takes over its own stale row, and the report lands.
       createInboxSession(osDb, { name: "oneshot-builder", harness: "claude", role: "builder", workstream: null, pid: DEAD_PID });
       const report = await runOneShot(["inbox_report", JSON.stringify({ state: "done", note: "one-shot" }), "--name", "oneshot-builder"]);
       assert.equal(report.code, 0, report.err);
@@ -3064,97 +3071,19 @@ try {
       assert.equal(reported.state, "done");
       assert.equal(reported.state_note, "one-shot");
       assert.notEqual(reported.pid, DEAD_PID);
-      assert.notEqual(reported.role, "coordinator");
-      const shellReport = await runOneShot(["inbox_report", JSON.stringify({ state: "stuck" })], { X_HARNESS_NAME: "oneshot-stale" });
-      assert.equal(shellReport.code, 0, shellReport.err);
-      assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
 
-      // 9. A stale non-coordinator row is taken over by inbox_register; a stale coordinator row
-      // only with an explicit role (--role or a role argument).
-      createInboxSession(osDb, { name: "oneshot-stale-reg", harness: "claude", role: "builder", workstream: null, pid: DEAD_PID });
-      const reg = await runOneShot(["inbox_register", JSON.stringify({ name: "oneshot-stale-reg" })], {}, coordDir);
-      assert.equal(reg.code, 0, reg.err);
-      assert.notEqual(rowOf("oneshot-stale-reg").pid, DEAD_PID);
-      assert.equal(rowOf("oneshot-stale-reg").role, "solo");
+      // 7. An explicit valid role takes over a stale coordinator row.
       const regWithRole = await runOneShot(["inbox_register", JSON.stringify({ name: "oneshot-stale", role: "coordinator" })], {}, coordDir);
       assert.equal(regWithRole.code, 0, regWithRole.err);
       assert.notEqual(rowOf("oneshot-stale").pid, DEAD_PID);
       assert.equal(rowOf("oneshot-stale").role, "coordinator");
-      createInboxSession(osDb, { name: "oneshot-stale-role", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
-      const byRole = await runOneShot(["inbox_whoami", "--name", "oneshot-stale-role", "--role", "builder"]);
-      assert.equal(byRole.code, 0, byRole.err);
-      assert.notEqual(rowOf("oneshot-stale-role").pid, DEAD_PID);
-      assert.equal(rowOf("oneshot-stale-role").role, "builder");
 
-      // 10. Registering a new name while acting as a coordinator's row goes back to the call's
-      // own identity: no coordinator role, no workstream ownership carried over.
-      const ownerWs = "oneshot-own-ws";
-      const wsOwner = createInboxSession(osDb, { name: "oneshot-ws-owner", harness: "claude", role: "coordinator", workstream: ownerWs });
-      assert.equal(wsOwner.role, "coordinator");
-      const fork = await runOneShot(["inbox_register", JSON.stringify({ name: "oneshot-forked" })], {
-        X_HARNESS_NAME: "oneshot-ws-owner",
-      });
-      assert.equal(fork.code, 0, fork.err);
-      assert.equal(rowOf("oneshot-forked").role, "solo");
-      assert.equal(rowOf("oneshot-ws-owner").pid, process.pid);
-      const ownedWs = osDb.all("SELECT name, owner_agent FROM workstreams WHERE name LIKE ?", `%${ownerWs}`);
-      assert.equal(ownedWs.length, 1);
-      assert.equal(ownedWs[0].owner_agent, "oneshot-ws-owner");
-
-      // 11. A --permission-mode cap holds through a later inbox_register, even under a "full" env.
-      const keepCap = await runOneShot(
-        ["inbox_register", JSON.stringify({ name: "oneshot-pm-keep" }), "--permission-mode", "plan"],
-        { X_HARNESS_NAME: "oneshot-ws-owner", X_HARNESS_PERMISSION_MODE: "full" }
-      );
-      assert.equal(keepCap.code, 0, keepCap.err);
-      assert.equal(rowOf("oneshot-pm-keep").permission_mode, "plan");
-
-      // 12. In process: the call's ceiling is its own (env), never the row's, and it never
-      // touches the row's last_seen_at or watcher.
-      osDb.run("UPDATE agents SET permission_mode = 'auto', live_permission_mode = 'plan', watcher_pid = ? WHERE name = 'oneshot-ws-owner'", DEAD_PID);
-      setSeen("oneshot-ws-owner", seenAt);
-      const prevPm = process.env.X_HARNESS_PERMISSION_MODE;
-      process.env.X_HARNESS_PERMISSION_MODE = "plan";
-      process.env.X_HARNESS_NAME = "oneshot-ws-owner";
-      let borrower;
-      let unflagged;
-      try {
-        borrower = createInboxSession(osDb, { oneShot: true, autoRegister: false });
-        delete process.env.X_HARNESS_PERMISSION_MODE;
-        unflagged = createInboxSession(osDb, { oneShot: true, autoRegister: false });
-      } finally {
-        if (prevPm === undefined) delete process.env.X_HARNESS_PERMISSION_MODE;
-        else process.env.X_HARNESS_PERMISSION_MODE = prevPm;
-        if (prevName === undefined) delete process.env.X_HARNESS_NAME;
-        else process.env.X_HARNESS_NAME = prevName;
-      }
-      assert.equal(createInboxSession(osDb, { name: "oneshot-ws-owner", oneShot: true, autoRegister: false }).borrowsRow, false);
-      assert.equal(borrower.borrowsRow, true);
-      assert.equal(borrower.role, "coordinator");
-      assert.equal(borrower.permissionMode, "plan");
-      assert.equal(unflagged.permissionMode, null);
-      borrower.touchSelf();
-      await borrower.waitForMessages({ timeoutSeconds: 1, pollMs: 50 });
-      const ownerRow = osDb.get("SELECT last_seen_at, watcher_pid FROM agents WHERE name = 'oneshot-ws-owner'");
-      assert.equal(ownerRow.last_seen_at, seenAt);
-      assert.equal(ownerRow.watcher_pid, DEAD_PID);
-      void wsOwner;
-
-      // 12b. Clearing the ceiling with --permission-mode none is refused, for any name.
-      const clearPm = await runOneShot(["inbox_whoami", "--name", "oneshot-stale", "--permission-mode", "none"], {
-        X_HARNESS_PERMISSION_MODE: "plan",
-      });
-      assert.notEqual(clearPm.code, 0);
-      assert.match(clearPm.err, /cannot clear permission_mode ceiling "plan"/);
-
-      // 12c. A delegated child naming a live session is refused, as before, not let act as it.
-      const childAsParent = await runOneShot(["inbox_whoami", "--name", "oneshot-ws-owner"], {
+      // 8. A delegated child naming a live session is refused; an invalid --name is refused.
+      const childAsParent = await runOneShot(["inbox_whoami", "--name", "oneshot-real-cwd"], {
         X_HARNESS_DELEGATE_TASK_ID: "del-oneshot-child",
       });
       assert.notEqual(childAsParent.code, 0);
       assert.match(childAsParent.err, /already held by an active session/);
-
-      // 13. An invalid --name is refused, not swapped for the default name.
       const badName = await runOneShot(["inbox_whoami", "--name", "*"]);
       assert.notEqual(badName.code, 0);
       assert.match(badName.err, /Invalid agent name/);
