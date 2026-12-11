@@ -385,7 +385,11 @@ export function createInboxSession(db, opts = {}) {
   // A one-shot `x-harness call` never claims coordinator or orchestrator from the folder or
   // the env; only an explicit (valid) role does. Demoted after the workstream is worked out,
   // so the call keeps the board the folder's role would have used.
-  if (opts.oneShot && !explicitRole && isCoordinatorRole(myRole)) myRole = "solo";
+  let demotedRole = null;
+  if (opts.oneShot && !explicitRole && isCoordinatorRole(myRole)) {
+    demotedRole = myRole;
+    myRole = "solo";
+  }
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -492,9 +496,11 @@ export function createInboxSession(db, opts = {}) {
     if (meta.workstream === undefined) {
       nextWorkstream = keptWorkstream();
       // A builder that joined `_ops/<ws>` from a project lane cannot turn into its coordinator implicitly.
+      // A one-shot call that gives a valid role argument is checked against its role before demotion.
+      const roleBefore = demotedRole && meta.role !== undefined && VALID_ROLES.has(meta.role) ? demotedRole : myRole;
       if (
         nextRole === "coordinator" &&
-        myRole !== "coordinator" &&
+        roleBefore !== "coordinator" &&
         workstreamProject(nextWorkstream) === OPS_PROJECT &&
         project &&
         project !== OPS_PROJECT

@@ -3103,6 +3103,25 @@ try {
       await createToolDispatcher(osDb, handRun)("coord_board", { append: "hand-run note" });
       assert.equal(osDb.get("SELECT workstream FROM board_events WHERE body = 'hand-run note'").workstream, "oneshotproj/oneshotrt");
 
+      // 7d. On an `_ops/<ws>` board from a project folder, a coordinator env plus a valid role
+      // argument registers as coordinator, as on main; without one it still demotes to solo,
+      // and a builder env still cannot turn into the coordinator.
+      const repoDir = resolve(__dirname, "..");
+      const opsEnv = { X_HARNESS_ROLE: "coordinator", X_HARNESS_WORKSTREAM: "_ops/oneshotops" };
+      const opsRole = await runOneShot(["inbox_register", JSON.stringify({ name: "oneshot-ops-role", role: "coordinator" })], opsEnv, repoDir);
+      assert.equal(opsRole.code, 0, opsRole.err);
+      assert.equal(rowOf("oneshot-ops-role").role, "coordinator");
+      const opsNoRole = await runOneShot(["inbox_register", JSON.stringify({ name: "oneshot-ops-norole" })], opsEnv, repoDir);
+      assert.equal(opsNoRole.code, 0, opsNoRole.err);
+      assert.equal(rowOf("oneshot-ops-norole").role, "solo");
+      const opsBuilder = await runOneShot(
+        ["inbox_register", JSON.stringify({ name: "oneshot-ops-builder", role: "coordinator" })],
+        { ...opsEnv, X_HARNESS_ROLE: "builder" },
+        repoDir
+      );
+      assert.notEqual(opsBuilder.code, 0);
+      assert.match(opsBuilder.err, /joined _ops\/oneshotops as a builder/);
+
       // 8. A delegated child naming a live session is refused; an invalid --name is refused.
       const childAsParent = await runOneShot(["inbox_whoami", "--name", "oneshot-real-cwd"], {
         X_HARNESS_DELEGATE_TASK_ID: "del-oneshot-child",
