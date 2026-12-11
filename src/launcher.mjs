@@ -437,12 +437,15 @@ function maxTabPanes() {
  * plus one pane more when a leftover shell holds a place.
  * Under iTerm's tmux integration a tmux window is a tab, and a pane added to a tab
  * is already in that tab's iTerm window and tab group; a new tmux window is not.
- * Returns null when the plan is not a builder's or the workstream has no
- * coordinator tab: the session then gets a window of its own, as before.
+ * Returns null when the plan is not a builder's, the workstream has no coordinator
+ * tab, or its bare name is shared with another project (plan.tmux_shared_name): the
+ * session then gets a window of its own, as before.
  */
 export function findTmuxPlacement(plan, runner = spawnSync) {
   const ws = workstreamBare(plan.workstream)?.toLowerCase();
   if (plan.role !== "builder" || !ws || !plan.tmux_session) return null;
+  // Another project has a workstream of this name: tab titles can't say whose tab is whose.
+  if (plan.tmux_shared_name) return null;
   const opts = { encoding: "utf8" };
   const list = runner("tmux", ["list-windows", "-t", plan.tmux_session, "-F", "#{window_id}\t#{window_panes}\t#{window_name}"], opts);
   if (list.status !== 0) return null;
@@ -531,7 +534,7 @@ function withTmuxPlacementLock(session, fn) {
 }
 
 function placeInTmux(plan) {
-  if (plan.role !== "builder" || !plan.tmux_session) return null;
+  if (plan.role !== "builder" || !plan.tmux_session || plan.tmux_shared_name) return null;
   return withTmuxPlacementLock(plan.tmux_session, () => placeInTmuxLocked(plan));
 }
 

@@ -63,6 +63,7 @@ import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
 import { runSitrepCli } from "./sitrep.mjs";
 import {
+  bareNameShared,
   detectGitContext,
   groupAgentsByBucket,
   projectOf,
@@ -2284,6 +2285,22 @@ export async function runLaunch(argv) {
         ? flags["tmux-session"]
         : undefined,
   });
+
+  // A builder joins its workstream's tab by the tab's title, which holds only the bare
+  // name. When another project has a workstream of that name, it gets its own tab instead.
+  if (!dryRun && plan.role === "builder" && plan.workstream && plan.tmux_session) {
+    try {
+      const db = await openDatabase(resolveDbPath());
+      try {
+        plan.tmux_shared_name = bareNameShared(db, plan.workstream);
+      } finally {
+        db.close();
+      }
+    } catch {
+      // Can't tell whose tab is whose without the database: don't join one.
+      plan.tmux_shared_name = true;
+    }
+  }
 
   const result = executeLaunch(plan, {
     dryRun,

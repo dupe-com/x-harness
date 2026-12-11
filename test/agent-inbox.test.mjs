@@ -102,6 +102,7 @@ import { BRIEF_VERSION, formatSitrepStatusLines, sanitizeBriefLines, splitBriefP
 import { formatStatusLine, saveRateLimits } from "../src/statusline.mjs";
 import { formatPlainTriage, guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import {
+  bareNameShared,
   bucketForAgent,
   extractTmuxPaneId,
   groupAgentsByBucket,
@@ -1473,6 +1474,10 @@ try {
       findTmuxPlacement({ ...builderPlan, role: "coordinator" }, tmuxWindows([["@2", "1", "chat Coordinator"]])),
       null
     );
+    // Another project has a "chat" too: the builder joins no tab (see bareNameShared).
+    const chatRoom = chatTab(1, ["chat-coord"]);
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatRoom)?.split, ["@7"]);
+    assert.equal(findTmuxPlacement({ ...builderPlan, tmux_shared_name: true }, chatRoom), null);
 
     const cliLaunchDry = await runCli([
       "launch",
@@ -3840,6 +3845,24 @@ try {
       updateWorkstreamStatus(opsDb, { workstream: "beta/misc", upsert: [{ id: "b", section: "queued", text: "B" }] });
       assert.throws(() => resolveWorkstreamKey(opsDb, "misc"), /ambiguous: alpha\/misc, beta\/misc\. Use the full/);
       assert.equal(resolveWorkstreamKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
+      // A builder joins a tmux tab by its bare-name title, so not when two projects share the name.
+      assert.equal(bareNameShared(opsDb, "alpha/misc"), true);
+      assert.equal(bareNameShared(opsDb, "misc"), true);
+      // A project the database has not seen yet still counts as a second one.
+      updateWorkstreamStatus(opsDb, { workstream: "alpha/only", upsert: [{ id: "a", section: "queued", text: "A" }] });
+      assert.equal(bareNameShared(opsDb, "alpha/only"), false);
+      assert.equal(bareNameShared(opsDb, "only"), false);
+      assert.equal(bareNameShared(opsDb, "beta/only"), true);
+      assert.equal(bareNameShared(opsDb, "gamma/nobody-yet"), false);
+      // One `_ops` coordinator for every project's `x` is one tab: not shared. A project
+      // with its own coordinator for `x` has its own tab: shared.
+      assert.equal(bareNameShared(opsDb, "alpha/x"), true);
+      opsDb.run("DELETE FROM agents WHERE id = 'bx-coord'");
+      assert.equal(bareNameShared(opsDb, "alpha/x"), false);
+      assert.equal(bareNameShared(opsDb, "gamma/x"), false);
+      assert.equal(bareNameShared(opsDb, "_ops/x"), false);
+      // `_ops/agy` has no coordinator here, so it and dupe-com/agy are two boards.
+      assert.equal(bareNameShared(opsDb, "dupe-com/agy"), true);
     } finally {
       opsDb.close();
     }

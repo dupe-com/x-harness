@@ -638,6 +638,27 @@ export function workstreamFamily(db, key) {
   return [key, ...siblings];
 }
 
+/**
+ * True when tmux tabs titled with `key`'s bare name ("chat Coordinator", "chat builders 1")
+ * may belong to another project's workstream of the same name, so a title can't say whose
+ * tab it is. `key` itself counts even before the database has seen it. Not shared when an
+ * `_ops/<ws>` coordinator has every such key report to it: that is one coordinator, one tab.
+ */
+export function bareNameShared(db, key) {
+  const clean = cleanWorkstreamKey(key);
+  const bare = workstreamBare(clean);
+  if (!bare) return false;
+  const keys = new Set(qualifiedKeysFor(db, bare));
+  if (clean.includes("/")) keys.add(clean);
+  if (keys.size < 2) return false;
+  const ops = `${OPS_PROJECT}/${bare}`;
+  return !(
+    keys.has(ops) &&
+    hasCoordinatorRow(db, ops) &&
+    [...keys].every((k) => k === ops || coordinatorRouteKey(db, k) === ops)
+  );
+}
+
 /** Like resolveWorkstreamKey, but a non-empty input that cleans to nothing (`alpha/`) is an error. */
 export function requireWorkstreamKey(db, input, opts = {}) {
   const key = resolveWorkstreamKey(db, input, opts);
