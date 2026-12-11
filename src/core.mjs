@@ -332,7 +332,10 @@ export function createInboxSession(db, opts = {}) {
   // under that name, if any; otherwise it never claims coordinator or orchestrator from the
   // folder or the env. Only an explicit role (flag or tool argument) says otherwise.
   const oneShotRow = opts.oneShot
-    ? db.get("SELECT role, workstream, permission_mode FROM agents WHERE name = ?", myName) ?? null
+    ? db.get(
+        "SELECT id, role, workstream, pr_url, permission_mode, live_permission_mode FROM agents WHERE name = ?",
+        myName
+      ) ?? null
     : null;
   if (opts.oneShot && !(opts.role && VALID_ROLES.has(opts.role))) {
     if (oneShotRow && VALID_ROLES.has(oneShotRow.role)) myRole = oneShotRow.role;
@@ -392,7 +395,7 @@ export function createInboxSession(db, opts = {}) {
   if (oneShotRow && opts.workstream === undefined) myWorkstream = oneShotRow.workstream || null;
   let myState = "idle";
   let myStateNote = null;
-  let myPrUrl = null;
+  let myPrUrl = oneShotRow?.pr_url ?? null;
   let myPermissionMode = normalizePermissionMode(
     opts.permissionMode !== undefined ? opts.permissionMode : process.env.X_HARNESS_PERMISSION_MODE
   );
@@ -400,10 +403,18 @@ export function createInboxSession(db, opts = {}) {
   // myPermissionMode, which is the recorded ceiling and is written back by registerSelf.
   let myLivePermissionMode = null;
   if (oneShotRow) {
+    // Acting as an existing row: its recorded and live modes narrow the ceiling, and a
+    // requested mode is checked against that ceiling and held in memory, never written.
     myPermissionMode = lowerPermissionMode(
-      myPermissionMode,
-      safeNormalizePermissionMode(oneShotRow.permission_mode)
+      lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(oneShotRow.permission_mode)),
+      safeNormalizePermissionMode(oneShotRow.live_permission_mode)
     );
+    const requested =
+      opts.oneShotPermissionMode !== undefined ? normalizePermissionMode(opts.oneShotPermissionMode) : null;
+    if (requested !== null) {
+      assertPermissionCeiling(myPermissionMode ?? "ask", requested, "x-harness call");
+      myPermissionMode = requested;
+    }
   }
   const sessionStartedAt = Date.now();
 
@@ -964,7 +975,10 @@ export function createInboxSession(db, opts = {}) {
     }
     const cleanNote = note !== undefined && note !== null ? String(note).trim() : null;
     const cleanPr = prUrl !== undefined && prUrl !== null ? String(prUrl).trim() : myPrUrl;
-    const dbRow = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId);
+    // A one-shot call acting as an existing row reports on that row, without touching its pid
+    // or last_seen_at.
+    const rowId = oneShotRow ? oneShotRow.id : sessionId;
+    const dbRow = db.get("SELECT workstream FROM agents WHERE id = ?", rowId);
     const registeredWs = dbRow ? dbRow.workstream || null : myWorkstream;
     const requestedWs =
       workstream !== undefined && workstream !== null && String(workstream).trim()
@@ -995,20 +1009,30 @@ export function createInboxSession(db, opts = {}) {
     let resolvedAlerts = 0;
     db.transaction(() => {
       // Re-read under the write lock, so a migration that just renamed the row is followed.
-      const lockedRow = db.get("SELECT workstream FROM agents WHERE id = ?", sessionId);
+      const lockedRow = db.get("SELECT workstream FROM agents WHERE id = ?", rowId);
       if (lockedRow && lockedRow.workstream && ws && workstreamBare(lockedRow.workstream) === workstreamBare(ws)) {
         ws = lockedRow.workstream;
       }
-      db.run(
-        `UPDATE agents
-         SET state = ?, state_note = ?, pr_url = ?, last_seen_at = ?
-         WHERE id = ?`,
-        state,
-        cleanNote,
-        cleanPr,
-        now,
-        sessionId
-      );
+      if (oneShotRow) {
+        db.run(
+          "UPDATE agents SET state = ?, state_note = ?, pr_url = ? WHERE id = ?",
+          state,
+          cleanNote,
+          cleanPr,
+          rowId
+        );
+      } else {
+        db.run(
+          `UPDATE agents
+           SET state = ?, state_note = ?, pr_url = ?, last_seen_at = ?
+           WHERE id = ?`,
+          state,
+          cleanNote,
+          cleanPr,
+          now,
+          sessionId
+        );
+      }
       // A builder whose coordinator lives in ~/Work/_ops reports to that coordinator's board.
       if (ws) ws = coordinatorRouteKey(db, ws);
       if (ws) {

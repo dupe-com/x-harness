@@ -3023,6 +3023,52 @@ try {
       assert.equal(asStale.code, 0, asStale.err);
       assert.equal(JSON.parse(asStale.out).role, "coordinator");
       assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
+
+      // 7. --permission-mode stays under the ceiling: the env's, the borrowed row's, else "ask".
+      const pmEnv = await runOneShot(["inbox_whoami", "--name", "oneshot-pm-new", "--permission-mode", "full"], {
+        X_HARNESS_PERMISSION_MODE: "plan",
+      });
+      assert.notEqual(pmEnv.code, 0);
+      assert.match(pmEnv.err, /exceeds caller ceiling "plan"/);
+      const pmDefault = await runOneShot(["inbox_whoami", "--name", "oneshot-pm-new", "--permission-mode", "full"]);
+      assert.notEqual(pmDefault.code, 0);
+      assert.match(pmDefault.err, /exceeds caller ceiling "ask"/);
+      osDb.run("UPDATE agents SET permission_mode = 'plan' WHERE name = 'oneshot-stale'");
+      const pmRow = await runOneShot(["inbox_whoami", "--name", "oneshot-stale", "--permission-mode", "auto"]);
+      assert.notEqual(pmRow.code, 0);
+      assert.match(pmRow.err, /exceeds caller ceiling "plan"/);
+      osDb.run("UPDATE agents SET permission_mode = NULL, live_permission_mode = 'plan' WHERE name = 'oneshot-stale'");
+      const pmLiveMode = await runOneShot(["inbox_whoami", "--name", "oneshot-stale", "--permission-mode", "auto"]);
+      assert.notEqual(pmLiveMode.code, 0);
+      assert.match(pmLiveMode.err, /exceeds caller ceiling "plan"/);
+      osDb.run("UPDATE agents SET live_permission_mode = NULL WHERE name = 'oneshot-stale'");
+      const pmNullRow = await runOneShot(["inbox_whoami", "--name", "oneshot-stale", "--permission-mode", "full"]);
+      assert.notEqual(pmNullRow.code, 0);
+      assert.match(pmNullRow.err, /exceeds caller ceiling "ask"/);
+
+      // 8. inbox_report as a borrowed row updates its state and keeps its PR link, pid and last_seen_at.
+      osDb.run("UPDATE agents SET pr_url = 'https://example.test/pr/1' WHERE name = 'oneshot-stale'");
+      const beforeReport = rowOf("oneshot-stale");
+      const report = await runOneShot(["inbox_report", JSON.stringify({ state: "done", note: "one-shot" }), "--name", "oneshot-stale"]);
+      assert.equal(report.code, 0, report.err);
+      const reported = osDb.get("SELECT state, state_note, pr_url, pid, last_seen_at FROM agents WHERE name = 'oneshot-stale'");
+      assert.equal(reported.state, "done");
+      assert.equal(reported.state_note, "one-shot");
+      assert.equal(reported.pr_url, "https://example.test/pr/1");
+      assert.equal(reported.pid, beforeReport.pid);
+      assert.equal(reported.last_seen_at, beforeReport.last_seen_at);
+
+      // 9. Two explicit paths still take over a stale row: an inbox_register tool call, and --role.
+      createInboxSession(osDb, { name: "oneshot-stale-reg", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
+      const reg = await runOneShot(["inbox_register", JSON.stringify({ name: "oneshot-stale-reg" })], {}, coordDir);
+      assert.equal(reg.code, 0, reg.err);
+      assert.notEqual(rowOf("oneshot-stale-reg").pid, DEAD_PID);
+      assert.equal(rowOf("oneshot-stale-reg").role, "solo");
+      createInboxSession(osDb, { name: "oneshot-stale-role", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
+      const byRole = await runOneShot(["inbox_whoami", "--name", "oneshot-stale-role", "--role", "builder"]);
+      assert.equal(byRole.code, 0, byRole.err);
+      assert.notEqual(rowOf("oneshot-stale-role").pid, DEAD_PID);
+      assert.equal(rowOf("oneshot-stale-role").role, "builder");
     } finally {
       if (prevRole === undefined) delete process.env.X_HARNESS_ROLE;
       else process.env.X_HARNESS_ROLE = prevRole;

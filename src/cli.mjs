@@ -2426,7 +2426,7 @@ export async function runCall(argv) {
       cwd,
       role,
       name: handle,
-      permissionMode: cliPermissionMode,
+      oneShotPermissionMode: cliPermissionMode,
       autoRegister: false,
       oneShot: true,
     });
