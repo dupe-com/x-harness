@@ -2425,10 +2425,13 @@ export async function runCall(argv) {
       harness,
       cwd,
       role,
+      name: handle,
+      oneShotPermissionMode: cliPermissionMode,
       autoRegister: false,
+      oneShot: true,
     });
     if (handle || role || cliPermissionMode) {
-      session.registerSelf(handle || session.name, undefined, {
+      session.registerSelf(session.name, undefined, {
         role,
         permissionMode: cliPermissionMode,
       });

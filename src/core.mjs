@@ -306,10 +306,13 @@ export function createInboxSession(db, opts = {}) {
   const isDelegatedChild = Boolean(process.env.X_HARNESS_DELEGATE_TASK_ID);
   const envName =
     opts.name !== undefined
-      ? sanitizeSegment(opts.name, MAX_HANDLE_LEN - 4)
+      ? sanitizeSegment(opts.name, opts.oneShot ? MAX_HANDLE_LEN : MAX_HANDLE_LEN - 4)
       : !isDelegatedChild && process.env.X_HARNESS_NAME
         ? sanitizeSegment(process.env.X_HARNESS_NAME, MAX_HANDLE_LEN - 4)
         : "";
+  if (opts.oneShot && opts.name !== undefined && (!envName || envName === "*")) {
+    throw new Error("Invalid agent name. Use letters, digits, '.', '_', or '-' (not '*').");
+  }
   // Reserve 4 chars so collision suffixes like `-2`, `-99` are never truncated off
   const baseDefault =
     envName || sanitizeSegment(`${harnessSlug}-${defaultSlug}`, MAX_HANDLE_LEN - 4) || "session";
@@ -328,6 +331,7 @@ export function createInboxSession(db, opts = {}) {
     myRole = "builder";
   }
   const isCoordinatorRole = (role) => role === "coordinator" || role === "orchestrator";
+  const explicitRole = Boolean(opts.role && VALID_ROLES.has(opts.role));
   // A builder whose project key reports to an `_ops/<ws>` coordinator joins `_ops/<ws>`, so its
   // board items, PRs and triage rows land where that coordinator reads. Coordinators keep theirs.
   const attachWs = (key, role = myRole) =>
@@ -378,6 +382,14 @@ export function createInboxSession(db, opts = {}) {
       : envWs
         ? startupWs(envWs)
         : inferredWs();
+  // A one-shot `x-harness call` never claims coordinator or orchestrator from the folder or
+  // the env; only an explicit (valid) role does. Demoted after the workstream is worked out,
+  // so the call keeps the board the folder's role would have used.
+  let demotedRole = null;
+  if (opts.oneShot && !explicitRole && isCoordinatorRole(myRole)) {
+    demotedRole = myRole;
+    myRole = "solo";
+  }
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -387,6 +399,20 @@ export function createInboxSession(db, opts = {}) {
   // The mode the harness reported most recently (hook-written). Kept apart from
   // myPermissionMode, which is the recorded ceiling and is written back by registerSelf.
   let myLivePermissionMode = null;
+  // A one-shot call's --permission-mode is checked once against the env ceiling (or "ask"),
+  // and nothing later widens it. Clearing a ceiling is refused.
+  if (opts.oneShotPermissionMode !== undefined) {
+    const requested = normalizePermissionMode(opts.oneShotPermissionMode);
+    if (requested === null && myPermissionMode !== null) {
+      throw new Error(
+        `Permission escalation denied for x-harness call: cannot clear permission_mode ceiling "${myPermissionMode}".`
+      );
+    }
+    if (requested !== null) {
+      assertPermissionCeiling(myPermissionMode ?? "ask", requested, "x-harness call");
+      myPermissionMode = requested;
+    }
+  }
   const sessionStartedAt = Date.now();
 
   // Another process (the harness hook) can lower the recorded ceiling on this session's
@@ -470,9 +496,11 @@ export function createInboxSession(db, opts = {}) {
     if (meta.workstream === undefined) {
       nextWorkstream = keptWorkstream();
       // A builder that joined `_ops/<ws>` from a project lane cannot turn into its coordinator implicitly.
+      // A one-shot call that gives a valid role argument is checked against its role before demotion.
+      const roleBefore = demotedRole && meta.role !== undefined && VALID_ROLES.has(meta.role) ? demotedRole : myRole;
       if (
         nextRole === "coordinator" &&
-        myRole !== "coordinator" &&
+        roleBefore !== "coordinator" &&
         workstreamProject(nextWorkstream) === OPS_PROJECT &&
         project &&
         project !== OPS_PROJECT
