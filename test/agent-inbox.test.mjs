@@ -3115,6 +3115,13 @@ try {
       assert.notEqual(clearPm.code, 0);
       assert.match(clearPm.err, /cannot clear permission_mode ceiling "plan"/);
 
+      // 12c. A delegated child naming a live session is refused, as before, not let act as it.
+      const childAsParent = await runOneShot(["inbox_whoami", "--name", "oneshot-ws-owner"], {
+        X_HARNESS_DELEGATE_TASK_ID: "del-oneshot-child",
+      });
+      assert.notEqual(childAsParent.code, 0);
+      assert.match(childAsParent.err, /already held by an active session/);
+
       // 13. An invalid --name is refused, not swapped for the default name.
       const badName = await runOneShot(["inbox_whoami", "--name", "*"]);
       assert.notEqual(badName.code, 0);

@@ -389,13 +389,13 @@ export function createInboxSession(db, opts = {}) {
   // workstream. It keeps its own session id, so it never writes the row; registerSelf drops
   // this overlay and goes back to the call's own role and workstream.
   const own = { role: myRole, workstream: myWorkstream };
+  // A delegated child never acts as another row (its parent's included): it registers as before.
   let borrowed =
-    opts.oneShot && !explicitRole
+    opts.oneShot && !explicitRole && !isDelegatedChild
       ? db.get("SELECT role, workstream FROM agents WHERE name = ?", myName) ?? null
       : null;
   if (borrowed) {
     myRole = VALID_ROLES.has(borrowed.role) ? borrowed.role : "solo";
-    if (isDelegatedChild && isCoordinatorRole(myRole)) myRole = "builder";
     myWorkstream = borrowed.workstream || null;
   }
   let myState = "idle";
@@ -564,7 +564,7 @@ export function createInboxSession(db, opts = {}) {
       if (meta.workstream === undefined) nextWorkstream = keptWorkstream();
       const existing = db.get("SELECT id, pid, name FROM agents WHERE name = ?", clean);
       if (existing && existing.id !== sessionId) {
-        if (meta.noTakeover) {
+        if (meta.noTakeover && !process.env.X_HARNESS_DELEGATE_TASK_ID) {
           throw new Error(`Handle "${clean}" was registered by another session meanwhile. Run the call again.`);
         }
         if (isPidAlive(existing.pid)) {
