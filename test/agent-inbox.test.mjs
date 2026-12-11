@@ -62,6 +62,7 @@ import { agyRemoteControlEnabled, enableWhenPromptShows, promptMarker } from "..
 import {
   buildLaunchPlan,
   buildWindowTitle,
+  findTmuxPlacement,
   ensureWorktree,
   resolveWorktreeTarget,
 } from "../src/launcher.mjs";
@@ -1421,6 +1422,40 @@ try {
     assert.ok(launchPlan.shell_command.includes("X_HARNESS_ROLE=coordinator"));
     assert.equal(launchPlan.tmux_args?.[0], "new-window");
     assert.equal(buildWindowTitle({ role: "orchestrator" }), "Orchestrator");
+
+    // A builder joins its workstream's tabs: the first with room, else a new "builders" tab after them.
+    const tmuxWindows = (rows, panes = []) => (_bin, args) => ({
+      status: 0,
+      stdout: (args[0] === "list-panes" ? panes : rows).map((r) => r.join("\t")).join("\n"),
+    });
+    const builderPlan = { role: "builder", workstream: "chat", tmux_session: "dev" };
+    assert.deepEqual(
+      findTmuxPlacement(
+        builderPlan,
+        tmuxWindows([
+          ["@1", "1", "Orchestrator"],
+          ["@2", "3", "🌸 Chat Coordinator"],
+          ["@3", "2", "chat builders 2"],
+          ["@4", "1", "chat-loose-builder"],
+          ["@5", "1", "Chatty Coordinator"],
+        ])
+      ),
+      { split: ["@3"], after: "@3", title: `${workstreamEmoji("chat")} chat builders 3` }
+    );
+    assert.equal(findTmuxPlacement(builderPlan, tmuxWindows([["@1", "1", "frag Coordinator"]])), null);
+    // A tab holding the chat-coord pane is chat's coordinator tab, whatever it is called.
+    const misnamed = tmuxWindows([["@7", "2", "Opstest Coordinator"]], [["@7", "✳ feature/chat-coord"], ["@7", "me@host:~"]]);
+    assert.deepEqual(findTmuxPlacement(builderPlan, misnamed)?.split, ["@7"]);
+    assert.equal(findTmuxPlacement({ ...builderPlan, workstream: "opstest" }, misnamed), null);
+    // A leftover shell doesn't use up a place, but only one extra pane fits.
+    const chatTab = (n, panes) => tmuxWindows([["@7", String(n), "chat Coordinator"]], panes.map((t) => ["@7", t]));
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(3, ["chat-coord", "chat-a", "me@host:~"]))?.split, ["@7"]);
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(3, ["chat-coord", "chat-a", "chat-b"]))?.split, []);
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(4, ["chat-coord", "chat-a", "me@host:~", "me@host:~"]))?.split, []);
+    assert.equal(
+      findTmuxPlacement({ ...builderPlan, role: "coordinator" }, tmuxWindows([["@2", "1", "chat Coordinator"]])),
+      null
+    );
 
     const cliLaunchDry = await runCli([
       "launch",

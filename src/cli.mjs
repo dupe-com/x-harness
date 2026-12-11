@@ -2305,7 +2305,13 @@ export async function runLaunch(argv) {
     console.error(result.error || `Launch failed (exit ${result.exit_code ?? 1}).`);
     process.exit(1);
   } else if (result.mode === "tmux") {
-    console.log(`[launched] ${plan.window_title} in tmux session "${plan.tmux_session}"`);
+    const where =
+      result.placed === "pane"
+        ? "as a pane in its workstream's tab"
+        : result.tab_title && result.tab_title !== plan.window_title
+          ? `in tab "${result.tab_title}"`
+          : "in a new tab";
+    console.log(`[launched] ${plan.window_title} in tmux session "${plan.tmux_session}", ${where}`);
   }
 }
 

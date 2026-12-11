@@ -423,6 +423,91 @@ export function buildLaunchPlan({
   };
 }
 
+function maxTabPanes() {
+  const n = Number.parseInt(process.env.X_HARNESS_TMUX_MAX_PANES ?? "", 10);
+  return Number.isFinite(n) && n >= 1 ? n : 3;
+}
+
+/**
+ * Where a builder should open in its tmux session, so a workstream's sessions sit
+ * together: a pane in the workstream's coordinator tab, then in "<ws> builders N"
+ * tabs right after it, at most X_HARNESS_TMUX_MAX_PANES (default 3) sessions a tab,
+ * plus one pane more when a leftover shell holds a place.
+ * Under iTerm's tmux integration a tmux window is a tab, and a pane added to a tab
+ * is already in that tab's iTerm window and tab group; a new tmux window is not.
+ * Returns null when the plan is not a builder's or the workstream has no
+ * coordinator tab: the session then gets a window of its own, as before.
+ */
+export function findTmuxPlacement(plan, runner = spawnSync) {
+  const ws = workstreamBare(plan.workstream)?.toLowerCase();
+  if (plan.role !== "builder" || !ws || !plan.tmux_session) return null;
+  const opts = { encoding: "utf8" };
+  const list = runner("tmux", ["list-windows", "-t", plan.tmux_session, "-F", "#{window_id}\t#{window_panes}\t#{window_name}"], opts);
+  if (list.status !== 0) return null;
+  const clean = (text) => text.toLowerCase().replace(/^[^\p{L}\p{N}]+/u, "");
+  // A tab holding a "<ws>-coord" pane is that workstream's coordinator tab, whatever the
+  // tab is called; a tab with no such pane counts by its name, "<ws> Coordinator".
+  const coordOf = new Map();
+  // Leftover shells: a pane titled user@host, or untitled.
+  const shells = new Map();
+  const paneList = runner("tmux", ["list-panes", "-s", "-t", plan.tmux_session, "-F", "#{window_id}\t#{pane_title}"], opts);
+  for (const line of String(paneList?.stdout || "").split("\n")) {
+    const [id, ...title] = line.split("\t");
+    if (!id) continue;
+    if (!title.join("").trim() || title.join("").includes("@")) shells.set(id, (shells.get(id) || 0) + 1);
+    const m = clean(title.join("\t")).replace(/^feature\//, "").match(/^([\p{L}\p{N}]+)-coord(?![\p{L}\p{N}])/u);
+    if (m && !coordOf.has(id)) coordOf.set(id, m[1]);
+  }
+  const tabs = [];
+  let top = 0;
+  for (const line of String(list.stdout).split("\n")) {
+    const [id, panes, ...rest] = line.split("\t");
+    const name = clean(rest.join("\t"));
+    const n = name.startsWith(`${ws} builders `) ? name.slice(ws.length + 10) : "";
+    const builders = !coordOf.has(id) && /^\d+$/.test(n);
+    const coordinator = coordOf.has(id) ? coordOf.get(id) === ws : name === `${ws} coordinator`;
+    if (!coordinator && !builders) continue;
+    tabs.push({ id, panes: Number(panes), shells: shells.get(id) || 0 });
+    if (builders) top = Math.max(top, Number(n));
+  }
+  if (!tabs.length) return null;
+  const max = maxTabPanes();
+  const emoji = workstreamEmoji(plan.workstream);
+  return {
+    // Tabs with room, in tab order; each is tried until one takes the split. A leftover
+    // shell doesn't use up a place, but only one extra pane fits.
+    split: tabs.filter((t) => t.panes - t.shells < max && t.panes <= max).map((t) => t.id),
+    after: tabs[tabs.length - 1].id,
+    title: `${emoji} ${ws} builders ${top + 1}`.trim(),
+  };
+}
+
+function placeInTmux(plan) {
+  const placement = findTmuxPlacement(plan);
+  if (!placement) return null;
+  for (const windowId of placement.split) {
+    const panes = spawnSync("tmux", ["list-panes", "-t", windowId, "-F", "#{pane_id}"], { encoding: "utf8" });
+    const last = String(panes.stdout || "").trim().split("\n").pop();
+    if (panes.status !== 0 || !last) continue;
+    // -d: the coordinator's tab keeps its active pane. A tab too small for another pane refuses the split.
+    const res = spawnSync(
+      "tmux",
+      ["split-window", "-d", "-h", "-P", "-F", "#{pane_id}", "-t", last, "-c", plan.cwd, plan.shell_command],
+      { encoding: "utf8" }
+    );
+    if (res.status !== 0) continue;
+    spawnSync("tmux", ["select-layout", "-t", windowId, "even-horizontal"]);
+    return { placed: "pane", pane: String(res.stdout).trim() };
+  }
+  const res = spawnSync(
+    "tmux",
+    ["new-window", "-a", "-P", "-F", "#{pane_id}", "-t", placement.after, "-n", placement.title, "-c", plan.cwd, plan.shell_command],
+    { encoding: "utf8" }
+  );
+  if (res.status !== 0) return null;
+  return { placed: "tab", pane: String(res.stdout).trim(), title: placement.title };
+}
+
 export function executeLaunch(plan, { dryRun = false, useTmux = Boolean(plan.tmux_session) } = {}) {
   if (dryRun) {
     return { ok: true, dry_run: true, launched: false, plan };
@@ -438,26 +523,36 @@ export function executeLaunch(plan, { dryRun = false, useTmux = Boolean(plan.tmu
         plan,
       };
     }
-    const res = spawnSync("tmux", plan.tmux_args, { encoding: "utf8" });
-    if (res.status !== 0) {
-      return {
-        ok: false,
-        launched: false,
-        error: (res.stderr || `tmux exited with status ${res.status}`).trim(),
-        plan,
-      };
+    const placed = placeInTmux(plan);
+    let pane = placed?.pane;
+    if (!placed) {
+      const res = spawnSync("tmux", plan.tmux_args, { encoding: "utf8" });
+      if (res.status !== 0) {
+        return {
+          ok: false,
+          launched: false,
+          error: (res.stderr || `tmux exited with status ${res.status}`).trim(),
+          plan,
+        };
+      }
+      pane = String(res.stdout).trim();
     }
     if (plan.remote_control) {
-      spawnRemoteControlWaiter({ pane: String(res.stdout).trim(), waitFor: plan.remote_control_wait_for });
+      spawnRemoteControlWaiter({ pane, waitFor: plan.remote_control_wait_for });
     }
-    spawnSync("tmux", [
-      "set-window-option",
-      "-t",
-      `${plan.tmux_session}:${plan.window_title}`,
-      "automatic-rename",
-      "off",
-    ]);
-    return { ok: true, dry_run: false, launched: true, mode: "tmux", plan };
+    // A pane joins a tab that keeps its own name (the coordinator's is how it is found).
+    if (placed?.placed !== "pane") {
+      spawnSync("tmux", ["set-window-option", "-t", pane, "automatic-rename", "off"]);
+    }
+    return {
+      ok: true,
+      dry_run: false,
+      launched: true,
+      mode: "tmux",
+      placed: placed?.placed ?? "tab",
+      tab_title: placed ? placed.title ?? null : plan.window_title,
+      plan,
+    };
   }
 
   const directEnv = { ...process.env, ...plan.env };

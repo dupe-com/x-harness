@@ -35,7 +35,7 @@ x-harness launch --harness claude --model opus --worktree chat-auth --role build
 What this does automatically:
 - **Worktree**: reuses `<repo>/branches/<name>` (bare worktree repos) or `<repo>-worktrees/<name>` if it already exists, or creates it from `main` (pass `--base <ref>` to override).
 - **Identity**: infers the workstream prefix (`<ws>-<task>`), builder role, and deterministic emoji window title.
-- **Session**: opens a new tmux window in `--tmux-session` (or auto-detects your active `$TMUX` session; pass `--no-tmux` to run directly in foreground) and starts the chosen harness with the starter prompt seeded (`-i` interactive prompt for `agy`).
+- **Session**: opens in `--tmux-session` (or auto-detects your active `$TMUX` session; pass `--no-tmux` to run directly in foreground). A builder opens as a pane in its workstream's coordinator tab, at most 3 sessions a tab (`X_HARNESS_TMUX_MAX_PANES`; a leftover shell pane leaves room for one more), then in `<ws> builders N` tabs right after it; anything else, or a workstream with no coordinator tab, gets a tmux window of its own. It starts the chosen harness with the starter prompt seeded (`-i` interactive prompt for `agy`).
 - **Repo-specific wrapper**: if the repo provides its own worktree bootstrapper (e.g. `bun run new <name>` or `scripts/feature.sh` for `.env` / symlink setup), run that first so repo-specific files are copied, then call `x-harness launch --worktree <name> ...` which will cleanly reuse the created directory.
 
 ## 2. Clean wrap-up for the finished lane
