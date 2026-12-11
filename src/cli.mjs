@@ -2430,13 +2430,15 @@ export async function runCall(argv) {
       autoRegister: false,
       oneShot: true,
     });
-    // A name that already has a row (live or stale) is not registered again: no new pid, no
-    // last_seen bump, no takeover. Only an explicit --role registers over it.
+    // Run from a session's own shell (no --name), a name that already has a row is not
+    // registered again: no new pid, no last_seen bump, no takeover. An explicit --name registers
+    // as before: a live handle is refused, a stale one taken over (but not a stale coordinator
+    // or orchestrator row without --role).
     if (role || ((handle || cliPermissionMode) && !session.borrowsRow)) {
       session.registerSelf(session.name, undefined, {
         role,
         permissionMode: cliPermissionMode,
-        noTakeover: !role,
+        noTakeover: !role && !handle,
       });
     }
 

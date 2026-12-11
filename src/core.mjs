@@ -385,13 +385,14 @@ export function createInboxSession(db, opts = {}) {
       : envWs
         ? startupWs(envWs)
         : inferredWs();
-  // A one-shot call whose name already has a row (live or stale) acts with that row's role and
-  // workstream. It keeps its own session id, so it never writes the row; registerSelf drops
-  // this overlay and goes back to the call's own role and workstream.
-  const own = { role: myRole, workstream: myWorkstream };
+  // A one-shot call run from a session's own shell (its name from X_HARNESS_NAME or the
+  // default, not --name) acts with the role and workstream of the row already under that name.
+  // It keeps its own session id, so it never writes the row; registerSelf drops this overlay
+  // and goes back to the call's own role and workstream. An explicit --name never borrows.
   // A delegated child never acts as another row (its parent's included): it registers as before.
+  const own = { role: myRole, workstream: myWorkstream };
   let borrowed =
-    opts.oneShot && !explicitRole && !isDelegatedChild
+    opts.oneShot && opts.name === undefined && !explicitRole && !isDelegatedChild
       ? db.get("SELECT role, workstream FROM agents WHERE name = ?", myName) ?? null
       : null;
   if (borrowed) {
@@ -562,7 +563,7 @@ export function createInboxSession(db, opts = {}) {
     db.transaction(() => {
       // Re-read under the write lock: a migration may have renamed this row since.
       if (meta.workstream === undefined) nextWorkstream = keptWorkstream();
-      const existing = db.get("SELECT id, pid, name FROM agents WHERE name = ?", clean);
+      const existing = db.get("SELECT id, pid, name, role FROM agents WHERE name = ?", clean);
       if (existing && existing.id !== sessionId) {
         if (meta.noTakeover && !process.env.X_HARNESS_DELEGATE_TASK_ID) {
           throw new Error(`Handle "${clean}" was registered by another session meanwhile. Run the call again.`);
@@ -570,6 +571,13 @@ export function createInboxSession(db, opts = {}) {
         if (isPidAlive(existing.pid)) {
           throw new Error(
             `Handle "${clean}" is already held by an active session (pid ${existing.pid}). Pick another name.`
+          );
+        }
+        // A one-shot call never takes over (or demotes) a stale coordinator or orchestrator row
+        // unless a role is given explicitly.
+        if (opts.oneShot && !explicitRole && meta.role === undefined && isCoordinatorRole(existing.role)) {
+          throw new Error(
+            `Handle "${clean}" is a stale ${existing.role} row. A one-shot call won't take it over; pass --role (or a role argument) to do that.`
           );
         }
         db.run("DELETE FROM agents WHERE id = ?", existing.id);
