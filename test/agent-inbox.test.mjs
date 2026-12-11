@@ -2921,6 +2921,119 @@ try {
   const checkCliMsg = await agy1.callTool("inbox_check");
   assert.equal(checkCliMsg.data.messages.some((m) => m.body === "Via CLI fallback"), true);
 
+  // 16h-2. A one-shot `x-harness call` never claims coordinator from the env or the folder,
+  // and never rewrites a row already under its name (live or stale).
+  {
+    const runOneShot = (args, extraEnv = {}, cwd = undefined) =>
+      new Promise((resolveCall, rejectCall) => {
+        const env = { ...process.env, X_HARNESS_DB: DB_PATH, X_HARNESS_NO_AUTO_WAKE: "1" };
+        for (const k of ["X_HARNESS_ROLE", "X_HARNESS_WORKSTREAM", "X_HARNESS_NAME", "X_HARNESS_PERMISSION_MODE"]) {
+          delete env[k];
+        }
+        const p = spawn(RUNTIME, [BIN, "call", ...args], {
+          env: { ...env, ...extraEnv },
+          cwd,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let out = "";
+        let err = "";
+        p.stdout.setEncoding("utf8");
+        p.stderr.setEncoding("utf8");
+        p.stdout.on("data", (d) => (out += d));
+        p.stderr.on("data", (d) => (err += d));
+        p.on("error", rejectCall);
+        p.on("exit", (code) => resolveCall({ code, out: out.trim(), err: err.trim() }));
+      });
+    const oneShotDir = mkdtempSync(join(tmpdir(), "xh-oneshot-"));
+    const coordDir = join(oneShotDir, "xh-oneshot-coord");
+    mkdirSync(coordDir);
+    const DEAD_PID = 2147483646;
+    const osDb = await openDatabase(DB_PATH);
+    const rowOf = (name) => osDb.get("SELECT role, pid, last_seen_at, permission_mode FROM agents WHERE name = ?", name);
+    const prevRole = process.env.X_HARNESS_ROLE;
+    const prevName = process.env.X_HARNESS_NAME;
+    try {
+      // 1a. Coordinator role from the env: a new handle registers as solo.
+      const fromEnv = await runOneShot(["inbox_whoami", "--name", "oneshot-env"], {
+        X_HARNESS_ROLE: "coordinator",
+        X_HARNESS_WORKSTREAM: "oneshot-ws",
+      });
+      assert.equal(fromEnv.code, 0, fromEnv.err);
+      assert.equal(JSON.parse(fromEnv.out).role, "solo");
+      assert.equal(rowOf("oneshot-env").role, "solo");
+      assert.equal(osDb.get("SELECT owner_agent FROM workstreams WHERE owner_agent = ?", "oneshot-env"), null);
+
+      // 1b. Coordinator role from a `*-coord` folder: a new handle registers as solo.
+      const fromCwd = await runOneShot(["inbox_whoami", "--name", "oneshot-cwd"], {}, coordDir);
+      assert.equal(fromCwd.code, 0, fromCwd.err);
+      assert.equal(JSON.parse(fromCwd.out).role, "solo");
+      assert.equal(rowOf("oneshot-cwd").role, "solo");
+      // No --name: acts as solo and registers nothing.
+      const noName = await runOneShot(["inbox_whoami"], { X_HARNESS_ROLE: "coordinator" }, coordDir);
+      assert.equal(noName.code, 0, noName.err);
+      const noNameJson = JSON.parse(noName.out);
+      assert.equal(noNameJson.role, "solo");
+      assert.equal(rowOf(noNameJson.name), null);
+      // An explicit --role still wins.
+      const explicit = await runOneShot(["inbox_whoami", "--name", "oneshot-explicit", "--role", "coordinator"], {}, coordDir);
+      assert.equal(explicit.code, 0, explicit.err);
+      assert.equal(rowOf("oneshot-explicit").role, "coordinator");
+
+      // 2. The real coordinator session (MCP, no CLI flag) keeps its role, from env and from cwd.
+      process.env.X_HARNESS_ROLE = "coordinator";
+      const realEnv = createInboxSession(osDb, { name: "oneshot-real-env", harness: "claude", workstream: null });
+      assert.equal(realEnv.role, "coordinator");
+      delete process.env.X_HARNESS_ROLE;
+      const realCwd = createInboxSession(osDb, { name: "oneshot-real-cwd", harness: "claude", cwd: coordDir, workstream: null });
+      assert.equal(realCwd.role, "coordinator");
+      assert.equal(rowOf("oneshot-real-cwd").role, "coordinator");
+
+      // 3. A coordinator restarting over its own stale row (dead pid) keeps the role.
+      createInboxSession(osDb, { name: "oneshot-restart", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
+      assert.equal(rowOf("oneshot-restart").pid, DEAD_PID);
+      const restarted = createInboxSession(osDb, { name: "oneshot-restart", harness: "claude", cwd: coordDir, workstream: null });
+      assert.equal(restarted.name, "oneshot-restart");
+      assert.equal(restarted.role, "coordinator");
+      assert.equal(rowOf("oneshot-restart").pid, process.pid);
+
+      // 4. A live session holding the name keeps it: the call acts as it and changes nothing.
+      const setSeen = (name, at) => osDb.run("UPDATE agents SET last_seen_at = ? WHERE name = ?", at, name);
+      const seenAt = Date.now() - 60_000;
+      setSeen("oneshot-real-cwd", seenAt);
+      const liveBefore = rowOf("oneshot-real-cwd");
+      const asLive = await runOneShot(["inbox_whoami", "--name", "oneshot-real-cwd"]);
+      assert.equal(asLive.code, 0, asLive.err);
+      assert.equal(JSON.parse(asLive.out).role, "coordinator");
+      assert.deepEqual(rowOf("oneshot-real-cwd"), liveBefore);
+
+      // 5. --permission-mode with no --name (name from X_HARNESS_NAME) rewrites no row, live or stale.
+      const pmLive = await runOneShot(["inbox_whoami", "--permission-mode", "plan"], { X_HARNESS_NAME: "oneshot-real-cwd" });
+      assert.equal(pmLive.code, 0, pmLive.err);
+      assert.deepEqual(rowOf("oneshot-real-cwd"), liveBefore);
+      createInboxSession(osDb, { name: "oneshot-stale", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
+      setSeen("oneshot-stale", seenAt);
+      const staleBefore = rowOf("oneshot-stale");
+      assert.equal(staleBefore.role, "coordinator");
+      const pmStale = await runOneShot(["inbox_whoami", "--permission-mode", "plan"], { X_HARNESS_NAME: "oneshot-stale" });
+      assert.equal(pmStale.code, 0, pmStale.err);
+      assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
+
+      // 6. A call naming a stale coordinator row leaves its pid and last_seen_at alone.
+      const asStale = await runOneShot(["inbox_whoami", "--name", "oneshot-stale"], {}, coordDir);
+      assert.equal(asStale.code, 0, asStale.err);
+      assert.equal(JSON.parse(asStale.out).role, "coordinator");
+      assert.deepEqual(rowOf("oneshot-stale"), staleBefore);
+    } finally {
+      if (prevRole === undefined) delete process.env.X_HARNESS_ROLE;
+      else process.env.X_HARNESS_ROLE = prevRole;
+      if (prevName === undefined) delete process.env.X_HARNESS_NAME;
+      else process.env.X_HARNESS_NAME = prevName;
+      osDb.run("DELETE FROM agents WHERE name LIKE 'oneshot-%' OR name LIKE 'cli-xh-oneshot%'");
+      osDb.close();
+      rmSync(oneShotDir, { recursive: true, force: true });
+    }
+  }
+
   // 16i. Harness-reported permission_mode is recorded on the agents row (Claude hook payload)
   assert.equal(lowerPermissionMode(null, "auto"), "auto");
   assert.equal(lowerPermissionMode("full", "plan"), "plan");

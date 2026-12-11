@@ -306,7 +306,7 @@ export function createInboxSession(db, opts = {}) {
   const isDelegatedChild = Boolean(process.env.X_HARNESS_DELEGATE_TASK_ID);
   const envName =
     opts.name !== undefined
-      ? sanitizeSegment(opts.name, MAX_HANDLE_LEN - 4)
+      ? sanitizeSegment(opts.name, opts.oneShot ? MAX_HANDLE_LEN : MAX_HANDLE_LEN - 4)
       : !isDelegatedChild && process.env.X_HARNESS_NAME
         ? sanitizeSegment(process.env.X_HARNESS_NAME, MAX_HANDLE_LEN - 4)
         : "";
@@ -328,6 +328,17 @@ export function createInboxSession(db, opts = {}) {
     myRole = "builder";
   }
   const isCoordinatorRole = (role) => role === "coordinator" || role === "orchestrator";
+  // A one-shot `x-harness call` borrows a name for one tool call. It acts as the row already
+  // under that name, if any; otherwise it never claims coordinator or orchestrator from the
+  // folder or the env. Only an explicit role (flag or tool argument) says otherwise.
+  const oneShotRow = opts.oneShot
+    ? db.get("SELECT role, workstream, permission_mode FROM agents WHERE name = ?", myName) ?? null
+    : null;
+  if (opts.oneShot && !(opts.role && VALID_ROLES.has(opts.role))) {
+    if (oneShotRow && VALID_ROLES.has(oneShotRow.role)) myRole = oneShotRow.role;
+    else if (isCoordinatorRole(myRole)) myRole = "solo";
+    if (isDelegatedChild && isCoordinatorRole(myRole)) myRole = "builder";
+  }
   // A builder whose project key reports to an `_ops/<ws>` coordinator joins `_ops/<ws>`, so its
   // board items, PRs and triage rows land where that coordinator reads. Coordinators keep theirs.
   const attachWs = (key, role = myRole) =>
@@ -378,6 +389,7 @@ export function createInboxSession(db, opts = {}) {
       : envWs
         ? startupWs(envWs)
         : inferredWs();
+  if (oneShotRow && opts.workstream === undefined) myWorkstream = oneShotRow.workstream || null;
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -387,6 +399,12 @@ export function createInboxSession(db, opts = {}) {
   // The mode the harness reported most recently (hook-written). Kept apart from
   // myPermissionMode, which is the recorded ceiling and is written back by registerSelf.
   let myLivePermissionMode = null;
+  if (oneShotRow) {
+    myPermissionMode = lowerPermissionMode(
+      myPermissionMode,
+      safeNormalizePermissionMode(oneShotRow.permission_mode)
+    );
+  }
   const sessionStartedAt = Date.now();
 
   // Another process (the harness hook) can lower the recorded ceiling on this session's
@@ -1178,6 +1196,10 @@ export function createInboxSession(db, opts = {}) {
     },
     get permissionMode() {
       return syncPermissionFromDb({ strict: true });
+    },
+    // A one-shot session found a row under its name and acts as it without re-registering.
+    get actsAsExistingRow() {
+      return Boolean(oneShotRow);
     },
     whoami,
     registerSelf,

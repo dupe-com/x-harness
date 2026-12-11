@@ -2425,10 +2425,15 @@ export async function runCall(argv) {
       harness,
       cwd,
       role,
+      name: handle,
+      permissionMode: cliPermissionMode,
       autoRegister: false,
+      oneShot: true,
     });
-    if (handle || role || cliPermissionMode) {
-      session.registerSelf(handle || session.name, undefined, {
+    // A row already under this name (live or stale) is used as it is: no new pid, no
+    // last_seen bump, no takeover. Only an explicit --role registers over it.
+    if (role || ((handle || cliPermissionMode) && !session.actsAsExistingRow)) {
+      session.registerSelf(session.name, undefined, {
         role,
         permissionMode: cliPermissionMode,
       });
