@@ -3083,12 +3083,12 @@ try {
       assert.equal(keepCap.code, 0, keepCap.err);
       assert.equal(rowOf("oneshot-pm-keep").permission_mode, "plan");
 
-      // 12. In process: the borrowed row's modes only narrow the call, a vanished row widens
-      // nothing, and the call never touches the row's last_seen_at or watcher.
-      osDb.run("UPDATE agents SET permission_mode = 'auto', live_permission_mode = NULL, watcher_pid = ? WHERE name = 'oneshot-ws-owner'", DEAD_PID);
+      // 12. In process: the call's ceiling is its own (env), never the row's, and it never
+      // touches the row's last_seen_at or watcher.
+      osDb.run("UPDATE agents SET permission_mode = 'auto', live_permission_mode = 'plan', watcher_pid = ? WHERE name = 'oneshot-ws-owner'", DEAD_PID);
       setSeen("oneshot-ws-owner", seenAt);
       const prevPm = process.env.X_HARNESS_PERMISSION_MODE;
-      process.env.X_HARNESS_PERMISSION_MODE = "full";
+      process.env.X_HARNESS_PERMISSION_MODE = "plan";
       let borrower;
       try {
         borrower = createInboxSession(osDb, { name: "oneshot-ws-owner", oneShot: true, autoRegister: false });
@@ -3098,20 +3098,22 @@ try {
       }
       assert.equal(borrower.borrowsRow, true);
       assert.equal(borrower.role, "coordinator");
-      assert.equal(borrower.permissionMode, "auto");
-      osDb.run("UPDATE agents SET live_permission_mode = 'plan' WHERE name = 'oneshot-ws-owner'");
       assert.equal(borrower.permissionMode, "plan");
+      const unflagged = createInboxSession(osDb, { name: "oneshot-ws-owner", oneShot: true, autoRegister: false });
+      assert.equal(unflagged.permissionMode, null);
       borrower.touchSelf();
       await borrower.waitForMessages({ timeoutSeconds: 1, pollMs: 50 });
       const ownerRow = osDb.get("SELECT last_seen_at, watcher_pid FROM agents WHERE name = 'oneshot-ws-owner'");
       assert.equal(ownerRow.last_seen_at, seenAt);
       assert.equal(ownerRow.watcher_pid, DEAD_PID);
-      const savedOwner = osDb.get("SELECT * FROM agents WHERE name = 'oneshot-ws-owner'");
-      osDb.run("DELETE FROM agents WHERE name = 'oneshot-ws-owner'");
-      assert.equal(borrower.permissionMode, "plan");
-      const cols = Object.keys(savedOwner);
-      osDb.run(`INSERT INTO agents (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...cols.map((c) => savedOwner[c]));
       void wsOwner;
+
+      // 12b. Clearing the ceiling with --permission-mode none is refused, for any name.
+      const clearPm = await runOneShot(["inbox_whoami", "--name", "oneshot-stale", "--permission-mode", "none"], {
+        X_HARNESS_PERMISSION_MODE: "plan",
+      });
+      assert.notEqual(clearPm.code, 0);
+      assert.match(clearPm.err, /cannot clear permission_mode ceiling "plan"/);
 
       // 13. An invalid --name is refused, not swapped for the default name.
       const badName = await runOneShot(["inbox_whoami", "--name", "*"]);

@@ -408,9 +408,15 @@ export function createInboxSession(db, opts = {}) {
   // myPermissionMode, which is the recorded ceiling and is written back by registerSelf.
   let myLivePermissionMode = null;
   // One ceiling for the whole one-shot call: a requested mode is checked against the env's
-  // (or the "ask" default) up front, and nothing later widens it.
+  // (or the "ask" default) up front, and nothing later widens it. Like a session that keeps
+  // its own id, the call's ceiling never comes from another session's row.
   if (opts.oneShotPermissionMode !== undefined) {
     const requested = normalizePermissionMode(opts.oneShotPermissionMode);
+    if (requested === null && myPermissionMode !== null) {
+      throw new Error(
+        `Permission escalation denied for x-harness call: cannot clear permission_mode ceiling "${myPermissionMode}".`
+      );
+    }
     if (requested !== null) {
       assertPermissionCeiling(myPermissionMode ?? "ask", requested, "x-harness call");
       myPermissionMode = requested;
@@ -424,18 +430,6 @@ export function createInboxSession(db, opts = {}) {
   // `strict` (used before wake/delegation ceiling checks) fails closed when the row cannot be read.
   function syncPermissionFromDb({ strict = false, ownRow } = {}) {
     try {
-      if (borrowed) {
-        // The borrowed row's modes only ever narrow this call; a missing row changes nothing.
-        const row = db.get("SELECT permission_mode, live_permission_mode FROM agents WHERE name = ?", myName);
-        if (row) {
-          myPermissionMode = lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(row.permission_mode));
-          myLivePermissionMode = lowerPermissionMode(
-            myLivePermissionMode,
-            safeNormalizePermissionMode(row.live_permission_mode)
-          );
-        }
-        return outgoingPermissionCeiling(myPermissionMode, myLivePermissionMode);
-      }
       const row =
         ownRow !== undefined
           ? ownRow
@@ -889,8 +883,7 @@ export function createInboxSession(db, opts = {}) {
           `Permission check failed: could not read this session's permission_mode (${err?.message || err}).`
         );
       }
-      // While borrowing a row, syncPermissionFromDb reads that row by name instead.
-      const ownRow = borrowed ? undefined : pair.find((r) => r.id === sessionId) ?? null;
+      const ownRow = pair.find((r) => r.id === sessionId) ?? null;
       const target = pair.find((r) => r.id === recipientRow.id) ?? recipientRow;
       const outgoing = syncPermissionFromDb({ strict: true, ownRow });
       if (outgoing) {
