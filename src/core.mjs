@@ -331,10 +331,7 @@ export function createInboxSession(db, opts = {}) {
     myRole = "builder";
   }
   const isCoordinatorRole = (role) => role === "coordinator" || role === "orchestrator";
-  // A one-shot `x-harness call` never claims coordinator or orchestrator from the folder or
-  // the env; only an explicit (valid) role does.
   const explicitRole = Boolean(opts.role && VALID_ROLES.has(opts.role));
-  if (opts.oneShot && !explicitRole && isCoordinatorRole(myRole)) myRole = "solo";
   // A builder whose project key reports to an `_ops/<ws>` coordinator joins `_ops/<ws>`, so its
   // board items, PRs and triage rows land where that coordinator reads. Coordinators keep theirs.
   const attachWs = (key, role = myRole) =>
@@ -385,6 +382,10 @@ export function createInboxSession(db, opts = {}) {
       : envWs
         ? startupWs(envWs)
         : inferredWs();
+  // A one-shot `x-harness call` never claims coordinator or orchestrator from the folder or
+  // the env; only an explicit (valid) role does. Demoted after the workstream is worked out,
+  // so the call keeps the board the folder's role would have used.
+  if (opts.oneShot && !explicitRole && isCoordinatorRole(myRole)) myRole = "solo";
   let myState = "idle";
   let myStateNote = null;
   let myPrUrl = null;
@@ -551,12 +552,13 @@ export function createInboxSession(db, opts = {}) {
           );
         }
         // A one-shot call never takes over (or demotes) a stale coordinator or orchestrator row
-        // unless a valid role is given explicitly.
+        // unless a valid role is given explicitly and the role actually written (after the
+        // delegated-child clamp) is still coordinator or orchestrator.
         if (
           opts.oneShot &&
-          !explicitRole &&
-          !(meta.role !== undefined && VALID_ROLES.has(meta.role)) &&
-          isCoordinatorRole(existing.role)
+          isCoordinatorRole(existing.role) &&
+          ((!explicitRole && !(meta.role !== undefined && VALID_ROLES.has(meta.role))) ||
+            !isCoordinatorRole(nextRole))
         ) {
           throw new Error(
             `Handle "${clean}" is a stale ${existing.role} row. A one-shot call won't take it over; pass --role (or a role argument) to do that.`

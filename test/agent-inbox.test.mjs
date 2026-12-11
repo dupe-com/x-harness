@@ -3078,6 +3078,31 @@ try {
       assert.notEqual(rowOf("oneshot-stale").pid, DEAD_PID);
       assert.equal(rowOf("oneshot-stale").role, "coordinator");
 
+      // 7b. A delegated child cannot demote a stale coordinator row, even with --role coordinator.
+      createInboxSession(osDb, { name: "oneshot-stale-2", harness: "claude", cwd: coordDir, workstream: null, pid: DEAD_PID });
+      const stale2Before = rowOf("oneshot-stale-2");
+      const childDemote = await runOneShot(["inbox_whoami", "--name", "oneshot-stale-2", "--role", "coordinator"], {
+        X_HARNESS_DELEGATE_TASK_ID: "del-oneshot-child",
+      });
+      assert.notEqual(childDemote.code, 0);
+      assert.match(childDemote.err, /stale coordinator row/);
+      assert.deepEqual(rowOf("oneshot-stale-2"), stale2Before);
+
+      // 7c. A hand-run call from a coordinator folder keeps that folder's own project board, as
+      // on main, even when an `_ops/<ws>` coordinator exists.
+      createInboxSession(osDb, { name: "oneshot-ops-coord", harness: "claude", project: "_ops", workstream: "_ops/oneshotrt", role: "coordinator" });
+      process.env.X_HARNESS_ROLE = "coordinator";
+      let handRun;
+      try {
+        handRun = createInboxSession(osDb, { harness: "cli", oneShot: true, autoRegister: false, project: "oneshotproj", workstream: "oneshotproj/oneshotrt" });
+      } finally {
+        delete process.env.X_HARNESS_ROLE;
+      }
+      assert.equal(handRun.role, "solo");
+      assert.equal(handRun.whoami().workstream, "oneshotproj/oneshotrt");
+      await createToolDispatcher(osDb, handRun)("coord_board", { append: "hand-run note" });
+      assert.equal(osDb.get("SELECT workstream FROM board_events WHERE body = 'hand-run note'").workstream, "oneshotproj/oneshotrt");
+
       // 8. A delegated child naming a live session is refused; an invalid --name is refused.
       const childAsParent = await runOneShot(["inbox_whoami", "--name", "oneshot-real-cwd"], {
         X_HARNESS_DELEGATE_TASK_ID: "del-oneshot-child",
@@ -3093,7 +3118,8 @@ try {
       if (prevName === undefined) delete process.env.X_HARNESS_NAME;
       else process.env.X_HARNESS_NAME = prevName;
       osDb.run("DELETE FROM agents WHERE name LIKE 'oneshot-%' OR name LIKE 'cli-xh-oneshot%'");
-      osDb.run("DELETE FROM workstreams WHERE name LIKE '%oneshot-%'");
+      osDb.run("DELETE FROM workstreams WHERE name LIKE '%oneshot%'");
+      osDb.run("DELETE FROM board_events WHERE workstream LIKE '%oneshot%'");
       osDb.close();
       rmSync(oneShotDir, { recursive: true, force: true });
     }
