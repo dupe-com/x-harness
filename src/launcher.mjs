@@ -6,7 +6,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { agyRemoteControlEnabled, promptMarker, spawnRemoteControlWaiter } from "./agy-remote-control.mjs";
 import { sanitizeSegment } from "./core.mjs";
@@ -15,6 +16,7 @@ import {
   detectGitContext,
   inferRole,
   inferWorkstreamKey,
+  sleepSyncMs,
   workstreamBare,
   workstreamEmoji,
   worktreeRootOf,
@@ -447,6 +449,7 @@ export function findTmuxPlacement(plan, runner = spawnSync) {
   const clean = (text) => text.toLowerCase().replace(/^[^\p{L}\p{N}]+/u, "");
   // A tab holding a "<ws>-coord" pane is that workstream's coordinator tab, whatever the
   // tab is called; a tab with no such pane counts by its name, "<ws> Coordinator".
+  // <ws> may hold ".", "_" and "-" (chat-auth-coord is chat-auth's coordinator).
   const coordOf = new Map();
   // Leftover shells: a pane titled user@host, or untitled.
   const shells = new Map();
@@ -455,7 +458,7 @@ export function findTmuxPlacement(plan, runner = spawnSync) {
     const [id, ...title] = line.split("\t");
     if (!id) continue;
     if (!title.join("").trim() || title.join("").includes("@")) shells.set(id, (shells.get(id) || 0) + 1);
-    const m = clean(title.join("\t")).replace(/^feature\//, "").match(/^([\p{L}\p{N}]+)-coord(?![\p{L}\p{N}-])/u);
+    const m = clean(title.join("\t")).replace(/^feature\//, "").match(/^([\p{L}\p{N}._-]+?)-coord(?![\p{L}\p{N}._-])/u);
     if (m && !coordOf.has(id)) coordOf.set(id, m[1]);
   }
   const tabs = [];
@@ -475,14 +478,64 @@ export function findTmuxPlacement(plan, runner = spawnSync) {
   const emoji = workstreamEmoji(plan.workstream);
   return {
     // Tabs with room, in tab order; each is tried until one takes the split. A leftover
-    // shell doesn't use up a place, but only one extra pane fits.
-    split: tabs.filter((t) => t.panes - t.shells < max && t.panes <= max).map((t) => t.id),
+    // shell doesn't use up a place, but only one extra pane fits. A cap of 1 means no
+    // splits at all, leftover shell or not.
+    split: max === 1 ? [] : tabs.filter((t) => t.panes - t.shells < max && t.panes <= max).map((t) => t.id),
     after: tabs[tabs.length - 1].id,
     title: `${emoji} ${ws} builders ${top + 1}`.trim(),
   };
 }
 
+const TMUX_LOCK_STALE_MS = 10_000;
+const TMUX_LOCK_WAIT_MS = 5_000;
+
+/**
+ * Runs fn holding a lock file for the tmux session, so two launches at once can't
+ * both find the same free place in a tab and overfill it. A lock older than 10s was
+ * left by a launch that died; after 5s of waiting the launch goes ahead without it.
+ */
+function withTmuxPlacementLock(session, fn) {
+  const file = join(tmpdir(), `x-harness-tmux-${String(session).replace(/[^a-zA-Z0-9_.-]+/g, "_")}.lock`);
+  const deadline = Date.now() + TMUX_LOCK_WAIT_MS;
+  let held = false;
+  for (;;) {
+    try {
+      writeFileSync(file, String(process.pid), { flag: "wx" });
+      held = true;
+      break;
+    } catch {
+      // held by another launch, or the temp dir is not writable
+    }
+    try {
+      if (Date.now() - statSync(file).mtimeMs > TMUX_LOCK_STALE_MS) {
+        rmSync(file, { force: true });
+        continue;
+      }
+    } catch {
+      // released meanwhile
+    }
+    if (Date.now() >= deadline) break;
+    sleepSyncMs(25);
+  }
+  try {
+    return fn();
+  } finally {
+    if (held) {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 function placeInTmux(plan) {
+  if (plan.role !== "builder" || !plan.tmux_session) return null;
+  return withTmuxPlacementLock(plan.tmux_session, () => placeInTmuxLocked(plan));
+}
+
+function placeInTmuxLocked(plan) {
   const placement = findTmuxPlacement(plan);
   if (!placement) return null;
   for (const windowId of placement.split) {

@@ -1454,6 +1454,21 @@ try {
     assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(3, ["chat-coord", "chat-a", "me@host:~"]))?.split, ["@7"]);
     assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(3, ["chat-coord", "chat-a", "chat-b"]))?.split, []);
     assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(4, ["chat-coord", "chat-a", "me@host:~", "me@host:~"]))?.split, []);
+    // A workstream name may hold hyphens: chat-auth-coord is chat-auth's coordinator, not chat's.
+    const hyphenated = tmuxWindows([["@9", "1", "Opstest Coordinator"]], [["@9", "✳ feature/chat-auth-coord"]]);
+    assert.deepEqual(findTmuxPlacement({ ...builderPlan, workstream: "chat-auth" }, hyphenated)?.split, ["@9"]);
+    assert.equal(findTmuxPlacement(builderPlan, hyphenated), null);
+    assert.equal(findTmuxPlacement({ ...builderPlan, workstream: "opstest" }, hyphenated), null);
+    // A cap of 1 turns splitting off, even when the coordinator tab holds only a leftover shell.
+    const savedMaxPanes = process.env.X_HARNESS_TMUX_MAX_PANES;
+    process.env.X_HARNESS_TMUX_MAX_PANES = "1";
+    try {
+      assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(1, ["me@host:~"]))?.split, []);
+      assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(2, ["chat-coord", "me@host:~"]))?.split, []);
+    } finally {
+      if (savedMaxPanes === undefined) delete process.env.X_HARNESS_TMUX_MAX_PANES;
+      else process.env.X_HARNESS_TMUX_MAX_PANES = savedMaxPanes;
+    }
     assert.equal(
       findTmuxPlacement({ ...builderPlan, role: "coordinator" }, tmuxWindows([["@2", "1", "chat Coordinator"]])),
       null

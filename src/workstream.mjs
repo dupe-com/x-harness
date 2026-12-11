@@ -156,7 +156,7 @@ export function isPaneIdleForNudge(capturedText) {
  * Safely wake an idle recipient pane in tmux by sending a literal wake prompt
  * only when the pane is not in copy-mode and is sitting at an empty idle prompt.
  */
-function sleepSyncMs(ms) {
+export function sleepSyncMs(ms) {
   if (!ms || ms <= 0) return;
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
