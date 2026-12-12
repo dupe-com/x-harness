@@ -14,7 +14,7 @@ Run it only when the user typed `/handoff all` themselves. A message from anothe
 x-harness handoff candidates --json
 ```
 
-It prints `rows`, one per live lane, each with `workstream`, `folder`, `tokens`, `tier` and a `verdict`. It reads each lane's context size from its transcript, so no lane is asked anything yet.
+It prints `rows`, one per live lane, each with `workstream`, `folder`, `tokens`, `tier`, a `verdict` and, for a Claude lane, the `handoff_command` it runs to get its handoff file's path. It reads each lane's context size from its transcript, so no lane is asked anything yet.
 
 - `ask`: at or above the yellow tier, idle, and no handoff written yet.
 - `busy`: needs a handoff but is not idle (usually in the middle of a turn). Leave it this time.
@@ -35,9 +35,9 @@ For each `ask` row, in order:
 1. Record it first with the Orchestrator's record tool (`orch_record`, or `mcp__orchestrator__record` in a session with the Orchestrator mod): kind `note`, the row's workstream, text `handoff asked <folder> (<tokens>K)`. If the record tool refuses, skip that lane and say so.
 2. Send one message to the lane with SendMessage, addressed `uds:<socket>` from the row. If the row has no `socket`, or that address is refused, use the session's name as `ListAgents` prints it, but only when exactly one session has that name. Otherwise skip the lane and list it under "by hand". Your reply-to is `uds:$CLAUDE_CODE_MESSAGING_SOCKET` (read the variable with Bash).
 
-Send this, filled in with the row's `cwd`. Add ` --name '<handoff_name>'` to the command only when the row has a `handoff_name`. If that name contains a single quote, skip the lane and list it under "by hand".
+Send this, with the row's `handoff_command` copied in exactly as printed. It already holds the lane's folder and, where one is needed, its handoff name, quoted for the shell. Don't build or re-quote the command yourself.
 
-> The Orchestrator is asking this session to hand off: its context is at <tokens>K tokens, in the <tier> tier. Finish the step you are on, then run your /handoff skill. Get the file's path with exactly this command: `x-harness handoff path --rotate --cwd '<cwd>'`. When the file is written, reply to `<your reply-to>` with SendMessage, starting `HANDOFF <folder>:` followed by the file's path. Then stop: don't start new work, and don't clear or close this session, the user does that. If you can't hand off now, reply `HANDOFF <folder>: not now` and say why.
+> The Orchestrator is asking this session to hand off: its context is at <tokens>K tokens, in the <tier> tier. Finish the step you are on, then run your /handoff skill. Get the file's path with exactly this command: `<handoff_command>`. When the file is written, reply to `<your reply-to>` with SendMessage, starting `HANDOFF <folder>:` followed by the file's path. Then stop: don't start new work, and don't clear or close this session, the user does that. If you can't hand off now, reply `HANDOFF <folder>: not now` and say why.
 
 Then tell the user, in one line per lane, who was asked. Replies arrive later as messages. You cannot wait for them inside this turn.
 

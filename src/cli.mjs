@@ -966,8 +966,16 @@ export async function runHandoff(argv) {
     let registered = [];
     let registeredFailed = false;
     try {
-      const db = await openDatabase(resolveDbPath());
-      registered = listWorkstreamSessions(db, {}).sessions;
+      // Read-only: an inventory must not create the database or change its tables. No database
+      // means nobody has registered.
+      const db = await openDatabase(resolveDbPath(), { readOnly: true });
+      if (db) {
+        try {
+          registered = listWorkstreamSessions(db, {}).sessions;
+        } finally {
+          db.close();
+        }
+      }
     } catch {
       registeredFailed = true;
     }

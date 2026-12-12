@@ -56,6 +56,7 @@ import {
   ancestorPids,
   contextTokensFromTranscript,
   formatHandoffCandidates,
+  handoffPathCommand,
   listHandoffCandidates,
 } from "../src/handoff-all.mjs";
 import {
@@ -1962,6 +1963,47 @@ try {
     assert.ok(partial.problems[0].includes("910001.json"));
     rmSync(join(hcCfg, "sessions", "910001.json"));
     assert.equal(listHandoffCandidates({ ...hcOpts, registeredFailed: true }).incomplete, true);
+
+    // A live non-Claude session with no workstream is counted as outside, not dropped.
+    const withStray = listHandoffCandidates({
+      ...hcOpts,
+      registered: [...hcOpts.registered, { online: true, harness: "codex", workstream: null, name: "codex-stray", pid: 5, cwd: hcHome }],
+    });
+    const noStray = listHandoffCandidates(hcOpts);
+    assert.equal(withStray.outside, noStray.outside + 1);
+    assert.equal(withStray.rows.length, noStray.rows.length, "it adds no row");
+
+    // The lane's command comes ready-quoted: a single quote in a folder or a name can't break out.
+    assert.equal(
+      byFolder["frag-ask"].handoff_command,
+      `x-harness handoff path --rotate --cwd '${byFolder["frag-ask"].cwd}'`
+    );
+    assert.equal(byFolder["frag-x"].handoff_command, null);
+    assert.equal(namedRow.handoff_command, `x-harness handoff path --rotate --cwd '${sharedLane.cwd}' --name 'Ops Coord'`);
+    const quoteCmd = handoffPathCommand("/w/it's here", "Bob's lane");
+    assert.equal(quoteCmd, `x-harness handoff path --rotate --cwd '/w/it'\\''s here' --name 'Bob'\\''s lane'`);
+    const echoed = spawnSync("sh", ["-c", quoteCmd.replace("x-harness handoff path --rotate", "printf '%s\\n'")], { encoding: "utf8" });
+    assert.equal(echoed.stdout, "--cwd\n/w/it's here\n--name\nBob's lane\n");
+
+    // `handoff candidates` only reads: no database means no registrations, and none is created.
+    const roDir = join(hcHome, "no-data-yet");
+    const roDb = join(roDir, "state.db");
+    assert.equal(await openDatabase(roDb, { readOnly: true }), null);
+    const roEnv = { ...process.env, HOME: join(hcHome, "empty-home"), X_HARNESS_DB: roDb };
+    delete roEnv.CLAUDE_CONFIG_DIR;
+    delete roEnv.AGENT_INBOX_DB;
+    mkdirSync(roEnv.HOME, { recursive: true });
+    const roRun = spawnSync(process.execPath, [BIN, "handoff", "candidates", "--json"], { env: roEnv, encoding: "utf8" });
+    assert.equal(roRun.status, 0, roRun.stderr);
+    assert.equal(JSON.parse(roRun.stdout).incomplete, false);
+    assert.equal(existsSync(roDir), false, "the inventory did not create the data folder");
+    // An existing database is opened without changing it.
+    const rwDb = await openDatabase(join(hcHome, "ro-check", "state.db"));
+    rwDb.close();
+    const roOpen = await openDatabase(rwDb.path, { readOnly: true });
+    assert.deepEqual(listWorkstreamSessions(roOpen, {}).sessions, []);
+    assert.throws(() => roOpen.exec("CREATE TABLE ro_probe (x INTEGER)"));
+    roOpen.close();
 
     const table = formatHandoffCandidates(hc);
     assert.ok(table.includes("repo/frag"));

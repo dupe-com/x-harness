@@ -273,18 +273,29 @@ function applyAdditiveMigrations(raw) {
   `);
 }
 
-export async function openDatabase(dbPath = resolveDbPath()) {
-  mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+/**
+ * Opens the state database. `readOnly` is for inventory commands: it returns null when the file
+ * does not exist, and otherwise opens it without creating a folder, a table or a column.
+ */
+export async function openDatabase(dbPath = resolveDbPath(), { readOnly = false } = {}) {
+  if (readOnly && !existsSync(dbPath)) return null;
+  if (!readOnly) mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
 
   let raw;
   const isBun = typeof globalThis.Bun !== "undefined";
 
   if (isBun) {
     const { Database } = await import("bun:sqlite");
-    raw = new Database(dbPath, { create: true });
+    raw = new Database(dbPath, readOnly ? { readonly: true } : { create: true });
   } else {
     const { DatabaseSync } = await import("node:sqlite");
-    raw = new DatabaseSync(dbPath);
+    raw = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+  }
+
+  if (readOnly) {
+    // query_only also covers a Node too old to know the readOnly option.
+    raw.exec("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;");
+    return wrapDatabase(raw, dbPath);
   }
 
   try {
@@ -309,6 +320,10 @@ export async function openDatabase(dbPath = resolveDbPath()) {
     }
   }
 
+  return wrapDatabase(raw, dbPath);
+}
+
+function wrapDatabase(raw, dbPath) {
   return {
     path: dbPath,
     exec(sql) {

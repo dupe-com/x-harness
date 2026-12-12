@@ -107,6 +107,17 @@ export function readTranscriptContext(filePath, { tailBytes = TAIL_BYTES } = {})
   }
 }
 
+/** One shell word: single-quoted, with each single quote inside written as '\''. */
+export function shellQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+/** The command a lane runs to get its handoff file's path, with its folder and name already quoted. */
+export function handoffPathCommand(cwd, handoffName = null) {
+  const name = handoffName ? ` --name ${shellQuote(handoffName)}` : "";
+  return `x-harness handoff path --rotate --cwd ${shellQuote(cwd)}${name}`;
+}
+
 /** Process ids above this one, nearest first: the session that ran the command is among them. */
 export function ancestorPids(pid = process.ppid, { runner = spawnSync, depth = 12 } = {}) {
   const out = [];
@@ -297,6 +308,7 @@ export function listHandoffCandidates({
       tokens,
       tier,
       handoff_name: handoffName,
+      handoff_command: handoffPathCommand(cwd, handoffName),
       handoff: found
         ? { path: found.path, age_minutes: found.age_minutes, consumed: found.consumed, title: found.title }
         : null,
@@ -305,7 +317,11 @@ export function listHandoffCandidates({
 
   const claudePids = new Set(sessions.map((s) => s.pid));
   for (const r of registered) {
-    if (!r || !r.online || r.harness === "claude" || claudePids.has(r.pid) || !r.workstream) continue;
+    if (!r || !r.online || r.harness === "claude" || claudePids.has(r.pid)) continue;
+    if (!r.workstream) {
+      outside += 1;
+      continue;
+    }
     rows.push({
       verdict: "by_hand",
       reason: `a ${r.harness || "non-Claude"} lane: its context size can't be read from here; type /handoff in its tab if it needs one`,
@@ -324,6 +340,7 @@ export function listHandoffCandidates({
       tokens: null,
       tier: null,
       handoff_name: null,
+      handoff_command: null,
       handoff: null,
     });
   }
