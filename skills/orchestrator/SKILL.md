@@ -66,6 +66,10 @@ Always call `orch_record` **before** taking any action so SQLite enforces hard c
   x-harness launch --harness claude --role coordinator --workstream <ws> --cwd <repo-path>
   ```
 
-## 6. Human Rollups (`orch_digest`)
+## 6. Handing Off Full Lanes (`/handoff all`)
+
+When the human types `/handoff all` in the Orchestrator, follow `all.md` in the `handoff` skill. `x-harness handoff candidates --json` lists every live lane with its context size; lanes at or above the yellow tier are asked to write a handoff, and the human clears each tab once its file is written. Never start this yourself, and never clear, close or restart a lane.
+
+## 7. Human Rollups (`orch_digest`)
 
 When the human checks in, call `orch_digest(mark_looked: true)` and open with a concise rollup (<= 10 lines): `Waiting` and `Broken` items first, followed by notable actions taken or newly completed items.

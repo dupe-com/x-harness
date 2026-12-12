@@ -1,12 +1,14 @@
 ---
 name: handoff
-description: Write a handoff document so the next fresh session in this directory (in any harness — Claude Code, Antigravity, Codex, OpenCode, or Cursor) picks the work up automatically once. Use when the user types "/handoff", says they are running out of context or want to continue in a fresh session, or asks to wrap up or hand off unfinished work.
-argument-hint: "What will the next session be used for?"
+description: Write a handoff document so the next fresh session in this directory (in any harness) picks the work up automatically once. Use when the user types "/handoff", says they are running out of context or want a fresh session, or asks to wrap up or hand off unfinished work. In the Orchestrator, a user-typed "/handoff all" asks every lane past the yellow context tier to hand off.
+argument-hint: "[all | what the next session will be used for]"
 ---
 
 # /handoff — compact a session into a cross-harness pickup doc
 
 Write a crisp handoff document summarising the current conversation so the next fresh session in this directory picks it up automatically — whether you reopen in Claude Code, Antigravity (`agy`), Codex, OpenCode, or Cursor.
+
+**`/handoff all`** (the argument is exactly `all`) is a different job: the Orchestrator asks every lane that needs it to hand off. Read `all.md` in this skill's folder and follow it instead of the steps below. Do not write a handoff for this session.
 
 ## 1. Get the canonical path (never derive it by hand)
 

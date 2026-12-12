@@ -33,6 +33,7 @@ import {
   updateWorkstreamStatus,
 } from "./coord.mjs";
 import { openDatabase, resolveDbPath } from "./db.mjs";
+import { formatHandoffCandidates, listHandoffCandidates } from "./handoff-all.mjs";
 import { ALL_TOOLS, createToolDispatcher } from "./mcp-server.mjs";
 import {
   consumeAndFormatHandoffContext,
@@ -958,6 +959,23 @@ export async function runHandoff(argv) {
   const action = flags._[0] || "status";
   const cwd = typeof flags.cwd === "string" ? flags.cwd : process.cwd();
   const sessionName = typeof flags.name === "string" ? flags.name : null;
+
+  // Which live lanes should hand off (the Orchestrator's `/handoff all`). Exits 1 on a partial
+  // list, so it is never mistaken for the whole inventory.
+  if (action === "candidates") {
+    let registered = [];
+    let registeredFailed = false;
+    try {
+      const db = await openDatabase(resolveDbPath());
+      registered = listWorkstreamSessions(db, {}).sessions;
+    } catch {
+      registeredFailed = true;
+    }
+    const result = listHandoffCandidates({ registered, registeredFailed });
+    console.log(flags.json ? JSON.stringify(result, null, 2) : formatHandoffCandidates(result));
+    if (result.incomplete) process.exitCode = 1;
+    return;
+  }
 
   if (action === "path" && flags.rotate) {
     const res = rotateHandoffPath({ cwd, sessionName });

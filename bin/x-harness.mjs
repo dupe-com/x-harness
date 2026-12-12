@@ -97,6 +97,7 @@ Everyday commands:
                                                    Live human-facing message & delivery/read receipt feed
   x-harness memory [status|link|path] [--cwd <d>]  Inspect or link shared repo memory (~/.agents/memory)
   x-harness handoff [status|path --rotate]         Inspect or rotate a cross-harness handoff note
+  x-harness handoff candidates [--json]            List live lanes by context size: which should hand off
   x-harness watch --name <id>                      Block until a message arrives, print JSON, exit 0
   x-harness call <tool> ['<json>'] [--list]        Shell fallback to invoke any x-harness MCP tool directly
   x-harness uninstall [--purge] [--keep-skill]     Remove MCP, hook & skill entries
