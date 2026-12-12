@@ -4,6 +4,7 @@ import {
   cpSync,
   existsSync,
   lstatSync,
+  statSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -50,6 +51,14 @@ import {
   resolveContextThresholds,
 } from "../src/context-tiers.mjs";
 import { openDatabase } from "../src/db.mjs";
+import {
+  claudeConfigDirs,
+  ancestorPids,
+  contextTokensFromTranscript,
+  formatHandoffCandidates,
+  handoffPathCommand,
+  listHandoffCandidates,
+} from "../src/handoff-all.mjs";
 import {
   buildDelegateCommand,
   cancelDelegation,
@@ -1751,6 +1760,265 @@ try {
     assert.equal(existsSync(join(dirname(legacyLatest), ".picked-up")), true);
   } finally {
     rmSync(testHandoffHome, { recursive: true, force: true });
+  }
+
+  // 16b. `handoff candidates`: which live lanes should hand off (the Orchestrator's /handoff all)
+  const hcHome = join(tmpdir(), `x-harness-handoff-all-${process.pid}`);
+  const hcCfg = join(hcHome, ".claude");
+  const hcPersonal = join(hcHome, ".claude-personal");
+  const hcStart = Date.now() - 3 * 3600_000;
+  let hcPid = 900_000;
+  const usageLine = (tokens, extra = {}) =>
+    JSON.stringify({
+      type: "assistant",
+      message: { usage: { input_tokens: 3, cache_read_input_tokens: tokens - 1003, cache_creation_input_tokens: 1000 } },
+      ...extra,
+    });
+  // One live session in <hcHome>/repo/branches/<folder> with a transcript of `lines`.
+  const addLane = (folder, lines, { status = "idle", cfg = hcCfg, name = folder, dir = "branches", extra = {} } = {}) => {
+    const cwd = join(hcHome, "repo", dir, folder);
+    mkdirSync(cwd, { recursive: true });
+    const pid = ++hcPid;
+    const sessionId = `sid-${pid}`;
+    mkdirSync(join(cfg, "sessions"), { recursive: true });
+    writeFileSync(
+      join(cfg, "sessions", `${pid}.json`),
+      JSON.stringify({
+        pid,
+        sessionId,
+        cwd,
+        kind: "interactive",
+        status,
+        name,
+        startedAt: hcStart,
+        messagingSocketPath: `/tmp/hc-${pid}.sock`,
+        ...extra,
+      })
+    );
+    if (lines) {
+      const pdir = join(hcCfg, "projects", claudeProjectSlug(cwd));
+      mkdirSync(pdir, { recursive: true });
+      writeFileSync(join(pdir, `${sessionId}.jsonl`), `${lines.join("\n")}\n`);
+    }
+    return { pid, cwd };
+  };
+  try {
+    const userLine = JSON.stringify({ type: "user", message: { content: "hi" } });
+    const laneAsk = addLane("frag-ask", [userLine, usageLine(50_000), usageLine(250_000)]);
+    addLane("frag-busy", [usageLine(250_000)], { status: "busy", cfg: hcPersonal });
+    addLane("frag-ok", [usageLine(50_000)]);
+    const laneWritten = addLane("frag-written", [usageLine(320_000)]);
+    // Cleared 5 minutes ago in a process that started 3 hours ago: an earlier handoff is not its own.
+    const laneStale = addLane("frag-stale", [usageLine(250_000)], { extra: { sessionSince: Date.now() - 5 * 60_000 } });
+    // Compacted since its last reply: that reply measured the old window.
+    addLane("frag-compacted", [usageLine(376_000), JSON.stringify({ type: "system", subtype: "compact_boundary" })]);
+    addLane("frag-recompacted", [
+      usageLine(376_000),
+      JSON.stringify({ type: "system", subtype: "compact_boundary" }),
+      usageLine(140_000),
+    ]);
+    addLane("frag-waiting", [usageLine(250_000)], { status: "waiting" });
+    addLane("frag-nostatus", [usageLine(250_000)], { status: null });
+    // Two sessions in one folder share one handoff file.
+    addLane("frag-pair", [usageLine(250_000)]);
+    addLane("frag-pair", [usageLine(250_000)]);
+    // A coordinator started in a folder with no workstream of its own, known from the registry.
+    const laneCoord = addLane("coordhome", [usageLine(250_000)], { dir: "elsewhere" });
+    const laneSolo = addLane("solohome", [usageLine(250_000)], { dir: "elsewhere" });
+    // Only a subagent's reply and a synthetic all-zero reply: neither measures the main thread.
+    addLane("frag-unknown", [
+      usageLine(400_000, { isSidechain: true }),
+      JSON.stringify({ type: "assistant", message: { usage: { input_tokens: 0 } } }),
+    ]);
+    addLane("frag-nofile", null);
+    addLane("main", [usageLine(900_000)]);
+    const laneSelf = addLane("orchestrator", [usageLine(210_000)]);
+    // A dead process and a non-interactive session are not lanes.
+    const laneDead = addLane("frag-dead", [usageLine(250_000)]);
+
+    // A handoff written after the session started counts; one from before it does not.
+    const hWritten = rotateHandoffPath({ cwd: laneWritten.cwd, home: hcHome });
+    writeFileSync(hWritten.path, "# Frag written\n\n> Done.\n");
+    const hStale = rotateHandoffPath({ cwd: laneStale.cwd, home: hcHome });
+    writeFileSync(hStale.path, "# Old\n\n> From an earlier session.\n");
+    const tenMinAgo = Math.floor((Date.now() - 10 * 60_000) / 1000);
+    utimesSync(hStale.path, tenMinAgo, tenMinAgo);
+
+    assert.deepEqual(claudeConfigDirs({ home: hcHome, env: {} }), [hcCfg, hcPersonal]);
+
+    const hcWhere = (cwd) => {
+      const folder = cwd.split("/").pop();
+      if (folder === "main" || folder === "coordhome" || folder === "solohome") return { ws: null, key: null, role: "solo" };
+      if (folder === "orchestrator") return { ws: "orchestrator", key: "repo/orchestrator", role: "orchestrator" };
+      return { ws: "frag", key: "repo/frag", role: "builder" };
+    };
+    const hcOpts = {
+      home: hcHome,
+      env: { CLAUDE_PID: String(laneSelf.pid) },
+      thresholds: { yellow: 200_000, red: 300_000 },
+      isAlive: (pid) => pid !== laneDead.pid,
+      where: hcWhere,
+      registered: [
+        { online: true, harness: "agy", workstream: "repo/frag", role: "builder", name: "agy-frag-x", pid: 1, cwd: join(hcHome, "repo", "branches", "frag-x") },
+        { online: false, harness: "agy", workstream: "repo/frag", name: "agy-offline", pid: 2 },
+        { online: true, harness: "claude", workstream: "repo/frag", name: "claude-dup", pid: laneAsk.pid },
+        { online: true, harness: "claude", workstream: "repo/ops", role: "coordinator", name: "claude-ops", pid: 3, cwd: laneCoord.cwd },
+        { online: true, harness: "claude", workstream: "repo/ops", role: "solo", name: "claude-solo", pid: 4, cwd: laneSolo.cwd },
+      ],
+    };
+    const hc = listHandoffCandidates(hcOpts);
+    const byFolder = Object.fromEntries(hc.rows.map((r) => [r.folder, r]));
+    assert.equal(hc.incomplete, false);
+    assert.equal(hc.outside, 2, "the main checkout and a solo session are counted, not listed");
+    assert.equal(byFolder.solohome, undefined, "a solo registration does not make a lane");
+    assert.equal(byFolder.main, undefined);
+    assert.equal(byFolder["frag-dead"], undefined);
+    assert.equal(byFolder["frag-ask"].verdict, "ask");
+    assert.equal(byFolder["frag-ask"].tokens, 250_000);
+    assert.equal(byFolder["frag-ask"].tier, "yellow");
+    assert.equal(byFolder["frag-ask"].workstream, "repo/frag");
+    assert.equal(byFolder["frag-ask"].socket, `/tmp/hc-${laneAsk.pid}.sock`);
+    assert.equal(byFolder["frag-busy"].verdict, "busy");
+    assert.equal(byFolder["frag-busy"].account, hcPersonal);
+    assert.equal(byFolder["frag-ok"].verdict, "ok");
+    assert.equal(byFolder["frag-written"].verdict, "written");
+    assert.equal(byFolder["frag-written"].tier, "red");
+    assert.equal(byFolder["frag-written"].handoff.path, hWritten.path);
+    assert.equal(byFolder["frag-stale"].verdict, "ask", "a handoff from before the last /clear is not this conversation's");
+    assert.equal(byFolder["frag-compacted"].verdict, "unknown");
+    assert.equal(byFolder["frag-compacted"].reason, "it compacted and has not replied since");
+    assert.equal(byFolder["frag-recompacted"].verdict, "ok");
+    assert.equal(byFolder["frag-recompacted"].tokens, 140_000);
+    assert.equal(byFolder["frag-waiting"].verdict, "busy", "only an idle lane is asked");
+    assert.equal(byFolder["frag-waiting"].reason, "not idle (status: waiting)");
+    assert.equal(byFolder["frag-nostatus"].verdict, "busy");
+    const pair = hc.rows.filter((r) => r.folder === "frag-pair");
+    assert.equal(pair.length, 2);
+    assert.ok(pair.every((r) => r.verdict === "by_hand" && r.reason.startsWith("2 sessions share this folder")));
+    assert.equal(byFolder.coordhome.verdict, "ask", "the registry gives a workstream to a lane whose folder has none");
+    assert.equal(byFolder.coordhome.workstream, "repo/ops");
+    assert.equal(byFolder.coordhome.role, "coordinator");
+    assert.equal(byFolder["frag-unknown"].verdict, "unknown");
+    assert.equal(byFolder["frag-unknown"].reason, "no reply in its transcript yet");
+    assert.equal(byFolder["frag-nofile"].verdict, "unknown");
+    assert.equal(byFolder["frag-nofile"].reason, "its transcript was not found");
+    assert.equal(byFolder.orchestrator.verdict, "self", "the asking session is never asked");
+    assert.equal(byFolder["frag-x"].verdict, "by_hand");
+    assert.equal(byFolder["frag-x"].harness, "agy");
+    assert.equal(hc.rows.filter((r) => r.harness !== "claude").length, 1, "offline and Claude registrations add no row");
+
+    // A handoff that a fresh session already picked up no longer counts as written.
+    writeFileSync(join(dirname(hWritten.path), ".picked-up"), String(Math.floor(statSync(hWritten.path).mtimeMs / 1000)));
+    assert.equal(
+      listHandoffCandidates(hcOpts).rows.find((r) => r.folder === "frag-written").verdict,
+      "ask"
+    );
+
+    // An unnamed session in a shared folder can't be given a handoff path: the user does it.
+    const sharedLane = addLane("main", [usageLine(250_000)], { name: "", dir: "shared/branches" });
+    const sharedWhere = (cwd) => (cwd === sharedLane.cwd ? { ws: "ops", key: "ops", role: "coordinator" } : hcWhere(cwd));
+    const sharedRow = listHandoffCandidates({ ...hcOpts, where: sharedWhere }).rows.find((r) => r.pid === sharedLane.pid);
+    assert.equal(sharedRow.verdict, "by_hand");
+    writeFileSync(
+      join(hcCfg, "sessions", `${sharedLane.pid}.json`),
+      JSON.stringify({ pid: sharedLane.pid, sessionId: `sid-${sharedLane.pid}`, cwd: sharedLane.cwd, kind: "interactive", status: "idle", name: "Ops Coord", startedAt: hcStart })
+    );
+    const namedRow = listHandoffCandidates({ ...hcOpts, where: sharedWhere }).rows.find((r) => r.pid === sharedLane.pid);
+    assert.equal(namedRow.verdict, "ask");
+    assert.equal(namedRow.handoff_name, "Ops Coord");
+    // A title Claude Code made up is not a name to key a handoff on.
+    writeFileSync(
+      join(hcCfg, "sessions", `${sharedLane.pid}.json`),
+      JSON.stringify({ pid: sharedLane.pid, sessionId: `sid-${sharedLane.pid}`, cwd: sharedLane.cwd, kind: "interactive", status: "idle", name: "Fix the thing", nameSource: "auto", startedAt: hcStart })
+    );
+    const autoRow = listHandoffCandidates({ ...hcOpts, where: sharedWhere }).rows.find((r) => r.pid === sharedLane.pid);
+    assert.equal(autoRow.verdict, "by_hand");
+    assert.equal(autoRow.handoff_name, null);
+
+    // Self is found by socket, or by the nearest session above this process, when CLAUDE_PID is unset.
+    const bySocket = listHandoffCandidates({ ...hcOpts, env: { CLAUDE_CODE_MESSAGING_SOCKET: `/tmp/hc-${laneSelf.pid}.sock` } });
+    assert.equal(bySocket.rows.find((r) => r.pid === laneSelf.pid).verdict, "self");
+    const byParent = listHandoffCandidates({ ...hcOpts, env: {}, ancestors: () => [4242, laneSelf.pid, laneAsk.pid] });
+    assert.equal(byParent.rows.find((r) => r.pid === laneSelf.pid).verdict, "self");
+    assert.equal(byParent.rows.find((r) => r.pid === laneAsk.pid).verdict, "ask");
+    const psParents = { 50: "40\n", 40: "1\n" };
+    assert.deepEqual(ancestorPids(50, { runner: (_c, a) => ({ stdout: psParents[a[3]] || "" }) }), [50, 40]);
+
+    // A handoff too old to be loaded by a fresh session no longer counts as written.
+    const hOld = rotateHandoffPath({ cwd: laneAsk.cwd, home: hcHome });
+    writeFileSync(hOld.path, "# Old\n\n> Written an hour ago.\n");
+    const hourAgo = Math.floor((Date.now() - 61 * 60_000) / 1000);
+    utimesSync(hOld.path, hourAgo, hourAgo);
+    assert.equal(listHandoffCandidates(hcOpts).rows.find((r) => r.pid === laneAsk.pid).verdict, "ask");
+    const fresh = Math.floor((Date.now() - 2 * 60_000) / 1000);
+    utimesSync(hOld.path, fresh, fresh);
+    assert.equal(listHandoffCandidates(hcOpts).rows.find((r) => r.pid === laneAsk.pid).verdict, "written");
+
+    // A live session whose file can't be parsed makes the list incomplete; a dead one does not.
+    writeFileSync(join(hcCfg, "sessions", "910001.json"), "{not json");
+    writeFileSync(join(hcCfg, "sessions", `${laneDead.pid}.json`), "{not json");
+    const partial = listHandoffCandidates(hcOpts);
+    assert.equal(partial.incomplete, true);
+    assert.equal(partial.problems.length, 1);
+    assert.ok(partial.problems[0].includes("910001.json"));
+    rmSync(join(hcCfg, "sessions", "910001.json"));
+    assert.equal(listHandoffCandidates({ ...hcOpts, registeredFailed: true }).incomplete, true);
+
+    // A live non-Claude session with no workstream is counted as outside, not dropped.
+    const withStray = listHandoffCandidates({
+      ...hcOpts,
+      registered: [...hcOpts.registered, { online: true, harness: "codex", workstream: null, name: "codex-stray", pid: 5, cwd: hcHome }],
+    });
+    const noStray = listHandoffCandidates(hcOpts);
+    assert.equal(withStray.outside, noStray.outside + 1);
+    assert.equal(withStray.rows.length, noStray.rows.length, "it adds no row");
+
+    // The lane's command comes ready-quoted: a single quote in a folder or a name can't break out.
+    assert.equal(
+      byFolder["frag-ask"].handoff_command,
+      `x-harness handoff path --rotate --cwd '${byFolder["frag-ask"].cwd}'`
+    );
+    assert.equal(byFolder["frag-x"].handoff_command, null);
+    assert.equal(namedRow.handoff_command, `x-harness handoff path --rotate --cwd '${sharedLane.cwd}' --name 'Ops Coord'`);
+    const quoteCmd = handoffPathCommand("/w/it's here", "Bob's lane");
+    assert.equal(quoteCmd, `x-harness handoff path --rotate --cwd '/w/it'\\''s here' --name 'Bob'\\''s lane'`);
+    const echoed = spawnSync("sh", ["-c", quoteCmd.replace("x-harness handoff path --rotate", "printf '%s\\n'")], { encoding: "utf8" });
+    assert.equal(echoed.stdout, "--cwd\n/w/it's here\n--name\nBob's lane\n");
+
+    // `handoff candidates` only reads: no database means no registrations, and none is created.
+    const roDir = join(hcHome, "no-data-yet");
+    const roDb = join(roDir, "state.db");
+    assert.equal(await openDatabase(roDb, { readOnly: true }), null);
+    const roEnv = { ...process.env, HOME: join(hcHome, "empty-home"), X_HARNESS_DB: roDb };
+    delete roEnv.CLAUDE_CONFIG_DIR;
+    delete roEnv.AGENT_INBOX_DB;
+    mkdirSync(roEnv.HOME, { recursive: true });
+    const roRun = spawnSync(process.execPath, [BIN, "handoff", "candidates", "--json"], { env: roEnv, encoding: "utf8" });
+    assert.equal(roRun.status, 0, roRun.stderr);
+    assert.equal(JSON.parse(roRun.stdout).incomplete, false);
+    assert.equal(existsSync(roDir), false, "the inventory did not create the data folder");
+    // An existing database is opened without changing it.
+    const rwDb = await openDatabase(join(hcHome, "ro-check", "state.db"));
+    rwDb.close();
+    const roOpen = await openDatabase(rwDb.path, { readOnly: true });
+    assert.deepEqual(listWorkstreamSessions(roOpen, {}).sessions, []);
+    assert.throws(() => roOpen.exec("CREATE TABLE ro_probe (x INTEGER)"));
+    roOpen.close();
+
+    const table = formatHandoffCandidates(hc);
+    assert.ok(table.includes("repo/frag"));
+    assert.ok(/frag-ask\s+250K yellow\s+needs a handoff/.test(table));
+    assert.ok(table.includes("2 session(s) outside any workstream were left out."));
+    assert.ok(table.includes("Yellow at 200K, red at 300K."));
+
+    // The last reply wins, and a tail too short to hold it falls back to the whole file.
+    const tFile = join(hcHome, "t.jsonl");
+    writeFileSync(tFile, `${usageLine(120_000)}\n${JSON.stringify({ type: "user", message: { content: "x".repeat(5000) } })}\n`);
+    assert.equal(contextTokensFromTranscript(tFile), 120_000);
+    assert.equal(contextTokensFromTranscript(tFile, { tailBytes: 2000 }), 120_000);
+    assert.equal(contextTokensFromTranscript(join(hcHome, "missing.jsonl")), null);
+  } finally {
+    rmSync(hcHome, { recursive: true, force: true });
   }
 
   // 17. Safe tmux idle-pane auto-wake detection & nudge

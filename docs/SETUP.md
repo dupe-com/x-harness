@@ -128,6 +128,7 @@ bundled skill descriptions stay under 400 characters (a test enforces this).
 - **What it does:** Compacts a long session into a structured handoff document (`latest.md`) that the next fresh session in the same directory picks up automatically once.
 - **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
 - **Install:** `x-harness init`
+- **`/handoff all`:** In the Orchestrator session, asks every live lane whose context is at or above the yellow tier to write its handoff, then reports which tabs are ready for `/clear`. It never clears or restarts a lane. Only a line you type starts it.
 - **Verify:** Run `x-harness handoff path --rotate` or type `/handoff` in a session; verify a fresh session in that directory loads it once.
 - **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/handoff`).
 
@@ -283,6 +284,7 @@ All commands ship inside the single zero-dependency `x-harness` CLI (`~/.local/b
 - **What it does:** Prints or rotates (`--rotate`) the canonical hashed handoff file path (`latest.md`) for the current worktree or named session.
 - **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
 - **Install:** Included with `x-harness init`.
+- **`x-harness handoff candidates [--json]`:** Lists live lanes (Claude Code sessions in a workstream folder) with their context size, read from each transcript, and a verdict: `ask`, `busy`, `written`, `ok`, `unknown`, `by_hand` or `self`. Read-only. Exits 1 when the list is incomplete.
 - **Verify:** `x-harness handoff status`
 - **Remove:** `rm -rf ~/.agents/handoffs` (and `x-harness uninstall` to remove pickup hooks).
 
