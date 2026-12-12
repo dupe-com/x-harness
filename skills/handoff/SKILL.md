@@ -15,10 +15,12 @@ Write a crisp handoff document summarising the current conversation so the next 
 Run:
 
 ```bash
-x-harness handoff path --rotate
+x-harness handoff path --rotate --cwd "<the folder this session started in>"
 ```
 
 This archives any existing `latest.md` to a timestamped `archive-*.md`, creates the directory if needed, and prints the exact path to write. Write your handoff document to that exact path.
+
+- **The start folder, never the shell's current one:** the path is keyed by the folder, and without `--cwd` it is the shell's current folder, which moves with any `cd` the session made. The next session starts in the start folder and looks there, so a handoff keyed anywhere else is never picked up.
 
 - **Shared directories** (e.g. a bare worktree root holding `branches/` or `branches/main`): pass `--name <session-name>` so unrelated sessions in the same folder don't collide.
 - **Once-only automatic pickup:** `x-harness` wires a `SessionStart` hook across harnesses that reads `latest.md` once and updates `.picked-up` (sharing markers with legacy `pickup.sh`), so nothing ever double-injects.
