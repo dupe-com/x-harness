@@ -63,6 +63,7 @@ import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
 import { runSitrepCli } from "./sitrep.mjs";
 import {
+  bareNameShared,
   detectGitContext,
   groupAgentsByBucket,
   projectOf,
@@ -2285,6 +2286,22 @@ export async function runLaunch(argv) {
         : undefined,
   });
 
+  // A builder joins its workstream's tab by the tab's title, which holds only the bare
+  // name. When another project has a workstream of that name, it gets its own tab instead.
+  if (!dryRun && plan.role === "builder" && plan.workstream && plan.tmux_session) {
+    try {
+      const db = await openDatabase(resolveDbPath());
+      try {
+        plan.tmux_shared_name = bareNameShared(db, plan.workstream);
+      } finally {
+        db.close();
+      }
+    } catch {
+      // Can't tell whose tab is whose without the database: don't join one.
+      plan.tmux_shared_name = true;
+    }
+  }
+
   const result = executeLaunch(plan, {
     dryRun,
     useTmux: flags["no-tmux"] ? false : Boolean(plan.tmux_session),
@@ -2305,7 +2322,13 @@ export async function runLaunch(argv) {
     console.error(result.error || `Launch failed (exit ${result.exit_code ?? 1}).`);
     process.exit(1);
   } else if (result.mode === "tmux") {
-    console.log(`[launched] ${plan.window_title} in tmux session "${plan.tmux_session}"`);
+    const where =
+      result.placed === "pane"
+        ? "as a pane in its workstream's tab"
+        : result.tab_title && result.tab_title !== plan.window_title
+          ? `in tab "${result.tab_title}"`
+          : "in a new tab";
+    console.log(`[launched] ${plan.window_title} in tmux session "${plan.tmux_session}", ${where}`);
   }
 }
 

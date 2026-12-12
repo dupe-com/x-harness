@@ -62,6 +62,7 @@ import { agyRemoteControlEnabled, enableWhenPromptShows, promptMarker } from "..
 import {
   buildLaunchPlan,
   buildWindowTitle,
+  findTmuxPlacement,
   ensureWorktree,
   resolveWorktreeTarget,
 } from "../src/launcher.mjs";
@@ -101,6 +102,7 @@ import { BRIEF_VERSION, formatSitrepStatusLines, sanitizeBriefLines, splitBriefP
 import { formatStatusLine, saveRateLimits } from "../src/statusline.mjs";
 import { formatPlainTriage, guessKind, needsConfirm, tomorrowNine } from "../src/triage.mjs";
 import {
+  bareNameShared,
   bucketForAgent,
   extractTmuxPaneId,
   groupAgentsByBucket,
@@ -1421,6 +1423,61 @@ try {
     assert.ok(launchPlan.shell_command.includes("X_HARNESS_ROLE=coordinator"));
     assert.equal(launchPlan.tmux_args?.[0], "new-window");
     assert.equal(buildWindowTitle({ role: "orchestrator" }), "Orchestrator");
+
+    // A builder joins its workstream's tabs: the first with room, else a new "builders" tab after them.
+    const tmuxWindows = (rows, panes = []) => (_bin, args) => ({
+      status: 0,
+      stdout: (args[0] === "list-panes" ? panes : rows).map((r) => r.join("\t")).join("\n"),
+    });
+    const builderPlan = { role: "builder", workstream: "chat", tmux_session: "dev" };
+    assert.deepEqual(
+      findTmuxPlacement(
+        builderPlan,
+        tmuxWindows([
+          ["@1", "1", "Orchestrator"],
+          ["@2", "3", "🌸 Chat Coordinator"],
+          ["@3", "2", "chat builders 2"],
+          ["@4", "1", "chat-loose-builder"],
+          ["@5", "1", "Chatty Coordinator"],
+        ])
+      ),
+      { split: ["@3"], after: "@3", title: `${workstreamEmoji("chat")} chat builders 3` }
+    );
+    assert.equal(findTmuxPlacement(builderPlan, tmuxWindows([["@1", "1", "frag Coordinator"]])), null);
+    // A tab holding the chat-coord pane is chat's coordinator tab, whatever it is called.
+    const misnamed = tmuxWindows([["@7", "2", "Opstest Coordinator"]], [["@7", "✳ feature/chat-coord"], ["@7", "me@host:~"]]);
+    assert.deepEqual(findTmuxPlacement(builderPlan, misnamed)?.split, ["@7"]);
+    assert.equal(findTmuxPlacement({ ...builderPlan, workstream: "opstest" }, misnamed), null);
+    // A builder named chat-coord-fix is not the coordinator.
+    assert.equal(findTmuxPlacement(builderPlan, tmuxWindows([["@8", "1", "chat-coord-fix"]], [["@8", "✳ feature/chat-coord-fix"]])), null);
+    // A leftover shell doesn't use up a place, but only one extra pane fits.
+    const chatTab = (n, panes) => tmuxWindows([["@7", String(n), "chat Coordinator"]], panes.map((t) => ["@7", t]));
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(3, ["chat-coord", "chat-a", "me@host:~"]))?.split, ["@7"]);
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(3, ["chat-coord", "chat-a", "chat-b"]))?.split, []);
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(4, ["chat-coord", "chat-a", "me@host:~", "me@host:~"]))?.split, []);
+    // A workstream name may hold hyphens: chat-auth-coord is chat-auth's coordinator, not chat's.
+    const hyphenated = tmuxWindows([["@9", "1", "Opstest Coordinator"]], [["@9", "✳ feature/chat-auth-coord"]]);
+    assert.deepEqual(findTmuxPlacement({ ...builderPlan, workstream: "chat-auth" }, hyphenated)?.split, ["@9"]);
+    assert.equal(findTmuxPlacement(builderPlan, hyphenated), null);
+    assert.equal(findTmuxPlacement({ ...builderPlan, workstream: "opstest" }, hyphenated), null);
+    // A cap of 1 turns splitting off, even when the coordinator tab holds only a leftover shell.
+    const savedMaxPanes = process.env.X_HARNESS_TMUX_MAX_PANES;
+    process.env.X_HARNESS_TMUX_MAX_PANES = "1";
+    try {
+      assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(1, ["me@host:~"]))?.split, []);
+      assert.deepEqual(findTmuxPlacement(builderPlan, chatTab(2, ["chat-coord", "me@host:~"]))?.split, []);
+    } finally {
+      if (savedMaxPanes === undefined) delete process.env.X_HARNESS_TMUX_MAX_PANES;
+      else process.env.X_HARNESS_TMUX_MAX_PANES = savedMaxPanes;
+    }
+    assert.equal(
+      findTmuxPlacement({ ...builderPlan, role: "coordinator" }, tmuxWindows([["@2", "1", "chat Coordinator"]])),
+      null
+    );
+    // Another project has a "chat" too: the builder joins no tab (see bareNameShared).
+    const chatRoom = chatTab(1, ["chat-coord"]);
+    assert.deepEqual(findTmuxPlacement(builderPlan, chatRoom)?.split, ["@7"]);
+    assert.equal(findTmuxPlacement({ ...builderPlan, tmux_shared_name: true }, chatRoom), null);
 
     const cliLaunchDry = await runCli([
       "launch",
@@ -3995,6 +4052,24 @@ try {
       updateWorkstreamStatus(opsDb, { workstream: "beta/misc", upsert: [{ id: "b", section: "queued", text: "B" }] });
       assert.throws(() => resolveWorkstreamKey(opsDb, "misc"), /ambiguous: alpha\/misc, beta\/misc\. Use the full/);
       assert.equal(resolveWorkstreamKey(opsDb, "dupe-com/agy"), "dupe-com/agy");
+      // A builder joins a tmux tab by its bare-name title, so not when two projects share the name.
+      assert.equal(bareNameShared(opsDb, "alpha/misc"), true);
+      assert.equal(bareNameShared(opsDb, "misc"), true);
+      // A project the database has not seen yet still counts as a second one.
+      updateWorkstreamStatus(opsDb, { workstream: "alpha/only", upsert: [{ id: "a", section: "queued", text: "A" }] });
+      assert.equal(bareNameShared(opsDb, "alpha/only"), false);
+      assert.equal(bareNameShared(opsDb, "only"), false);
+      assert.equal(bareNameShared(opsDb, "beta/only"), true);
+      assert.equal(bareNameShared(opsDb, "gamma/nobody-yet"), false);
+      // One `_ops` coordinator for every project's `x` is one tab: not shared. A project
+      // with its own coordinator for `x` has its own tab: shared.
+      assert.equal(bareNameShared(opsDb, "alpha/x"), true);
+      opsDb.run("DELETE FROM agents WHERE id = 'bx-coord'");
+      assert.equal(bareNameShared(opsDb, "alpha/x"), false);
+      assert.equal(bareNameShared(opsDb, "gamma/x"), false);
+      assert.equal(bareNameShared(opsDb, "_ops/x"), false);
+      // `_ops/agy` has no coordinator here, so it and dupe-com/agy are two boards.
+      assert.equal(bareNameShared(opsDb, "dupe-com/agy"), true);
     } finally {
       opsDb.close();
     }
