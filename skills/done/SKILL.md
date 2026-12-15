@@ -21,6 +21,10 @@ when the answer is **Finished** and every check in step 4 passes.
 
 ## 1. Gather the facts (run these in parallel)
 
+If this folder is not a git repository (`git rev-parse` fails), skip the git and PR checks and say
+so. Answer from the conversation (step 2) and the live-session check, and there is nothing to clean
+up in step 4.
+
 ```bash
 git rev-parse --show-toplevel
 git rev-parse --path-format=absolute --git-dir --git-common-dir   # different paths: a linked worktree
@@ -97,9 +101,9 @@ Some things only this session knows. Look back through the conversation for:
 - A question you asked the user that they never answered.
 - Programs this session started that are still running: dev servers, watchers, background shells,
   background agents.
-- Post-merge steps. If the PR is merged and the repo has a post-merge skill
-  (`.claude/skills/post-merge` or `.agents/skills/post-merge` in the repo), check whether it ran in
-  this session. If it did not, that is an open item: "run `/post-merge <number>`".
+- Post-merge steps. If the PR is merged, check whether `/post-merge` ran in this session. If it
+  did not, that is an open item ("run `/post-merge <number>`"), unless the PR changed only docs or
+  tests.
 - Anything the user asked for along the way that was dropped, such as a Slack message or a ticket
   update.
 
