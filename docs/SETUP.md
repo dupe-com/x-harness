@@ -168,6 +168,14 @@ bundled skill descriptions stay under 400 characters (a test enforces this).
 - **Verify:** type `/rebased` on a feature branch.
 - **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/rebased`).
 
+### `done`
+- **What it does:** Answers "are we done here? can I exit and clean up?" for one session. It checks for uncommitted or unpushed work, the PR's state, unfinished tasks from the conversation and other live sessions in the same folder, then says Finished, Safe to exit but not finished, or Not safe to exit. When the session is finished and in a linked worktree, it removes the worktree and local branch after one yes (`/done clean` skips the question). It never forces a removal and never touches the main checkout. For a whole workstream, a coordinator's `/cleanup` does the same job across many sessions.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
+- **Needs:** `gh`, authenticated, for the PR checks. Without it, `/done` reports that it could not check the PR.
+- **Install:** `x-harness init`
+- **Verify:** type `/done` in a session on a feature branch.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/done`).
+
 ### `code-review`, `simplify`, `security-review`, `ship`
 Versions of Claude Code's built-in commands for the harnesses that don't have them. They use the
 same names, so `/code-review` works the same way in every harness, and they carry
