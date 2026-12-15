@@ -168,6 +168,36 @@ bundled skill descriptions stay under 400 characters (a test enforces this).
 - **Verify:** type `/rebased` on a feature branch.
 - **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/rebased`).
 
+### `done`
+- **What it does:** Answers "are we done here? can I exit and clean up?" for one session. It checks for uncommitted or unpushed work, the PR's state, unfinished tasks from the conversation and other live sessions in the same folder, then says Finished, Safe to exit but not finished, or Not safe to exit. When the session is finished and in a linked worktree, it removes the worktree and local branch after one yes (`/done clean` skips the question). It never forces a removal and never touches the main checkout. For a whole workstream, a coordinator's `/cleanup` does the same job across many sessions.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
+- **Needs:** `gh`, authenticated, for the PR checks. Without it, `/done` reports that it could not check the PR.
+- **Install:** `x-harness init`
+- **Verify:** type `/done` in a session on a feature branch.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/done`).
+
+### `confused`
+- **What it does:** Catches you up when you've lost track: what this session, or the last ones in this folder, was working on, where it stands, what is left, and the one next step. Its script (`scripts/recent.mjs`) reads past session logs from every Claude Code account folder (`~/.claude*`) and from Codex. It also uses the branch, the PR and the handoff note. It reads only. Named `confused` because Claude Code has a built-in `/recap` (a one-line summary of the current session), and a skill with that name would replace it.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor. Past logs are read for Claude Code and Codex sessions only.
+- **Install:** `x-harness init`
+- **Verify:** `node ~/.agents/skills/confused/scripts/recent.mjs --cwd <a folder you worked in>`, or type `/confused` in a fresh session.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/confused`).
+
+### `post-merge`
+- **What it does:** Turns "the PR merged" into a checked done-state. If the repo has its own post-merge skill (`.claude/skills/post-merge` or `.agents/skills/post-merge`), it follows that one. Without the handover, this user-level skill would replace the repo's version in Claude Code. Otherwise it builds a checklist from the PR's changed files and description (migrations, env vars, infra, scheduled jobs, releases, flags), checks the merge commit's runs and deployments, updates the ticket and names the next step. It never changes production without a yes for each item.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
+- **Needs:** `gh`, authenticated.
+- **Install:** `x-harness init`
+- **Verify:** type `/post-merge <number>` for a merged PR.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/post-merge`).
+
+### `update-team`
+- **What it does:** Drafts a short Slack message (a new post or a thread reply) and a ticket comment about what just shipped, shows the exact text and sends it only after a yes. Without Slack or tracker tools, it gives text ready to paste.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
+- **Install:** `x-harness init`
+- **Verify:** type `/update-team` after a merge; nothing is sent until you say yes.
+- **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/update-team`).
+
 ### `code-review`, `simplify`, `security-review`, `ship`
 Versions of Claude Code's built-in commands for the harnesses that don't have them. They use the
 same names, so `/code-review` works the same way in every harness, and they carry
