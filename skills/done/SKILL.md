@@ -42,6 +42,7 @@ whose working folder is this worktree or a folder inside it, leaving out this se
 parents:
 
 ```bash
+command -v lsof >/dev/null || echo "LSOF-MISSING: could not check for other sessions"
 wt=$(git rev-parse --show-toplevel)
 mine=" $(p=$$; while [ "$p" -gt 1 ]; do printf '%s ' "$p"; p=$(ps -o ppid= -p "$p" | tr -d ' '); done)"
 lsof -nP -a -d cwd -c claude -c codex -c agy -c opencode -c cursor -c gemini -Fpcn 2>/dev/null \
@@ -51,16 +52,24 @@ lsof -nP -a -d cwd -c claude -c codex -c agy -c opencode -c cursor -c gemini -Fp
 ```
 
 Do not use `x-harness handoff candidates` for this: it leaves out sessions that are not in a
-workstream, which is most single sessions. If `lsof` is missing, say you could not check.
+workstream, which is most single sessions. If it prints `LSOF-MISSING`, an empty result means
+nothing: say you could not check, and treat it as unknown, not as "no other session".
 
 Then, if there is an `origin` remote:
 
 ```bash
-git fetch origin --quiet
-git log --oneline @{u}..HEAD           # unpushed commits; if there is no upstream, use:
-git log --oneline HEAD --not --remotes # commits that exist on no remote branch
+git fetch origin --quiet || echo "FETCH-FAILED"
+if git rev-parse --verify --quiet '@{u}' >/dev/null; then
+  git log --oneline '@{u}..HEAD'          # unpushed commits
+else
+  git log --oneline HEAD --not --remotes  # no upstream, or it is [gone]: commits on no remote branch
+fi
 gh pr view --json number,url,state,isDraft,mergedAt,headRefOid,reviewDecision,statusCheckRollup
 ```
+
+If it prints `FETCH-FAILED` (offline, or sign-in failed), the remote-tracking branches may be out
+of date, so the unpushed-commit and "already on the default branch" checks cannot be trusted. Say
+the remote state is unknown, and do not clean up in step 4.
 
 If `gh` is missing or not signed in, or the branch has no PR, say so and go on without PR facts.
 
@@ -146,7 +155,8 @@ Before cleanup, all of these must hold. If one fails, do not clean up; say which
 - The PR is merged. With no PR, the branch's commits must already be on the default branch
   (`git branch -r --contains HEAD` lists `origin/<default>`).
 - Nothing uncommitted or untracked, no stash for this branch, and every local commit is in the PR.
-- No other live session is in this worktree.
+- `git fetch origin` succeeded, so the remote facts are current.
+- The live-session check ran (`lsof` exists) and found no other session in this worktree.
 
 **Ask once,** naming exactly what will go, unless the user typed `/done clean`:
 
@@ -160,7 +170,9 @@ the same step. Never stop a program this session did not start.
 
 After the yes:
 
-1. Run `git status --porcelain` once more. If anything changed, stop and report it.
+1. Run `git status --porcelain` and the live-session check from step 1 once more, right before
+   removing anything. Another session may have started here while the user was deciding. If
+   anything changed, or a session now shows up, or `lsof` is missing, stop and report it.
 2. Find the main checkout: the first `worktree` line of `git worktree list --porcelain`. From
    here on, run every git command as `git -C <main checkout> ...`. Once the worktree is removed,
    the shell is left in a deleted folder and a plain `git` command fails with "Unable to read
