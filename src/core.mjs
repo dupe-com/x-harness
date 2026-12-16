@@ -561,7 +561,7 @@ export function createInboxSession(db, opts = {}) {
       }
 
       const ownRow = db.get(
-        "SELECT permission_mode, live_permission_mode FROM agents WHERE id = ?",
+        "SELECT permission_mode, live_permission_mode, attention, attention_at FROM agents WHERE id = ?",
         sessionId
       );
       nextPermissionMode = resolvePermission(
@@ -574,9 +574,9 @@ export function createInboxSession(db, opts = {}) {
         `INSERT INTO agents (
            id, name, harness, cwd, branch, pid, summary,
            role, workstream, worktree_root, state, state_note, pr_url, tmux_target,
-           permission_mode, live_permission_mode, registered_at, last_seen_at
+           permission_mode, live_permission_mode, attention, attention_at, registered_at, last_seen_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         sessionId,
         clean,
         harness,
@@ -593,6 +593,9 @@ export function createInboxSession(db, opts = {}) {
         tmuxTarget,
         nextPermissionMode,
         nextLivePermissionMode,
+        // Hook-observed attention (blocked/done/...) survives a re-register.
+        ownRow?.attention ?? null,
+        ownRow?.attention_at ?? null,
         sessionStartedAt,
         now
       );

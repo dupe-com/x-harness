@@ -54,6 +54,8 @@ const SCHEMA_SQL = `
     last_nudged_at INTEGER,
     permission_mode TEXT,
     live_permission_mode TEXT,
+    attention TEXT,
+    attention_at INTEGER,
     registered_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
   );
@@ -225,6 +227,8 @@ const AGENT_MIGRATIONS = [
   ["last_nudged_at", "INTEGER"],
   ["permission_mode", "TEXT"],
   ["live_permission_mode", "TEXT"],
+  ["attention", "TEXT"],
+  ["attention_at", "INTEGER"],
 ];
 
 const MESSAGE_MIGRATIONS = [
