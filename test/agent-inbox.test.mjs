@@ -52,6 +52,12 @@ import {
 } from "../src/context-tiers.mjs";
 import { openDatabase } from "../src/db.mjs";
 import {
+  alertSequence,
+  blockedAlertText,
+  formatOsc9,
+  mostUrgent,
+} from "../src/agent-alerts.mjs";
+import {
   claudeConfigDirs,
   ancestorPids,
   contextTokensFromTranscript,
@@ -134,6 +140,14 @@ import {
 import { migrateWorkstreamKeys } from "../src/migrate-keys.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+// Hooks spawned by these tests must never touch the tmux server (or pane) the
+// test run happens to sit in: they would mark real panes and alert real clients.
+delete process.env.TMUX;
+delete process.env.TMUX_PANE;
+delete process.env.CLAUDE_PID;
+// Same for the Claude config dir: rate-limit tests would read and write the real one.
+delete process.env.CLAUDE_CONFIG_DIR;
+
 const BIN = resolve(__dirname, "..", "bin", "x-harness.mjs");
 const LEGACY_BIN = resolve(__dirname, "..", "bin", "agent-inbox.mjs");
 const RUNTIME = process.execPath;
@@ -4473,6 +4487,101 @@ try {
       assert.equal(existsSync(join(cliDir, "unused.db")), false);
     } finally {
       rmSync(cliDir, { recursive: true, force: true });
+    }
+  }
+
+  // Agent attention state on tmux panes + iTerm alerts (agent-alerts.mjs)
+  {
+    assert.equal(mostUrgent(["idle", "working", "done"]), "done");
+    assert.equal(mostUrgent(["working", "blocked", "done"]), "blocked");
+    assert.equal(mostUrgent(["", "bogus"]), null);
+    assert.equal(formatOsc9("a;b\x1b]evil\x07"), "\x1b]9;a,b ]evil\x07");
+    assert.equal(blockedAlertText({ notification_type: "permission_prompt", message: "Claude needs your permission to use Bash" }),
+      "needs you (Claude needs your permission to use Bash)");
+    assert.equal(blockedAlertText({ notification_type: "elicitation_dialog" }), "needs your input");
+    const raw = formatOsc9("hi");
+    // tmux -CC clients get the pane's raw bytes: one plain OSC 9, no wrapped copy.
+    assert.equal(alertSequence({ controlClients: 1, normalClients: 0, passthrough: true }, "hi"), raw);
+    // Normal clients only see it through DCS passthrough, and only when tmux allows it.
+    assert.equal(
+      alertSequence({ controlClients: 0, normalClients: 1, passthrough: true }, "hi"),
+      wrapTmuxPassthrough(raw)
+    );
+    assert.equal(alertSequence({ controlClients: 0, normalClients: 1, passthrough: false }, "hi"), "");
+    assert.equal(alertSequence({ controlClients: 0, normalClients: 0, passthrough: true }, "hi"), "");
+
+    const tmuxOk = spawnSync("tmux", ["-V"], { encoding: "utf8" }).status === 0;
+    if (tmuxOk) {
+      const sock = `xh-alerts-test-${process.pid}`;
+      const tm = (...args) => spawnSync("tmux", ["-L", sock, "-f", "/dev/null", ...args], { encoding: "utf8" });
+      try {
+        assert.equal(tm("new-session", "-d", "-s", "t", "sleep 300").status, 0);
+        const [socketPath, paneId] = tm("display-message", "-p", "-t", "t", "#{socket_path}\t#{pane_id}").stdout.trim().split("\t");
+        const tmuxEnv = { TMUX: `${socketPath},1,0`, TMUX_PANE: paneId, X_HARNESS_OSC_7501: "0" };
+        const paneState = () => tm("display-message", "-p", "-t", paneId, "#{@agent_state}").stdout.trim();
+        const attention = async () => {
+          const adb = await openDatabase(DB_PATH);
+          try {
+            return adb.get("SELECT attention FROM agents WHERE name = ?", "claude-api")?.attention ?? null;
+          } finally {
+            adb.close();
+          }
+        };
+        const hook = (event, payload) =>
+          runHookCmd(["--harness", "claude", "--event", event, "--name", "claude-api"], { hook_event_name: event, cwd: process.cwd(), ...payload }, tmuxEnv);
+
+        const prompt = await hook("UserPromptSubmit", {});
+        assert.equal(prompt.code, 0);
+        assert.equal(paneState(), "working");
+
+        // Only real "a human must answer" notifications block; the 60s idle notice does not.
+        assert.equal((await hook("Notification", { notification_type: "idle_prompt", message: "waiting" })).code, 0);
+        assert.equal(paneState(), "working");
+        const blocked = await hook("Notification", {
+          notification_type: "permission_prompt",
+          message: "Claude needs your permission to use Bash",
+        });
+        assert.equal(blocked.code, 0);
+        assert.deepEqual(blocked.data, {});
+        assert.equal(paneState(), "blocked");
+        assert.equal(await attention(), "blocked");
+
+        // Approved: the tool ran, so the session is working again.
+        assert.equal((await hook("PostToolUse", { tool_name: "Bash" })).code, 0);
+        assert.equal(paneState(), "working");
+        assert.equal(await attention(), "working");
+
+        // PostToolUse on an unblocked pane changes nothing (it runs on every tool call).
+        tm("set-option", "-p", "-t", paneId, "@agent_state", "done");
+        await hook("PostToolUse", { tool_name: "Read" });
+        assert.equal(paneState(), "done");
+
+        await hook("UserPromptSubmit", {});
+        const stop = await hook("Stop", { stop_hook_active: false });
+        assert.equal(stop.code, 0);
+        assert.equal(paneState(), "done");
+        assert.equal(await attention(), "done");
+
+        await hook("SessionEnd", { reason: "exit" });
+        assert.equal(paneState(), "");
+        assert.equal(await attention(), null);
+
+        // Formats the status bar uses: count agents and blocked panes with no script.
+        tm("set-option", "-p", "-t", paneId, "@agent_state", "blocked");
+        tm("split-window", "-t", "t", "sleep 300");
+        const second = tm("display-message", "-p", "-t", "t", "#{pane_id}").stdout.trim();
+        tm("set-option", "-p", "-t", second, "@agent_state", "idle");
+        const counted = tm(
+          "display-message",
+          "-p",
+          "-t",
+          "t",
+          "#{n:#{S:#{W:#{P:#{?@agent_state,x,}}}}} #{n:#{S:#{W:#{P:#{?#{==:#{@agent_state},blocked},x,}}}}}"
+        ).stdout.trim();
+        assert.equal(counted, "2 1");
+      } finally {
+        tm("kill-server");
+      }
     }
   }
 

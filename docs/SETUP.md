@@ -24,6 +24,25 @@ Both `x-harness statusline` and the Claude Code `context-coach` mod read the sam
    ```
 3. Defaults: `200000` (yellow) and `300000` (red)
 
+### Agents that need you: blocked / done state and iTerm alerts (Claude Code, tmux)
+
+When a Claude Code session waits at a permission prompt, or finishes a turn while you are looking at another pane, x-harness marks it and tells you:
+
+| Event | State | Alert |
+|---|---|---|
+| `Notification` (`permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog`) | `blocked` | always: "<tab>: needs you (…)" |
+| `PostToolUse` while `blocked` (the prompt was approved) | `working` | none |
+| `UserPromptSubmit` | `working` | none |
+| `Stop` | `done`, or `idle` if you are looking at that pane | "<tab>: finished" when not looking |
+| `SessionStart` / `SessionEnd` | `idle` / cleared | none |
+
+- **Where the state lives:** the tmux pane option `@agent_state` (plus `@agent_state_at`, epoch seconds), and the `attention` / `attention_at` columns of the session's row in the x-harness DB. `attention` is separate from `state`, which stays what the agent reports to its coordinator.
+- **tmux formats** can read it without any script, e.g. `#{n:#{S:#{W:#{P:#{?#{==:#{@agent_state},blocked},x,}}}}}` counts blocked panes. agent-mac-ops ships a status-bar count and tab colors built on this.
+- **Alerts** are iTerm notifications (OSC 9) written to the agent's pane. A `tmux -CC` client gets them as-is. A normal tmux client needs `set -g allow-passthrough all`.
+- **"Looking at it"** means the pane is the active pane of the active window of an attached session. Under `tmux -CC` tmux may not know which iTerm tab you are on; agent-mac-ops' iTerm tab-color script clears `done` for the tab you are actually looking at.
+- **Not covered:** denying a prompt fires no hook, so the pane stays `blocked` until you send the next message. A nested `claude -p` run inside a session's pane does not touch that pane's state.
+- **Opt out:** `X_HARNESS_ALERTS=0`, or `{ "terminal": { "alerts": false } }` in `~/.config/x-harness/config.json`, turns the notifications off; the state is still recorded.
+
 ### Terminal Agent Status Signal (OSC 7501 — Herdr / Ghostty)
 
 `x-harness` automatically emits the open **OSC 7501 Program Status Protocol** escape sequence (`ESC ] 7501 ; state=<idle|working|blocked|done|error>[:kind=question][:app=<harness>][:title=<b64>][:msg=<b64>] ST`) from `inbox_report` and lifecycle hooks (`SessionStart`, `PreInvocation`/`UserPromptSubmit`, `Stop`) directly to the pane TTY (never to MCP/hook `stdout`), so terminals like [Herdr](https://herdr.dev/) and Ghostty show live per-pane status across every harness.
