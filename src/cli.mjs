@@ -64,9 +64,10 @@ import {
   alertsEnabled,
   blockedAlertText,
   currentPane,
+  hasBlockedMarker,
   paneContext,
-  readPaneState,
   sendAlert,
+  setBlockedMarker,
   setPaneState,
 } from "./agent-alerts.mjs";
 import { emitOsc7501 } from "./osc7501.mjs";
@@ -130,12 +131,31 @@ const CLAUDE_HOOK_EVENTS = [
   "Stop",
   "Notification",
   "PostToolUse",
+  "PostToolUseFailure",
   "SessionEnd",
 ];
 const CLAUDE_BLOCKING_NOTIFICATION_MATCHER = "permission_prompt|elicitation_dialog|elicitation_url_dialog";
 
 function isManagedHookCommand(cmd) {
   return typeof cmd === "string" && (cmd.includes("x-harness") || cmd.includes("agent-inbox"));
+}
+
+/**
+ * A Claude hook event's matcher groups without x-harness's own commands. A group that
+ * also holds someone else's command keeps that command; only groups left empty go.
+ */
+export function withoutManagedHooks(entries) {
+  const out = [];
+  for (const entry of entries) {
+    if (!Array.isArray(entry?.hooks)) {
+      out.push(entry);
+      continue;
+    }
+    const kept = entry.hooks.filter((h) => !isManagedHookCommand(h?.command));
+    if (kept.length === entry.hooks.length) out.push(entry);
+    else if (kept.length > 0) out.push({ ...entry, hooks: kept });
+  }
+  return out;
 }
 
 function normalizePath(p) {
@@ -314,8 +334,6 @@ function getHarnessSpecs(home = homedir()) {
       installHook() {
         const data = readJsonSafe(this.hookConfigPath);
         data.hooks = data.hooks || {};
-        const isManagedEntry = (entry) =>
-          Array.isArray(entry?.hooks) && entry.hooks.some((h) => isManagedHookCommand(h?.command));
         const hookSpecs = [
           { event: "SessionStart", matcher: "" },
           { event: "UserPromptSubmit", matcher: "" },
@@ -325,11 +343,12 @@ function getHarnessSpecs(home = homedir()) {
           // working once a tool runs, cleared when the session ends.
           { event: "Notification", matcher: CLAUDE_BLOCKING_NOTIFICATION_MATCHER },
           { event: "PostToolUse", matcher: "" },
+          { event: "PostToolUseFailure", matcher: "" },
           { event: "SessionEnd", matcher: "" },
         ];
         for (const { event, matcher } of hookSpecs) {
           const existing = Array.isArray(data.hooks[event]) ? data.hooks[event] : [];
-          const filtered = existing.filter((entry) => !isManagedEntry(entry));
+          const filtered = withoutManagedHooks(existing);
           filtered.push({
             matcher,
             hooks: [
@@ -348,14 +367,12 @@ function getHarnessSpecs(home = homedir()) {
         if (!existsSync(this.hookConfigPath)) return false;
         const data = readJsonSafe(this.hookConfigPath);
         if (!data.hooks || typeof data.hooks !== "object") return false;
-        const isManagedEntry = (entry) =>
-          Array.isArray(entry?.hooks) && entry.hooks.some((h) => isManagedHookCommand(h?.command));
         let removed = false;
         for (const event of CLAUDE_HOOK_EVENTS) {
           const existing = data.hooks[event];
           if (!Array.isArray(existing)) continue;
-          const filtered = existing.filter((entry) => !isManagedEntry(entry));
-          if (filtered.length !== existing.length) {
+          const filtered = withoutManagedHooks(existing);
+          if (JSON.stringify(filtered) !== JSON.stringify(existing)) {
             removed = true;
             if (filtered.length === 0) {
               delete data.hooks[event];
@@ -382,6 +399,7 @@ function getHarnessSpecs(home = homedir()) {
           hasEvent("Stop") &&
           hasEvent("Notification") &&
           hasEvent("PostToolUse") &&
+          hasEvent("PostToolUseFailure") &&
           hasEvent("SessionEnd")
         );
       },
@@ -724,10 +742,10 @@ async function withOwnHandles({ harness, targetCwd, flags }, fn) {
       const candidates = online.filter(
         (a) => a.harness === harness && (!targetCwd || normalizePath(a.cwd) === targetCwd)
       );
-      handles = resolveHookHandles(
-        candidates,
-        candidates.length > 0 ? matchHookAncestry(candidates, getProcessParentMap()) : []
-      );
+      // Ancestry only: never fall back to "the one session in this folder", which
+      // could be a different Claude than the one that ran this hook.
+      handles =
+        candidates.length > 0 ? matchHookAncestry(candidates, getProcessParentMap()).map((m) => m.name) : [];
     }
     fn(db, handles);
   } catch {
@@ -741,18 +759,31 @@ async function withOwnHandles({ harness, targetCwd, flags }, fn) {
   }
 }
 
+/** True when this hook runs in tmux but belongs to a Claude nested in another session's pane. */
+function isNestedInTmux(pane) {
+  return Boolean(process.env.TMUX && process.env.TMUX_PANE) && !pane;
+}
+
 /**
  * Claude Code events that only move the session's attention state:
- *   Notification (permission prompt / MCP input dialog) -> blocked, and alert
- *   PostToolUse while blocked (the prompt was approved)  -> working
- *   SessionEnd                                           -> cleared
+ *   Notification (permission prompt / MCP input dialog)       -> blocked, and alert
+ *   PostToolUse / PostToolUseFailure while blocked (approved) -> working
+ *   SessionEnd                                                -> cleared
  */
 async function handleAttentionEvent({ harness, event, payload, flags, targetCwd }) {
-  const pane = currentPane();
   const app = harness || "x-harness";
+  const sessionId = payload.session_id;
+  const isPostTool = event === "PostToolUse" || event === "PostToolUseFailure";
+  // Every tool call lands here: one stat() decides there is nothing to do.
+  if (isPostTool && !hasBlockedMarker(sessionId)) return;
+  if (event === "Notification" && !BLOCKING_NOTIFICATION_TYPES.has(payload.notification_type)) return;
+
+  const pane = currentPane();
+  if (isNestedInTmux(pane)) return;
+
   if (event === "Notification") {
-    if (!BLOCKING_NOTIFICATION_TYPES.has(payload.notification_type)) return;
     const isPermission = payload.notification_type === "permission_prompt";
+    setBlockedMarker(sessionId, true);
     setPaneState(pane, "blocked");
     emitOsc7501({
       state: "blocked",
@@ -764,15 +795,15 @@ async function handleAttentionEvent({ harness, event, payload, flags, targetCwd 
     await withOwnHandles({ harness, targetCwd, flags }, (db, handles) => recordAttention(db, handles, "blocked"));
     return;
   }
-  if (event === "PostToolUse") {
-    // Cheap path for every tool call: only act when this pane was blocked.
-    if (readPaneState(pane) !== "blocked") return;
+  if (isPostTool) {
+    setBlockedMarker(sessionId, false);
     setPaneState(pane, "working");
     emitOsc7501({ state: "working", app });
     await withOwnHandles({ harness, targetCwd, flags }, (db, handles) => recordAttention(db, handles, "working"));
     return;
   }
   if (event === "SessionEnd") {
+    setBlockedMarker(sessionId, false);
     setPaneState(pane, null);
     emitOsc7501({ state: "clear", app });
     await withOwnHandles({ harness, targetCwd, flags }, (db, handles) => recordAttention(db, handles, null));
@@ -780,20 +811,22 @@ async function handleAttentionEvent({ harness, event, payload, flags, targetCwd 
 }
 
 /**
- * A finished turn. Seen right now (active pane of an attached session's active
- * window) -> idle, nothing to flag. Otherwise -> done, which stays until the pane is
- * looked at (tmux focus hooks / the iTerm tab-color script), and an alert.
+ * How a finished turn should look: "idle" when someone is looking at the pane right
+ * now (active pane of an attached session's active window), otherwise "done", which
+ * stays until the pane is looked at (tmux focus hooks / the iTerm tab-color script).
+ * null: a nested Claude in another session's pane, which must not change anything.
  */
-function markTurnDone() {
+function finishedTurnState() {
   const pane = currentPane();
-  if (!pane) return;
-  const ctx = paneContext(pane);
-  if (ctx?.seen) {
-    setPaneState(pane, "idle");
-    return;
-  }
-  setPaneState(pane, "done");
-  if (alertsEnabled()) sendAlert(pane, "finished", { force: false });
+  if (isNestedInTmux(pane)) return { pane: null, state: null };
+  if (!pane) return { pane: null, state: "done" };
+  return { pane, state: paneContext(pane)?.seen ? "idle" : "done" };
+}
+
+function applyFinishedTurn({ pane, state }) {
+  if (!pane || !state) return;
+  setPaneState(pane, state);
+  if (state === "done" && alertsEnabled()) sendAlert(pane, "finished", { force: false });
 }
 
 export async function runHook(argv) {
@@ -819,7 +852,10 @@ export async function runHook(argv) {
     payload.hook_event_name ||
     (harness === "claude" ? "UserPromptSubmit" : harness === "codex" ? "session_start" : "PreInvocation");
 
-  if (harness === "claude" && (event === "Notification" || event === "PostToolUse" || event === "SessionEnd")) {
+  if (
+    harness === "claude" &&
+    (event === "Notification" || event === "PostToolUse" || event === "PostToolUseFailure" || event === "SessionEnd")
+  ) {
     const attnCwd = normalizePath(
       (typeof flags.cwd === "string" && flags.cwd) || payload.cwd || process.cwd()
     );
@@ -862,11 +898,15 @@ export async function runHook(argv) {
   }
   if (harness === "claude" && event === "Stop" && payload.stop_hook_active === true) {
     // Skip the inbox notice to avoid a Stop loop, but still record a mode switch.
-    markTurnDone();
-    await withOwnHandles(
-      { harness, targetCwd: normalizePath(payload.cwd || process.cwd()), flags },
-      (db, handles) => recordAttention(db, handles, "done")
-    );
+    setBlockedMarker(payload.session_id, false);
+    const loopTurn = finishedTurnState();
+    applyFinishedTurn(loopTurn);
+    if (loopTurn.state) {
+      await withOwnHandles(
+        { harness, targetCwd: normalizePath(payload.cwd || process.cwd()), flags },
+        (db, handles) => recordAttention(db, handles, loopTurn.state)
+      );
+    }
     const loopMode = !flags.name ? normalizeCanonicalCeiling(payload.permission_mode) : null;
     const loopDbPath = loopMode ? resolveDbPath() : null;
     if (loopDbPath && existsSync(loopDbPath)) {
@@ -944,6 +984,14 @@ export async function runHook(argv) {
     }
   }
 
+  // Attention state for Claude Code turns (agent-alerts.mjs)
+  if (harness === "claude" && (event === "Stop" || event === "UserPromptSubmit")) {
+    setBlockedMarker(payload.session_id, false);
+  }
+  const finishedTurn = harness === "claude" && event === "Stop" ? finishedTurnState() : null;
+  const attentionPane = harness === "claude" ? currentPane() : null;
+  const nestedClaude = harness === "claude" && isNestedInTmux(attentionPane);
+
   // 2. Unread inbox messages
   const dbPath = resolveDbPath();
   if (existsSync(dbPath)) {
@@ -959,8 +1007,10 @@ export async function runHook(argv) {
       // Claude Code reports the live permission mode on UserPromptSubmit/Stop (not SessionStart).
       const harnessMode =
         harness === "claude" && !explicitName ? normalizeCanonicalCeiling(payload.permission_mode) : null;
+      let attentionHandles = [];
       if (explicitName) {
         handles = [explicitName];
+        attentionHandles = handles;
       } else {
         online = session.listAgents(false);
         const candidates = online.filter((a) => {
@@ -969,7 +1019,9 @@ export async function runHook(argv) {
           return normalizePath(a.cwd) === targetCwd;
         });
         if (candidates.length > 0 || harnessMode) pidMap = getProcessParentMap();
-        handles = resolveHookHandles(candidates, matchHookAncestry(candidates, pidMap));
+        const matched = matchHookAncestry(candidates, pidMap);
+        handles = resolveHookHandles(candidates, matched);
+        attentionHandles = matched.map((m) => m.name);
       }
 
       // Only for the session owned by this hook's own Claude process (never --name).
@@ -998,7 +1050,7 @@ export async function runHook(argv) {
         notices.push(formatUnreadNotice(entries));
       }
 
-      if (harness === "claude") {
+      if (harness === "claude" && !nestedClaude) {
         const attention =
           event === "SessionStart"
             ? "idle"
@@ -1007,9 +1059,9 @@ export async function runHook(argv) {
               : event === "Stop"
                 ? entries.length > 0
                   ? "working"
-                  : "done"
+                  : finishedTurn?.state
                 : null;
-        if (attention) recordAttention(db, handles, attention);
+        if (attention) recordAttention(db, attentionHandles, attention);
       }
     } catch {
       // Fail-open
@@ -1023,20 +1075,22 @@ export async function runHook(argv) {
   }
 
   const hasUnreadNotice = notices.length > 0;
-  if (event === "SessionStart") {
+  if (nestedClaude) {
+    // A Claude nested in another session's pane: leave that pane's signals alone.
+  } else if (event === "SessionStart") {
     emitOsc7501({ state: "idle", app: harness || "x-harness" });
-    if (harness === "claude") setPaneState(currentPane(), "idle");
+    if (harness === "claude") setPaneState(attentionPane, "idle");
   } else if (event === "PreInvocation" || event === "UserPromptSubmit") {
     emitOsc7501({ state: "working", app: harness || "x-harness" });
-    if (harness === "claude") setPaneState(currentPane(), "working");
+    if (harness === "claude") setPaneState(attentionPane, "working");
   } else if (event === "Stop") {
     emitOsc7501(
       hasUnreadNotice
         ? { state: "blocked", kind: "question", app: harness || "x-harness", msg: "Unread x-harness messages" }
-        : { state: harness === "claude" ? "done" : "idle", app: harness || "x-harness" }
+        : { state: finishedTurn?.state || "idle", app: harness || "x-harness" }
     );
     // An unread notice makes Claude continue (decision: block), so the turn is not over.
-    if (harness === "claude" && !hasUnreadNotice) markTurnDone();
+    if (finishedTurn && !hasUnreadNotice) applyFinishedTurn(finishedTurn);
   }
 
   if (notices.length === 0) {

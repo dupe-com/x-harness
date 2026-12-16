@@ -31,6 +31,7 @@ import {
   parseSkillSkip,
   uninstallCliShim,
   uninstallSkills,
+  withoutManagedHooks,
 } from "../src/cli.mjs";
 import { getWorkstreamStatus, listWorkstreamSessions, submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
 import {
@@ -4496,6 +4497,7 @@ try {
     assert.equal(mostUrgent(["working", "blocked", "done"]), "blocked");
     assert.equal(mostUrgent(["", "bogus"]), null);
     assert.equal(formatOsc9("a;b\x1b]evil\x07"), "\x1b]9;a,b ]evil\x07");
+    assert.equal(formatOsc9("x\u009cy\u009b2J"), "\x1b]9;x y 2J\x07");
     assert.equal(blockedAlertText({ notification_type: "permission_prompt", message: "Claude needs your permission to use Bash" }),
       "needs you (Claude needs your permission to use Bash)");
     assert.equal(blockedAlertText({ notification_type: "elicitation_dialog" }), "needs your input");
@@ -4510,6 +4512,17 @@ try {
     assert.equal(alertSequence({ controlClients: 0, normalClients: 1, passthrough: false }, "hi"), "");
     assert.equal(alertSequence({ controlClients: 0, normalClients: 0, passthrough: true }, "hi"), "");
 
+    // Installing/uninstalling keeps other tools' commands that share a matcher group.
+    const mixed = [
+      { matcher: "", hooks: [{ type: "command", command: "prettier-hook" }, { type: "command", command: "x-harness hook --event PostToolUse" }] },
+      { matcher: "", hooks: [{ type: "command", command: "x-harness hook --event PostToolUse" }] },
+      { matcher: "Bash", hooks: [{ type: "command", command: "audit-bash" }] },
+    ];
+    assert.deepEqual(withoutManagedHooks(mixed), [
+      { matcher: "", hooks: [{ type: "command", command: "prettier-hook" }] },
+      { matcher: "Bash", hooks: [{ type: "command", command: "audit-bash" }] },
+    ]);
+
     const tmuxOk = spawnSync("tmux", ["-V"], { encoding: "utf8" }).status === 0;
     if (tmuxOk) {
       const sock = `xh-alerts-test-${process.pid}`;
@@ -4517,7 +4530,13 @@ try {
       try {
         assert.equal(tm("new-session", "-d", "-s", "t", "sleep 300").status, 0);
         const [socketPath, paneId] = tm("display-message", "-p", "-t", "t", "#{socket_path}\t#{pane_id}").stdout.trim().split("\t");
-        const tmuxEnv = { TMUX: `${socketPath},1,0`, TMUX_PANE: paneId, X_HARNESS_OSC_7501: "0" };
+        const markerDir = join(tmpdir(), `xh-alerts-markers-${process.pid}`);
+        const tmuxEnv = {
+          TMUX: `${socketPath},1,0`,
+          TMUX_PANE: paneId,
+          X_HARNESS_OSC_7501: "0",
+          X_HARNESS_ALERTS_DIR: markerDir,
+        };
         const paneState = () => tm("display-message", "-p", "-t", paneId, "#{@agent_state}").stdout.trim();
         const attention = async () => {
           const adb = await openDatabase(DB_PATH);
@@ -4528,7 +4547,7 @@ try {
           }
         };
         const hook = (event, payload) =>
-          runHookCmd(["--harness", "claude", "--event", event, "--name", "claude-api"], { hook_event_name: event, cwd: process.cwd(), ...payload }, tmuxEnv);
+          runHookCmd(["--harness", "claude", "--event", event, "--name", "claude-api"], { hook_event_name: event, cwd: process.cwd(), session_id: "sess-alerts-1", ...payload }, tmuxEnv);
 
         const prompt = await hook("UserPromptSubmit", {});
         assert.equal(prompt.code, 0);
@@ -4545,11 +4564,20 @@ try {
         assert.deepEqual(blocked.data, {});
         assert.equal(paneState(), "blocked");
         assert.equal(await attention(), "blocked");
+        assert.ok(existsSync(join(markerDir, "sess-alerts-1")));
 
         // Approved: the tool ran, so the session is working again.
         assert.equal((await hook("PostToolUse", { tool_name: "Bash" })).code, 0);
         assert.equal(paneState(), "working");
         assert.equal(await attention(), "working");
+
+        assert.equal(existsSync(join(markerDir, "sess-alerts-1")), false);
+
+        // An approved tool that fails clears the prompt too.
+        await hook("Notification", { notification_type: "permission_prompt", message: "again" });
+        assert.equal(paneState(), "blocked");
+        assert.equal((await hook("PostToolUseFailure", { tool_name: "Bash" })).code, 0);
+        assert.equal(paneState(), "working");
 
         // PostToolUse on an unblocked pane changes nothing (it runs on every tool call).
         tm("set-option", "-p", "-t", paneId, "@agent_state", "done");
@@ -4581,6 +4609,7 @@ try {
         assert.equal(counted, "2 1");
       } finally {
         tm("kill-server");
+        rmSync(join(tmpdir(), `xh-alerts-markers-${process.pid}`), { recursive: true, force: true });
       }
     }
   }

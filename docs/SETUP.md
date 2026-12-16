@@ -31,7 +31,7 @@ When a Claude Code session waits at a permission prompt, or finishes a turn whil
 | Event | State | Alert |
 |---|---|---|
 | `Notification` (`permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog`) | `blocked` | always: "<tab>: needs you (…)" |
-| `PostToolUse` while `blocked` (the prompt was approved) | `working` | none |
+| `PostToolUse` / `PostToolUseFailure` while `blocked` (the prompt was approved) | `working` | none |
 | `UserPromptSubmit` | `working` | none |
 | `Stop` | `done`, or `idle` if you are looking at that pane | "<tab>: finished" when not looking |
 | `SessionStart` / `SessionEnd` | `idle` / cleared | none |
@@ -40,7 +40,8 @@ When a Claude Code session waits at a permission prompt, or finishes a turn whil
 - **tmux formats** can read it without any script, e.g. `#{n:#{S:#{W:#{P:#{?#{==:#{@agent_state},blocked},x,}}}}}` counts blocked panes. agent-mac-ops ships a status-bar count and tab colors built on this.
 - **Alerts** are iTerm notifications (OSC 9) written to the agent's pane. A `tmux -CC` client gets them as-is. A normal tmux client needs `set -g allow-passthrough all`.
 - **"Looking at it"** means the pane is the active pane of the active window of an attached session. Under `tmux -CC` tmux may not know which iTerm tab you are on; agent-mac-ops' iTerm tab-color script clears `done` for the tab you are actually looking at.
-- **Not covered:** denying a prompt fires no hook, so the pane stays `blocked` until you send the next message. A nested `claude -p` run inside a session's pane does not touch that pane's state.
+- **Not covered:** denying a prompt fires no hook, so the pane stays `blocked` until you send the next message. If two tools run in parallel and one finishes while the other still waits for approval, the finished one clears `blocked`. A nested `claude -p` run inside a session's pane does not touch that pane's state or its terminal signal.
+- **Cost per tool call:** `PostToolUse` checks one marker file (`$TMPDIR/x-harness-blocked/<session id>`, written while the session is blocked) and exits when it is absent.
 - **Opt out:** `X_HARNESS_ALERTS=0`, or `{ "terminal": { "alerts": false } }` in `~/.config/x-harness/config.json`, turns the notifications off; the state is still recorded.
 
 ### Terminal Agent Status Signal (OSC 7501 — Herdr / Ghostty)

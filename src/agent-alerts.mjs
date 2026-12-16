@@ -22,8 +22,9 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { resolveConfigPath } from "./context-tiers.mjs";
 import { wrapTmuxPassthrough } from "./osc7501.mjs";
 
@@ -106,11 +107,14 @@ export function ownsPane(pane, { env = process.env, runner = spawnSync } = {}) {
     parent.set(Number(m[1]), Number(m[2]));
     comm.set(Number(m[1]), m[3]);
   }
+  // A session started with `exec claude` is the pane process itself.
+  if (claudePid === panePid) return true;
   let cur = parent.get(claudePid) ?? 0;
   for (let depth = 0; depth < 16 && cur > 1; depth++) {
-    if (cur === panePid) return true;
+    // Name first: an outer `exec claude` is both a claude and the pane process.
     const name = (comm.get(cur) || "").split("/").pop();
     if (name === "claude") return false;
+    if (cur === panePid) return true;
     cur = parent.get(cur) ?? 0;
   }
   return true;
@@ -159,13 +163,16 @@ export function paneContext(pane, opts = {}) {
     "#{session_name}",
     "#{window_index}",
     "#{window_name}",
+    // Resolves pane -> window -> global, so a pane-level setting counts.
+    "#{allow-passthrough}",
   ].join("\t");
   const out = tmux(["display-message", "-p", "-t", pane, fmt], opts);
   if (!out) return null;
-  const [tty, paneActive, windowActive, attached, session, windowIndex, windowName] = out.replace(/\n$/, "").split("\t");
+  const [tty, paneActive, windowActive, attached, session, windowIndex, windowName, passthrough] = out
+    .replace(/\n$/, "")
+    .split("\t");
   const clientsOut = tmux(["list-clients", "-t", session, "-F", "#{client_control_mode}"], opts) || "";
   const modes = clientsOut.split("\n").filter(Boolean);
-  const passthrough = (tmux(["show-options", "-gqv", "allow-passthrough"], opts) || "").trim();
   return {
     tty: tty && tty.startsWith("/dev/") ? tty : null,
     seen: paneActive === "1" && windowActive === "1" && Number(attached) > 0,
@@ -180,7 +187,7 @@ export function paneContext(pane, opts = {}) {
 
 function cleanText(text, max) {
   return String(text ?? "")
-    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
     .replace(/;/g, ",")
     .replace(/\s+/g, " ")
     .trim()
@@ -223,6 +230,36 @@ export function sendAlert(pane, text, { force = false, writer = appendFileSync, 
   } catch {
     return { sent: false, reason: "write_failed" };
   }
+}
+
+/**
+ * "This session is waiting at a prompt" marker, so PostToolUse (every tool call) can
+ * tell in one stat() whether there is anything to clear, in or out of tmux.
+ */
+export function blockedMarkerPath(sessionId, { env = process.env } = {}) {
+  const id = String(sessionId ?? "").replace(/[^A-Za-z0-9_-]/g, "");
+  if (!id) return null;
+  return join(env.X_HARNESS_ALERTS_DIR || join(tmpdir(), "x-harness-blocked"), id);
+}
+
+export function setBlockedMarker(sessionId, blocked, opts = {}) {
+  const path = blockedMarkerPath(sessionId, opts);
+  if (!path) return;
+  try {
+    if (blocked) {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeFileSync(path, String(Date.now()));
+    } else {
+      rmSync(path, { force: true });
+    }
+  } catch {
+    // Fail-open
+  }
+}
+
+export function hasBlockedMarker(sessionId, opts = {}) {
+  const path = blockedMarkerPath(sessionId, opts);
+  return Boolean(path && existsSync(path));
 }
 
 /** Short notification text for a Claude Code Notification payload. */
