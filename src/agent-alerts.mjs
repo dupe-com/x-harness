@@ -173,14 +173,19 @@ export function paneContext(pane, opts = {}) {
     .split("\t");
   const clientsOut = tmux(["list-clients", "-t", session, "-F", "#{client_control_mode}"], opts) || "";
   const modes = clientsOut.split("\n").filter(Boolean);
+  const controlClients = modes.filter((m) => m === "1").length;
+  const normalClients = modes.length - controlClients;
   return {
     tty: tty && tty.startsWith("/dev/") ? tty : null,
-    seen: paneActive === "1" && windowActive === "1" && Number(attached) > 0,
+    // Only a normal client's view counts. Under tmux -CC, iTerm draws the tabs and tmux's
+    // active window need not follow the tab in front, so "seen" there would silently drop
+    // the alert; iTerm (and agent-mac-ops' tab script) handle "already looking" instead.
+    seen: paneActive === "1" && windowActive === "1" && Number(attached) > 0 && normalClients > 0,
     session,
     windowIndex,
     windowName,
-    controlClients: modes.filter((m) => m === "1").length,
-    normalClients: modes.filter((m) => m !== "1").length,
+    controlClients,
+    normalClients,
     passthrough: passthrough === "on" || passthrough === "all",
   };
 }
