@@ -108,29 +108,85 @@ const NON_EMPTY_PROMPT_RE = /^[│┃|]?\s*[❯>›]\s*\S/;
 // (where Stop may not fire) and the pane visibly shows an idle prompt.
 const WORKING_HOOK_TRUST_MS = 15_000;
 
-function isEmptyPromptLine(line) {
-  return EMPTY_PROMPT_RE.test(line) || CODEX_PLACEHOLDER_PROMPT_RE.test(line);
+function isEmptyPromptLine(plainLine, rawLine = plainLine) {
+  if (EMPTY_PROMPT_RE.test(plainLine) || CODEX_PLACEHOLDER_PROMPT_RE.test(plainLine)) return true;
+  if (rawLine !== plainLine && /^[❯>›](?:[\s\u00a0]|$)/.test(plainLine)) {
+    const visible = stripDimAnsi(rawLine).replace(/\s+$/g, "");
+    if (visible === "" || EMPTY_PROMPT_RE.test(visible)) return true;
+  }
+  return false;
 }
 
-function isUserDraftPromptLine(line, { framed = false } = {}) {
+function isUserDraftPromptLine(plainLine, { framed = false, rawLine = plainLine } = {}) {
+  if (isEmptyPromptLine(plainLine, rawLine)) return false;
   const re = framed ? FRAMED_DRAFT_PROMPT_RE : NON_EMPTY_PROMPT_RE;
-  return re.test(line) && !CODEX_PLACEHOLDER_PROMPT_RE.test(line);
+  return re.test(plainLine);
+}
+
+/**
+ * Strip OSC and CSI ANSI escape sequences from `tmux capture-pane -e` output.
+ */
+export function stripAnsi(text) {
+  return String(text ?? "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
+/**
+ * Remove ANSI SGR dim (code 2) spans while stripping all ANSI escape sequences.
+ * Used exclusively to distinguish ghost/placeholder suggestions (rendered dim by
+ * Claude Code, Codex, etc.) from real user-typed draft text on a prompt line.
+ */
+export function stripDimAnsi(text) {
+  const src = String(text ?? "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  let out = "";
+  let dim = false;
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] === "\x1b" && src[i + 1] === "[") {
+      let j = i + 2;
+      while (j < src.length && (src.charCodeAt(j) < 0x40 || src.charCodeAt(j) > 0x7e)) j++;
+      if (j < src.length) {
+        if (src[j] === "m") {
+          const params = src.slice(i + 2, j);
+          const codes = params === "" ? [0] : params.split(";").map((p) => (p === "" ? 0 : Number(p)));
+          for (const c of codes) {
+            if (c === 2) dim = true;
+            else if (c === 0 || c === 22) dim = false;
+          }
+        }
+        i = j + 1;
+        continue;
+      }
+    }
+    if (!dim) out += src[i];
+    i++;
+  }
+  return out;
+}
+
+function splitTailLines(capturedText) {
+  const rawAll = capturedText.split(/\r?\n/);
+  const rawTail = rawAll.slice(-18);
+  const plainTail = rawTail.map((l) => stripAnsi(l).replace(/\s+$/g, ""));
+  return { rawTail, plainTail };
 }
 
 /**
  * Locate a framed input box (`DIVIDER_RE` -> prompt -> optional `DIVIDER_RE`) in `tail`.
  * Returns `{ index, hasDraft, empty }` or `null` if no framed prompt box is present.
  */
-function findFramedPrompt(tail) {
-  for (let i = tail.length - 1; i >= 1; i--) {
-    if (!DIVIDER_RE.test(tail[i - 1])) continue;
-    const line = tail[i];
-    if (isEmptyPromptLine(line)) {
-      const next = tail[i + 1] ?? "";
+function findFramedPrompt(plainTail, rawTail = plainTail) {
+  for (let i = plainTail.length - 1; i >= 1; i--) {
+    if (!DIVIDER_RE.test(plainTail[i - 1])) continue;
+    const line = plainTail[i];
+    const rawLine = rawTail[i];
+    if (isEmptyPromptLine(line, rawLine)) {
+      const next = plainTail[i + 1] ?? "";
       const hasContinuation = Boolean(next && !DIVIDER_RE.test(next));
       return { index: i, empty: !hasContinuation, hasDraft: hasContinuation };
     }
-    if (isUserDraftPromptLine(line, { framed: true })) {
+    if (isUserDraftPromptLine(line, { framed: true, rawLine })) {
       return { index: i, empty: false, hasDraft: true };
     }
   }
@@ -141,14 +197,14 @@ function findFramedPrompt(tail) {
  * Locate an unframed Codex prompt line (`› ...` at column 0) near the bottom of `tail`
  * (Codex renders 1-3 status footer lines below its dividerless prompt).
  */
-function findCodexPrompt(tail) {
+function findCodexPrompt(plainTail, rawTail = plainTail) {
   let seenNonEmpty = 0;
-  for (let i = tail.length - 1; i >= 0 && seenNonEmpty < 6; i--) {
-    const line = tail[i];
+  for (let i = plainTail.length - 1; i >= 0 && seenNonEmpty < 6; i--) {
+    const line = plainTail[i];
     if (!line.trim()) continue;
     seenNonEmpty++;
     if (CODEX_PROMPT_LINE_RE.test(line)) {
-      const empty = isEmptyPromptLine(line);
+      const empty = isEmptyPromptLine(line, rawTail[i]);
       return { index: i, empty, hasDraft: !empty };
     }
   }
@@ -162,19 +218,21 @@ function findCodexPrompt(tail) {
  */
 export function hasUserDraftInPane(capturedText) {
   if (!capturedText || typeof capturedText !== "string") return false;
-  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
-  const tail = lines.slice(-18);
+  const { plainTail, rawTail } = splitTailLines(capturedText);
 
-  const framed = findFramedPrompt(tail);
+  const framed = findFramedPrompt(plainTail, rawTail);
   if (framed) return framed.hasDraft;
 
-  const codex = findCodexPrompt(tail);
+  const codex = findCodexPrompt(plainTail, rawTail);
   if (codex) return codex.hasDraft;
 
   // Catch boxed `│ > text │` and plain bottom prompts
-  const nonEmptyTail = tail.filter((l) => l.trim().length > 0).slice(-6);
-  for (const line of nonEmptyTail) {
-    if (isUserDraftPromptLine(line.trim())) return true;
+  const nonEmptyIdx = [];
+  for (let i = 0; i < plainTail.length; i++) {
+    if (plainTail[i].trim().length > 0) nonEmptyIdx.push(i);
+  }
+  for (const idx of nonEmptyIdx.slice(-6)) {
+    if (isUserDraftPromptLine(plainTail[idx].trim(), { rawLine: rawTail[idx].trim() })) return true;
   }
   return false;
 }
@@ -185,9 +243,8 @@ export function hasUserDraftInPane(capturedText) {
  */
 export function isPaneSafeToInterrupt(capturedText) {
   if (!capturedText || typeof capturedText !== "string") return false;
-  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
-  const tail = lines.slice(-18);
-  const tailJoined = tail.join("\n");
+  const { plainTail } = splitTailLines(capturedText);
+  const tailJoined = plainTail.join("\n");
   if (MODAL_OR_PROMPT_RE.test(tailJoined)) return false;
   if (!GENERATING_RE.test(tailJoined)) return false;
   if (hasUserDraftInPane(capturedText)) return false;
@@ -201,39 +258,38 @@ export function isPaneSafeToInterrupt(capturedText) {
  */
 export function isPaneSafeForHookIdleNudge(capturedText) {
   if (!capturedText || typeof capturedText !== "string") return false;
-  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
-  const tail = lines.slice(-18);
-  if (MODAL_OR_PROMPT_RE.test(tail.join("\n"))) return false;
+  const { plainTail, rawTail } = splitTailLines(capturedText);
+  if (MODAL_OR_PROMPT_RE.test(plainTail.join("\n"))) return false;
   if (hasUserDraftInPane(capturedText)) return false;
 
-  const framed = findFramedPrompt(tail);
+  const framed = findFramedPrompt(plainTail, rawTail);
   if (framed) {
-    const justAbove = tail.slice(Math.max(0, framed.index - 4), framed.index - 1);
+    const justAbove = plainTail.slice(Math.max(0, framed.index - 4), framed.index - 1);
     if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
-    const afterPrompt = tail.slice(framed.index + 1);
+    const afterPrompt = plainTail.slice(framed.index + 1);
     if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
     return true;
   }
 
-  const codex = findCodexPrompt(tail);
+  const codex = findCodexPrompt(plainTail, rawTail);
   if (codex) {
     const around = [
-      ...tail.slice(Math.max(0, codex.index - 4), codex.index),
-      ...tail.slice(codex.index + 1),
+      ...plainTail.slice(Math.max(0, codex.index - 4), codex.index),
+      ...plainTail.slice(codex.index + 1),
     ];
     if (ACTIVE_GENERATING_RE.test(around.join("\n"))) return false;
     return true;
   }
 
-  const recentNonEmpty = tail.filter((l) => l.trim().length > 0).slice(-6);
+  const recentNonEmpty = plainTail.filter((l) => l.trim().length > 0).slice(-6);
   if (ACTIVE_GENERATING_RE.test(recentNonEmpty.join("\n"))) return false;
   return true;
 }
 
 /**
- * Determine from `tmux capture-pane -p` text whether an agent TUI pane is sitting
- * idle at an empty input prompt (safe to nudge) vs. busy, in a modal dialog, or
- * has user-typed text in the input box.
+ * Determine from `tmux capture-pane -p -e` (or plain `-p`) text whether an agent
+ * TUI pane is sitting idle at an empty input prompt (safe to nudge) vs. busy, in a
+ * modal dialog, or has user-typed text in the input box.
  *
  * Used as a fallback when hook-driven `attention` state is not available.
  */
@@ -265,41 +321,44 @@ export function sleepSyncMs(ms) {
  * - Blocks if active generation (e.g. "✻ Thinking… (esc to interrupt)", spinners)
  *   appears immediately above or below the prompt.
  * - Allows historical completed lines like "✻ Thought for 4s" above the divider.
+ * - Ignores ANSI SGR dim placeholder/ghost suggestions (Claude Code, Codex, etc.).
  * - Recognizes Claude Code labeled dividers, Agy dividers, Codex prompts, and plain prompts.
  */
 export function isInputBoxIdle(capturedText) {
   if (!capturedText || typeof capturedText !== "string") return false;
-  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
-  const tail = lines.slice(-18);
-  if (MODAL_OR_PROMPT_RE.test(tail.join("\n"))) return false;
+  const { plainTail, rawTail } = splitTailLines(capturedText);
+  if (MODAL_OR_PROMPT_RE.test(plainTail.join("\n"))) return false;
 
   // 1. Framed TUI input box (Claude Code `❯`, Antigravity `>`, Codex `›` between rules)
-  const framed = findFramedPrompt(tail);
+  const framed = findFramedPrompt(plainTail, rawTail);
   if (framed) {
     if (!framed.empty) return false;
-    const justAbove = tail.slice(Math.max(0, framed.index - 4), framed.index - 1);
+    const justAbove = plainTail.slice(Math.max(0, framed.index - 4), framed.index - 1);
     if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
-    const afterPrompt = tail.slice(framed.index + 1);
+    const afterPrompt = plainTail.slice(framed.index + 1);
     if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
     return true;
   }
 
-  // 2. Unframed Codex prompt (`›` or `› Ask Codex to do anything` above footer lines)
-  const codex = findCodexPrompt(tail);
+  // 2. Unframed Codex prompt (`›` or dim placeholder above footer lines)
+  const codex = findCodexPrompt(plainTail, rawTail);
   if (codex) {
     if (!codex.empty) return false;
-    const justAbove = tail.slice(Math.max(0, codex.index - 4), codex.index);
+    const justAbove = plainTail.slice(Math.max(0, codex.index - 4), codex.index);
     if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
-    const afterPrompt = tail.slice(codex.index + 1);
+    const afterPrompt = plainTail.slice(codex.index + 1);
     if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
     return true;
   }
 
   // 3. Plain/unframed bottom prompt line
-  const nonEmpty = tail.filter((l) => l.length > 0);
-  const last = nonEmpty[nonEmpty.length - 1] ?? "";
-  if (!isEmptyPromptLine(last)) return false;
-  const justAbove = nonEmpty.slice(Math.max(0, nonEmpty.length - 4), nonEmpty.length - 1);
+  const nonEmptyIdx = [];
+  for (let i = 0; i < plainTail.length; i++) {
+    if (plainTail[i].length > 0) nonEmptyIdx.push(i);
+  }
+  const lastIdx = nonEmptyIdx[nonEmptyIdx.length - 1];
+  if (lastIdx === undefined || !isEmptyPromptLine(plainTail[lastIdx], rawTail[lastIdx])) return false;
+  const justAbove = nonEmptyIdx.slice(Math.max(0, nonEmptyIdx.length - 4), nonEmptyIdx.length - 1).map((i) => plainTail[i]);
   if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
   return true;
 }
@@ -345,7 +404,7 @@ export function nudgeIdleTmuxPane(
       return { nudged: false, reason: "pane_in_mode" };
     }
 
-    const capRes = runner("tmux", ["capture-pane", "-p", "-t", paneId, "-S", "-20"], {
+    const capRes = runner("tmux", ["capture-pane", "-p", "-e", "-t", paneId, "-S", "-20"], {
       encoding: "utf8",
       timeout: 800,
     });
@@ -359,7 +418,8 @@ export function nudgeIdleTmuxPane(
 
     if (!idle) {
       if (!allowInterrupt) {
-        if (MODAL_OR_PROMPT_RE.test(captured.split(/\r?\n/).slice(-18).join("\n"))) {
+        const plainTailJoined = splitTailLines(captured).plainTail.join("\n");
+        if (MODAL_OR_PROMPT_RE.test(plainTailJoined)) {
           return { nudged: false, reason: "blocked_on_prompt" };
         }
         if (hookConfirmedIdle && hasUserDraftInPane(captured)) {
@@ -381,7 +441,7 @@ export function nudgeIdleTmuxPane(
       const attempts = Math.max(1, Number(interruptPollAttempts) || 5);
       for (let attempt = 0; attempt < attempts; attempt++) {
         sleepSyncMs(attempt === 0 ? Math.max(enterDelayMs, interruptPollMs) : interruptPollMs);
-        const postEscCap = runner("tmux", ["capture-pane", "-p", "-t", paneId, "-S", "-20"], {
+        const postEscCap = runner("tmux", ["capture-pane", "-p", "-e", "-t", paneId, "-S", "-20"], {
           encoding: "utf8",
           timeout: 800,
         });

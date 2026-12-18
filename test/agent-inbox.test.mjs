@@ -137,6 +137,8 @@ import {
   coordinatorRouteKey,
   resolveWorkstreamKey,
   STATUS_BUCKET_ORDER,
+  stripAnsi,
+  stripDimAnsi,
   whereIs,
   workstreamEmoji,
   worktreeFolderOf,
@@ -4679,6 +4681,46 @@ try {
     const codexDraft = codexIdle.replace("› Ask Codex to do anything", "› fix the failing spec");
     assert.equal(isPaneIdleForNudge(codexDraft), false);
     assert.equal(hasUserDraftInPane(codexDraft), true);
+
+    // 2b. ANSI SGR dim placeholder/ghost suggestions (from `tmux capture-pane -p -e`)
+    assert.equal(stripAnsi("\x1b[39m❯\u00a0\x1b[2mTry \"how do I log an error?\"\x1b[0m"), '❯\u00a0Try "how do I log an error?"');
+    assert.equal(stripDimAnsi("\x1b[39m❯\u00a0\x1b[2mTry \"how do I log an error?\"\x1b[0m"), "❯\u00a0");
+
+    const claudeDimGhost = [
+      "\x1b[38;5;244m────────────────────────────────────────── fix/hook-driven-wake ─",
+      '\x1b[39m❯\u00a0\x1b[2mTry "how do I log an error?"\x1b[0m',
+      "\x1b[38;5;244m─────────────────────────────────────────────────────────────────",
+      "\x1b[39m  5h:0% | Opus 5.5 · high | ⎇ fix/hook-driven-wake",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(claudeDimGhost), true);
+    assert.equal(isPaneSafeForHookIdleNudge(claudeDimGhost), true);
+    assert.equal(hasUserDraftInPane(claudeDimGhost), false);
+
+    // User-typed text followed by inline dim autocomplete must still block as a user draft
+    const claudeTypedWithGhost = claudeDimGhost.replace(
+      '\x1b[39m❯\u00a0\x1b[2mTry "how do I log an error?"\x1b[0m',
+      "\x1b[39m❯\u00a0fix the \x1b[2mfailing test\x1b[0m"
+    );
+    assert.equal(isPaneIdleForNudge(claudeTypedWithGhost), false);
+    assert.equal(hasUserDraftInPane(claudeTypedWithGhost), true);
+
+    // Codex arbitrary dim placeholder text (no hardcoded string needed when -e is present)
+    const codexDimGhost = [
+      "\x1b[1m›\x1b[0m\x1b[48;2;42;67;76m \x1b[2mSummarize recent commits\x1b[0m\x1b[48;2;42;67;76m",
+      "\x1b[49m  GPT-6.3-Astra · Context 40% left",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(codexDimGhost), true);
+    assert.equal(hasUserDraftInPane(codexDimGhost), false);
+
+    // Dim busy indicator ("esc to interrupt" rendered in \x1b[2m) must STILL be detected as busy
+    const dimBusyIndicator = [
+      "\x1b[38;5;244m────────────────────────────────────────── fix/hook-driven-wake ─",
+      '\x1b[39m❯\u00a0\x1b[2mTry "anything"\x1b[0m',
+      "\x1b[38;5;244m─────────────────────────────────────────────────────────────────",
+      "\x1b[2m  Working… (esc to interrupt)\x1b[0m",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(dimBusyIndicator), false);
+    assert.equal(isPaneSafeForHookIdleNudge(dimBusyIndicator), false);
 
     // 3. Hook-driven attention state in nudgeIdleTmuxPane
     let tmuxInvoked = 0;
