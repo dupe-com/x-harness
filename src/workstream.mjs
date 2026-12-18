@@ -10,6 +10,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 
 const WORKTREE_MARKERS = ["/.claude/worktrees/", "/.agents/worktrees/", "/.worktrees/", "/branches/"];
@@ -79,6 +80,54 @@ export function detectTmuxTarget() {
     // tmux unavailable
   }
   return null;
+}
+
+function normalizeFsPath(p) {
+  if (!p) return null;
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const HARNESS_TMUX_COMMANDS = {
+  codex: new Set(["codex", "codex-cli"]),
+};
+
+/**
+ * Fallback tmux-pane lookup for harnesses whose MCP server runs in a detached daemon
+ * without `$TMUX` / `$TMUX_PANE` (notably Codex's `app-server-daemon`).
+ * Queries `tmux list-panes -a` (which talks to the user's default tmux socket even
+ * when `$TMUX` is unset) and returns a target ONLY when there is a single unambiguous
+ * pane running that harness in `cwd`.
+ */
+export function findUniqueTmuxPaneForHarness({ harness, cwd, runner = spawnSync } = {}) {
+  if (process.env.X_HARNESS_NO_TMUX_DISCOVERY === "1") return null;
+  const allowedCmds = HARNESS_TMUX_COMMANDS[String(harness || "").toLowerCase()];
+  const targetPath = normalizeFsPath(cwd);
+  if (!allowedCmds || !targetPath) return null;
+  try {
+    const res = runner(
+      "tmux",
+      ["list-panes", "-a", "-F", "#{session_name}:#{window_id}.#{pane_id}\t#{pane_current_command}\t#{pane_current_path}"],
+      { encoding: "utf8", timeout: 800 }
+    );
+    if (res.status !== 0 || !res.stdout) return null;
+    const matches = [];
+    for (const line of res.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [target, cmd, panePath] = line.split("\t");
+      if (!target || !cmd || !panePath) continue;
+      if (!allowedCmds.has(cmd.trim().toLowerCase())) continue;
+      if (normalizeFsPath(panePath.trim()) === targetPath) {
+        matches.push(target.trim());
+      }
+    }
+    return matches.length === 1 ? matches[0] : null;
+  } catch {
+    return null;
+  }
 }
 
 export function extractTmuxPaneId(tmuxTarget) {
@@ -368,7 +417,9 @@ export function nudgeIdleTmuxPane(
   nudgeText = "Check x-harness inbox",
   {
     runner = spawnSync,
-    enterDelayMs = runner === spawnSync ? 120 : 0,
+    // 350ms clears TUI paste-burst detectors (e.g. codex-tui treats rapid Enter
+    // right after a burst of literal keys as a pasted newline instead of submit).
+    enterDelayMs = runner === spawnSync ? 350 : 0,
     allowInterrupt = false,
     interruptPollAttempts = 5,
     interruptPollMs = runner === spawnSync ? 200 : 0,

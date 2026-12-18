@@ -17,7 +17,7 @@ import {
   sanitizeSegment,
 } from "./core.mjs";
 import { ensureWorktree, mapHarnessModeArgs, VALID_HARNESSES } from "./launcher.mjs";
-import { nudgeIdleTmuxPane } from "./workstream.mjs";
+import { findUniqueTmuxPaneForHarness, nudgeIdleTmuxPane } from "./workstream.mjs";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_WAIT_SECONDS = 110;
@@ -276,15 +276,37 @@ function deliverCompletionToParent(db, row, { resultText, errorText, status, exe
   // Wake parent if idle in tmux and not already actively waiting/watching
   if (process.env.X_HARNESS_NO_AUTO_WAKE === "1") return;
   const parent = db.get(
-    "SELECT name, pid, tmux_target, watcher_pid, last_nudged_at, attention, attention_at FROM agents WHERE name = ?",
+    "SELECT name, harness, cwd, pid, tmux_target, watcher_pid, last_nudged_at, attention, attention_at FROM agents WHERE name = ?",
     row.parent_name
   );
   if (!parent || !isPidAlive(parent.pid)) return;
   if (parent.watcher_pid && isPidAlive(parent.watcher_pid)) return;
-  if (!parent.tmux_target) return;
+  let parentTmuxTarget = parent.tmux_target || null;
+  if (!parentTmuxTarget && String(parent.harness || "").toLowerCase() === "codex" && parent.cwd) {
+    const peers = db
+      .all("SELECT name, pid FROM agents WHERE harness = 'codex' AND cwd = ?", parent.cwd)
+      .filter((r) => isPidAlive(r.pid) && r.name !== parent.name);
+    if (peers.length === 0) {
+      const candidate = findUniqueTmuxPaneForHarness({ harness: "codex", cwd: parent.cwd });
+      if (candidate) {
+        const holder = db
+          .all("SELECT name, pid FROM agents WHERE tmux_target = ?", candidate)
+          .find((r) => isPidAlive(r.pid) && r.name !== parent.name);
+        if (!holder) {
+          parentTmuxTarget = candidate;
+          try {
+            db.run("UPDATE agents SET tmux_target = ? WHERE name = ? AND tmux_target IS NULL", candidate, parent.name);
+          } catch {
+            // Best-effort backfill
+          }
+        }
+      }
+    }
+  }
+  if (!parentTmuxTarget) return;
   if (parent.last_nudged_at && now - parent.last_nudged_at < 5000) return;
 
-  const nudge = nudgeIdleTmuxPane(parent.tmux_target, "Check x-harness inbox", {
+  const nudge = nudgeIdleTmuxPane(parentTmuxTarget, "Check x-harness inbox", {
     attention: parent.attention ?? null,
     attentionAt: parent.attention_at ?? null,
     now,

@@ -6,6 +6,7 @@ import {
   computeWaitingStatus,
   detectGitContext,
   detectTmuxTarget,
+  findUniqueTmuxPaneForHarness,
   inferRole,
   inferWorkstreamKey,
   nudgeIdleTmuxPane,
@@ -308,7 +309,24 @@ export function createInboxSession(db, opts = {}) {
     opts.project !== undefined
       ? opts.project
       : projectOf(cwd, gitCtx.gitCommonDir) ?? (opts.worktreeRoot ? projectOf(opts.worktreeRoot) : null);
-  const tmuxTarget = opts.tmuxTarget !== undefined ? opts.tmuxTarget : detectTmuxTarget();
+  const resolveCodexTmuxTarget = (targetHarness, targetCwd, excludeName = null) => {
+    if (String(targetHarness || "").toLowerCase() !== "codex" || !targetCwd) return null;
+    // Only match when unambiguous: at most one other online codex agent in this cwd
+    const peers = db
+      .all("SELECT name, pid, tmux_target FROM agents WHERE harness = 'codex' AND cwd = ?", targetCwd)
+      .filter((r) => isPidAlive(r.pid) && r.name !== excludeName);
+    if (peers.length > 0) return null;
+    const candidate = findUniqueTmuxPaneForHarness({ harness: "codex", cwd: targetCwd });
+    if (!candidate) return null;
+    const holder = db
+      .all("SELECT name, pid FROM agents WHERE tmux_target = ?", candidate)
+      .find((r) => isPidAlive(r.pid) && r.name !== excludeName);
+    return holder ? null : candidate;
+  };
+  const tmuxTarget =
+    opts.tmuxTarget !== undefined
+      ? opts.tmuxTarget
+      : detectTmuxTarget() || resolveCodexTmuxTarget(harness, cwd);
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
@@ -859,7 +877,7 @@ export function createInboxSession(db, opts = {}) {
       cleanTo === "*"
         ? null
         : db.get(
-            "SELECT id, name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode, attention, attention_at FROM agents WHERE name = ?",
+            "SELECT id, name, harness, cwd, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode, attention, attention_at FROM agents WHERE name = ?",
             cleanTo
           );
 
@@ -915,15 +933,37 @@ export function createInboxSession(db, opts = {}) {
     );
 
     const recipientOnline = Boolean(recipientRow && isPidAlive(recipientRow.pid));
+    let recipientTmuxTarget = recipientRow?.tmux_target || null;
+    if (
+      cleanTo !== "*" &&
+      recipientOnline &&
+      !recipientTmuxTarget &&
+      cleanDeliverMode !== "passive" &&
+      process.env.X_HARNESS_NO_AUTO_WAKE !== "1"
+    ) {
+      const discovered = resolveCodexTmuxTarget(recipientRow.harness, recipientRow.cwd, recipientRow.name);
+      if (discovered) {
+        recipientTmuxTarget = discovered;
+        try {
+          db.run(
+            "UPDATE agents SET tmux_target = ? WHERE name = ? AND tmux_target IS NULL",
+            discovered,
+            cleanTo
+          );
+        } catch {
+          // Best-effort backfill
+        }
+      }
+    }
     let wakeStatus = "none";
     if (cleanTo !== "*" && recipientOnline) {
       if (recipientRow.watcher_pid && isPidAlive(recipientRow.watcher_pid)) {
         wakeStatus = "watcher";
       } else if (cleanDeliverMode === "passive" || process.env.X_HARNESS_NO_AUTO_WAKE === "1") {
         wakeStatus = "disabled";
-      } else if (!recipientRow.tmux_target) {
+      } else if (!recipientTmuxTarget) {
         wakeStatus = "no_tmux";
-      } else if (tmuxTarget && recipientRow.tmux_target === tmuxTarget) {
+      } else if (tmuxTarget && recipientTmuxTarget === tmuxTarget) {
         wakeStatus = "same_pane";
       } else if (
         recipientRow.last_nudged_at &&
@@ -931,7 +971,7 @@ export function createInboxSession(db, opts = {}) {
       ) {
         wakeStatus = "rate_limited";
       } else {
-        const nudge = nudgeIdleTmuxPane(recipientRow.tmux_target, "Check x-harness inbox", {
+        const nudge = nudgeIdleTmuxPane(recipientTmuxTarget, "Check x-harness inbox", {
           allowInterrupt: cleanDeliverMode === "interrupt",
           attention: recipientRow.attention ?? null,
           attentionAt: recipientRow.attention_at ?? null,

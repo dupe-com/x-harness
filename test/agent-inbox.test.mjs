@@ -122,6 +122,7 @@ import {
   bareNameShared,
   bucketForAgent,
   extractTmuxPaneId,
+  findUniqueTmuxPaneForHarness,
   groupAgentsByBucket,
   hasUserDraftInPane,
   askWorkWhere,
@@ -1732,7 +1733,7 @@ try {
     assert.ok(claudeHandoff.data.systemMessage?.includes('Handoff loaded -- "Rearmed Handoff"'));
     assert.ok(claudeHandoff.data.hookSpecificOutput?.additionalContext?.includes("Fresh write re-arms pickup."));
 
-    // Codex SessionStart prints plain text on fresh handoff
+    // Codex SessionStart emits hookSpecificOutput JSON on fresh handoff
     const futureSec2 = futureSec + 5;
     writeFileSync(h2.path, "# Codex Pickup\n\n> Plain stdout delivery.\n");
     utimesSync(h2.path, futureSec2, futureSec2);
@@ -1742,7 +1743,8 @@ try {
       { X_HARNESS_HANDOFF_DIR: handoffRoot }
     );
     assert.equal(codexHandoff.code, 0);
-    assert.ok(codexHandoff.raw.includes("Codex Pickup"));
+    assert.equal(codexHandoff.data?.hookSpecificOutput?.hookEventName, "SessionStart");
+    assert.ok(codexHandoff.data?.hookSpecificOutput?.additionalContext?.includes("Codex Pickup"));
 
     // Stale handoff (> 60m old) offers without inlining body
     const staleSec = Math.floor(Date.now() / 1000) - 7200;
@@ -4886,7 +4888,7 @@ try {
       assert.equal(csStart.code, 0);
       assert.equal(readAgentRow().attention, "idle");
 
-      // UserPromptSubmit sets attention=working and surfaces unread as plain text
+      // UserPromptSubmit sets attention=working and surfaces unread as hookSpecificOutput JSON
       const helper = createInboxSession(hookDb, { harness: "claude", name: "claude-helper-send", cwd: codexCwd });
       await helper.sendMessage({ to: "codex-hook-test", body: "First ping for codex", deliverMode: "passive" });
       const csPrompt = await runHookCmd(
@@ -4894,7 +4896,8 @@ try {
         { hook_event_name: "UserPromptSubmit", cwd: codexCwd }
       );
       assert.equal(csPrompt.code, 0);
-      assert.ok(csPrompt.raw.includes("First ping for codex"));
+      assert.equal(csPrompt.data?.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+      assert.ok(csPrompt.data?.hookSpecificOutput?.additionalContext?.includes("First ping for codex"));
       assert.equal(readAgentRow().attention, "working");
 
       // New unread message arriving mid-turn triggers Codex Stop JSON block and keeps attention=working
@@ -4961,6 +4964,43 @@ try {
     } finally {
       hookDb.close();
       rmSync(codexCwd, { recursive: true, force: true });
+    }
+    // 7. findUniqueTmuxPaneForHarness discovers an unambiguous Codex tmux pane without $TMUX
+    {
+      const paneDir = mkdtempSync(join(tmpdir(), "xh-codex-pane-"));
+      try {
+        const singlePaneRunner = () => ({
+          status: 0,
+          stdout: [
+            `dev:@1.%10\tclaude\t${paneDir}`,
+            `dev:@1.%11\tcodex\t${paneDir}`,
+            "dev:@2.%20\tcodex\t/tmp/other-project",
+          ].join("\n"),
+        });
+        assert.equal(
+          findUniqueTmuxPaneForHarness({ harness: "codex", cwd: paneDir, runner: singlePaneRunner }),
+          "dev:@1.%11"
+        );
+        // Ambiguous: two codex panes in the same cwd -> returns null
+        const dupPaneRunner = () => ({
+          status: 0,
+          stdout: [
+            `dev:@1.%11\tcodex\t${paneDir}`,
+            `dev:@1.%12\tcodex\t${paneDir}`,
+          ].join("\n"),
+        });
+        assert.equal(
+          findUniqueTmuxPaneForHarness({ harness: "codex", cwd: paneDir, runner: dupPaneRunner }),
+          null
+        );
+        // Non-codex harness returns null
+        assert.equal(
+          findUniqueTmuxPaneForHarness({ harness: "claude", cwd: paneDir, runner: singlePaneRunner }),
+          null
+        );
+      } finally {
+        rmSync(paneDir, { recursive: true, force: true });
+      }
     }
   }
 

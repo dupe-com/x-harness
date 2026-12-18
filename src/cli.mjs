@@ -1204,7 +1204,15 @@ export async function runHook(argv) {
     if (event === "Stop") {
       console.log(JSON.stringify({ decision: "block", reason: combined }));
     } else {
-      console.log(combined);
+      const hookEventName = isSessionStart ? "SessionStart" : event;
+      console.log(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName,
+            additionalContext: combined,
+          },
+        })
+      );
     }
   } else if (harness === "claude") {
     if (event === "Stop") {
