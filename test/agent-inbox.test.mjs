@@ -4628,7 +4628,21 @@ try {
   // that looked like "no repo checklist", so /post-merge never handed over to the repo's own skill.
   {
     const skillsDir = resolve(__dirname, "..", "skills");
-    const bashBlocks = (md) => [...md.matchAll(/```(?:bash|sh|shell|zsh)?\n([\s\S]*?)```/g)].map((m) => m[1]);
+    // Shell code blocks, read fence by fence so a closing fence is never taken for an opening one.
+    const bashBlocks = (md) => {
+      const blocks = [];
+      let open = null;
+      for (const line of md.split("\n")) {
+        const fence = line.match(/^\s*```(\S*)/);
+        if (fence && open === null) open = { shell: /^(bash|sh|shell|zsh|)$/.test(fence[1]), lines: [] };
+        else if (fence) {
+          if (open.shell) blocks.push(open.lines.join("\n"));
+          open = null;
+        } else if (open) open.lines.push(line);
+      }
+      return blocks;
+    };
+    assert.deepEqual(bashBlocks("```ts\nx\n```\ntext\n```bash\nls a\n```\n```\nb\n```"), ["ls a", "b"]);
 
     const postMerge = readFileSync(join(skillsDir, "post-merge", "SKILL.md"), "utf8");
     const step0 = postMerge.split("## 0.")[1].split("## 1.")[0];
@@ -4638,11 +4652,20 @@ try {
     const repo = realpathSync(mkdtempSync(join(tmpdir(), "xh-postmerge-")));
     try {
       assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
-      const runCheck = () =>
+      const runCheck = (cwd = repo) =>
         spawnSync("bash", ["-c", `ls() { echo "ls: broken alias" >&2; return 2; }\n${check}`], {
-          cwd: repo,
+          cwd,
           encoding: "utf8",
+          env: { ...process.env, GIT_CEILING_DIRECTORIES: tmpdir() },
         });
+
+      const outside = realpathSync(mkdtempSync(join(tmpdir(), "xh-postmerge-nogit-")));
+      try {
+        const r0 = runCheck(outside);
+        assert.equal(r0.stdout.trim(), "not in a git checkout: cd into the PR's repo and run this again");
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
 
       let r = runCheck();
       assert.equal(r.status, 0, r.stderr);
@@ -4658,16 +4681,23 @@ try {
       assert.equal(r.status, 0, r.stderr);
       const lines = r.stdout.trim().split("\n");
       assert.deepEqual(lines, [
-        `repo checklist: ${repo}/.claude/skills/post-merge/SKILL.md (real path ${repoSkill})`,
-        `repo checklist: ${repoSkill} (real path ${repoSkill})`,
+        `repo checklist: ${repo}/.claude/skills/post-merge/SKILL.md`,
+        `repo checklist: ${repoSkill}`,
       ]);
+
+      // A repo that carries this general skill itself must not be handed over to (it would loop).
+      writeFileSync(repoSkill, postMerge);
+      r = runCheck();
+      assert.equal(r.status, 0, r.stderr);
+      assert.doesNotMatch(r.stdout, /^repo checklist:/m);
+      assert.match(r.stdout, /^same general skill \(ignore\): /m);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
 
     // No bundled skill runs a bare `ls` in a bash block, where an alias would fail silently.
-    const bareLs = /(^|[;&|(!]|\$\(|\b(?:then|do|else|elif|while|until)\b)\s*ls(\s|$)/m;
-    for (const bad of ["ls -la", "if x; then ls a; fi", "for f in *; do ls \"$f\"; done", "x=$(ls a)", "a && ls b"]) {
+    const bareLs = /(^|[;&|(!]|\$\(|\b(?:if|then|do|else|elif|while|until)\b)\s*ls(\s|$)/m;
+    for (const bad of ["ls -la", "if x; then ls a; fi", "for f in *; do ls \"$f\"; done", "x=$(ls a)", "a && ls b", "if ls \"$p\" 2>/dev/null; then x; fi"]) {
       assert.match(bad, bareLs, bad);
     }
     for (const ok of ["command ls a", "echo also", "lsof -i", "# tools: ls"]) assert.doesNotMatch(ok, bareLs, ok);

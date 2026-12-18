@@ -12,28 +12,40 @@ and works through it with the user.
 
 ## 0. Use the repo's own checklist if there is one
 
-Look in the repo for its own post-merge skill. Run this as written:
+Look in the repo for its own post-merge skill. Run this as written, from inside the PR's repo:
 
 ```bash
-root=$(git rev-parse --show-toplevel)
-found=0
-for f in "$root"/.claude/skills/post-merge/SKILL.md "$root"/.agents/skills/post-merge/SKILL.md; do
-  if [ -f "$f" ]; then found=1; printf 'repo checklist: %s (real path %s)\n' "$f" "$(realpath "$f" 2>/dev/null || echo "$f")"; fi
-done
-[ "$found" = 1 ] || echo "no repo checklist"
+if ! root=$(git rev-parse --show-toplevel); then
+  echo "not in a git checkout: cd into the PR's repo and run this again"
+else
+  found=0
+  for f in "$root"/.claude/skills/post-merge/SKILL.md "$root"/.agents/skills/post-merge/SKILL.md; do
+    [ -f "$f" ] || continue
+    found=1
+    if grep -qx '# /post-merge: what to do after a PR merges' "$f"; then
+      echo "same general skill (ignore): $f"
+    else
+      echo "repo checklist: $f"
+    fi
+  done
+  [ "$found" = 1 ] || echo "no repo checklist"
+fi
 ```
 
 It uses the shell's own `[ -f ]` test on purpose. Do not swap in `ls`: in many shells `ls` is an
 alias (for example `eza --icons`) that fails on these arguments, and the failure looks exactly like
-"no file". Trust only the explicit `no repo checklist` line.
+"no file". Act only on the line it prints:
 
-If it prints a repo checklist whose real path is not this file's, read it and follow it instead
-of steps 1 to 6 below. It knows things about the repo that this general version cannot. In Claude
-Code, a user-level skill replaces a project skill with the same name, so this skill must hand over
-to the repo's version itself. The repo's file may name its own helper scripts or skills; use them
-as it says. If its checklist ends with a step that records the run (for example a marker file its
-hooks or status line read), do that step too: skipping it leaves them reminding everyone that
-post-merge has not run.
+- `repo checklist: <path>`: read that file and follow it instead of steps 1 to 6 below. It knows
+  things about the repo that this general version cannot. In Claude Code, a user-level skill
+  replaces a project skill with the same name, so this skill must hand over to the repo's version
+  itself. The repo's file may name its own helper scripts or skills; use them as it says. If its
+  checklist ends with a step that records the run (for example a marker file its hooks or status
+  line read), do that step too: skipping it leaves them reminding everyone that post-merge has not
+  run. Two lines that name the same file through a symlink are one checklist.
+- `same general skill (ignore)` or `no repo checklist`: carry on with step 1.
+- `not in a git checkout`: change into the repo the PR belongs to and run the check again before
+  going on. Without it you cannot tell whether the repo has its own checklist.
 
 ## 1. Find the PR
 
