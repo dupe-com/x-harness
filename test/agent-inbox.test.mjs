@@ -36,6 +36,7 @@ import {
 import { getWorkstreamStatus, listWorkstreamSessions, submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
 import {
   assertPermissionCeiling,
+  computeSendNextHint,
   createInboxSession,
   lowerPermissionMode,
   normalizePermissionMode,
@@ -121,18 +122,25 @@ import {
   bareNameShared,
   bucketForAgent,
   extractTmuxPaneId,
+  findUniqueTmuxPaneForHarness,
   groupAgentsByBucket,
+  hasUserDraftInPane,
   askWorkWhere,
   inferRole,
   inferWorkstream,
   inferWorkstreamKey,
   isPaneIdleForNudge,
+  isPaneSafeForHookIdleNudge,
+  isPaneSafeToInterrupt,
+  isPaneVerifiedForAgent,
   projectOf,
   nudgeIdleTmuxPane,
   requireWorkstreamKey,
   coordinatorRouteKey,
   resolveWorkstreamKey,
   STATUS_BUCKET_ORDER,
+  stripAnsi,
+  stripDimAnsi,
   whereIs,
   workstreamEmoji,
   worktreeFolderOf,
@@ -1726,7 +1734,7 @@ try {
     assert.ok(claudeHandoff.data.systemMessage?.includes('Handoff loaded -- "Rearmed Handoff"'));
     assert.ok(claudeHandoff.data.hookSpecificOutput?.additionalContext?.includes("Fresh write re-arms pickup."));
 
-    // Codex SessionStart prints plain text on fresh handoff
+    // Codex SessionStart emits hookSpecificOutput JSON on fresh handoff
     const futureSec2 = futureSec + 5;
     writeFileSync(h2.path, "# Codex Pickup\n\n> Plain stdout delivery.\n");
     utimesSync(h2.path, futureSec2, futureSec2);
@@ -1736,7 +1744,8 @@ try {
       { X_HARNESS_HANDOFF_DIR: handoffRoot }
     );
     assert.equal(codexHandoff.code, 0);
-    assert.ok(codexHandoff.raw.includes("Codex Pickup"));
+    assert.equal(codexHandoff.data?.hookSpecificOutput?.hookEventName, "SessionStart");
+    assert.ok(codexHandoff.data?.hookSpecificOutput?.additionalContext?.includes("Codex Pickup"));
 
     // Stale handoff (> 60m old) offers without inlining body
     const staleSec = Math.floor(Date.now() / 1000) - 7200;
@@ -4610,6 +4619,602 @@ try {
       } finally {
         tm("kill-server");
         rmSync(join(tmpdir(), `xh-alerts-markers-${process.pid}`), { recursive: true, force: true });
+      }
+    }
+  }
+
+  // Option A: Hook-driven wake state, modern Claude/Codex pane detection, and Codex hooks schema
+  {
+    // 1. Real Claude Code pane with branch-labeled top divider, completed "Thought for 4s", and sitrep `❯` footer
+    const labeledClaudeIdle = [
+      "✻ Thought for 4s · done 2:54 PM",
+      "                                  ✔ Update installed · Restart to update",
+      "────────────────────────────────────────────────── feature/misc-coord ─",
+      "❯\u00a0",
+      "───────────────────────────────────────────────────────────────────────",
+      "  CTX 16% · 158.4K | Opus 5.5 | ⎇ feature/misc-coord",
+      "  ·",
+      "  ❯ Run the misc team: readouts and open asks",
+      "  ⏸ NEXT Waiting on you: approve Slack reply",
+      "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(labeledClaudeIdle), true);
+    assert.equal(hasUserDraftInPane(labeledClaudeIdle), false);
+    // Completed "Thought for 4s" history alone must NOT authorize Escape-interrupting a finished pane
+    assert.equal(isPaneSafeToInterrupt(labeledClaudeIdle), false);
+    assert.equal(isPaneSafeToInterrupt("✻ Thought for 4s\nAll done.\n"), false);
+
+    // Same labeled divider with user typing inside the input box -> NOT idle
+    const labeledClaudeTyping = labeledClaudeIdle.replace("❯\u00a0", "❯ hold on let me check");
+    assert.equal(isPaneIdleForNudge(labeledClaudeTyping), false);
+    assert.equal(hasUserDraftInPane(labeledClaudeTyping), true);
+
+    // Busy Claude pane with labeled divider + sitrep `❯` footer -> NOT idle, safe to interrupt
+    const labeledClaudeBusy = [
+      "────────────────────────────────────────────── feature/frag-reload ─",
+      "❯\u00a0",
+      "────────────────────────────────────────────────────────────────────",
+      "  ❯ Keep 'See match' % after reload",
+      "  ⚙ NOW Applying 3 review fixes",
+      "  ⏵⏵ auto mode on · esc to interrupt · ← 1 agent",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(labeledClaudeBusy), false);
+    assert.equal(isPaneSafeToInterrupt(labeledClaudeBusy), true);
+
+    // 2. Codex dividerless prompt with placeholder text and footer
+    const codexIdle = [
+      "• Completed `/root/adoption`",
+      "    ▸ Explored files · ran 5 commands",
+      "",
+      "› Ask Codex to do anything",
+      "",
+      "  GPT-6.3-Astra · Context 59% left · feature/misc-cart-logic",
+      "  ← for agents · ? for shortcuts",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(codexIdle), true);
+    assert.equal(hasUserDraftInPane(codexIdle), false);
+
+    const codexBusy = [
+      "• Checking platform coverage (51m 09s • esc to interrupt)",
+      "  └ Tip: When plugins are enabled, use /plugins",
+      "",
+      "› Ask Codex to do anything",
+      "",
+      "  GPT-6.3-Astra · Context 59% left",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(codexBusy), false);
+
+    const codexDraft = codexIdle.replace("› Ask Codex to do anything", "› fix the failing spec");
+    assert.equal(isPaneIdleForNudge(codexDraft), false);
+    assert.equal(hasUserDraftInPane(codexDraft), true);
+
+    // 2b. ANSI SGR dim placeholder/ghost suggestions (from `tmux capture-pane -p -e`)
+    assert.equal(stripAnsi("\x1b[39m❯\u00a0\x1b[2mTry \"how do I log an error?\"\x1b[0m"), '❯\u00a0Try "how do I log an error?"');
+    assert.equal(stripDimAnsi("\x1b[39m❯\u00a0\x1b[2mTry \"how do I log an error?\"\x1b[0m"), "❯\u00a0");
+
+    const claudeDimGhost = [
+      "\x1b[38;5;244m────────────────────────────────────────── fix/hook-driven-wake ─",
+      '\x1b[39m❯\u00a0\x1b[2mTry "how do I log an error?"\x1b[0m',
+      "\x1b[38;5;244m─────────────────────────────────────────────────────────────────",
+      "\x1b[39m  5h:0% | Opus 5.5 · high | ⎇ fix/hook-driven-wake",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(claudeDimGhost), true);
+    assert.equal(isPaneSafeForHookIdleNudge(claudeDimGhost), true);
+    assert.equal(hasUserDraftInPane(claudeDimGhost), false);
+
+    // User-typed text followed by inline dim autocomplete must still block as a user draft
+    const claudeTypedWithGhost = claudeDimGhost.replace(
+      '\x1b[39m❯\u00a0\x1b[2mTry "how do I log an error?"\x1b[0m',
+      "\x1b[39m❯\u00a0fix the \x1b[2mfailing test\x1b[0m"
+    );
+    assert.equal(isPaneIdleForNudge(claudeTypedWithGhost), false);
+    assert.equal(hasUserDraftInPane(claudeTypedWithGhost), true);
+
+    // Codex arbitrary dim placeholder text (no hardcoded string needed when -e is present)
+    const codexDimGhost = [
+      "\x1b[1m›\x1b[0m\x1b[48;2;42;67;76m \x1b[2mSummarize recent commits\x1b[0m\x1b[48;2;42;67;76m",
+      "\x1b[49m  GPT-6.3-Astra · Context 40% left",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(codexDimGhost), true);
+    assert.equal(hasUserDraftInPane(codexDimGhost), false);
+
+    // Dim busy indicator ("esc to interrupt" rendered in \x1b[2m) must STILL be detected as busy
+    const dimBusyIndicator = [
+      "\x1b[38;5;244m────────────────────────────────────────── fix/hook-driven-wake ─",
+      '\x1b[39m❯\u00a0\x1b[2mTry "anything"\x1b[0m',
+      "\x1b[38;5;244m─────────────────────────────────────────────────────────────────",
+      "\x1b[2m  Working… (esc to interrupt)\x1b[0m",
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(dimBusyIndicator), false);
+    assert.equal(isPaneSafeForHookIdleNudge(dimBusyIndicator), false);
+
+    // 3. Hook-driven attention state in nudgeIdleTmuxPane
+    let tmuxInvoked = 0;
+    const countingRunner = (paneText) => (_cmd, args) => {
+      tmuxInvoked++;
+      if (args[0] === "display-message") return { status: 0, stdout: "0\n", stderr: "" };
+      if (args[0] === "capture-pane") return { status: 0, stdout: paneText, stderr: "" };
+      return { status: 0, stdout: "", stderr: "" };
+    };
+
+    // attention=blocked short-circuits before touching tmux
+    tmuxInvoked = 0;
+    const blockedWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: countingRunner(labeledClaudeIdle),
+      attention: "blocked",
+    });
+    assert.equal(blockedWake.nudged, false);
+    assert.equal(blockedWake.reason, "blocked_on_prompt");
+    assert.equal(tmuxInvoked, 0);
+
+    const blockedInterrupt = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: countingRunner(labeledClaudeBusy),
+      attention: "blocked",
+      allowInterrupt: true,
+    });
+    assert.equal(blockedInterrupt.nudged, false);
+    assert.equal(blockedInterrupt.reason, "unsafe_to_interrupt");
+    assert.equal(tmuxInvoked, 0);
+
+    // Fresh attention=working short-circuits without scraping tmux
+    const nowMs = Date.now();
+    tmuxInvoked = 0;
+    const workingWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: countingRunner(labeledClaudeIdle),
+      attention: "working",
+      attentionAt: nowMs - 2000,
+      now: nowMs,
+    });
+    assert.equal(workingWake.nudged, false);
+    assert.equal(workingWake.reason, "busy_or_active");
+    assert.equal(tmuxInvoked, 0);
+
+    // Stale attention=working (>15s, e.g. Escape-aborted turn) recovers when pane visibly idle
+    const staleWorkingWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: countingRunner(labeledClaudeIdle),
+      attention: "working",
+      attentionAt: nowMs - 30_000,
+      now: nowMs,
+    });
+    assert.equal(staleWorkingWake.nudged, true);
+    assert.equal(staleWorkingWake.reason, "tmux_nudged");
+
+    // Hook-confirmed idle/done fails closed on an unrecognized prompt unless the live pane
+    // is positively verified as running the target agent (never types into a reused shell/TUI).
+    const redesignedTui = [
+      "All tests passed.",
+      "╭──────────────────────────────────╮",
+      "│ Ask anything...                  │",
+      "╰──────────────────────────────────╯",
+      "status: ready",
+    ].join("\n");
+    assert.equal(isPaneSafeForHookIdleNudge(redesignedTui), false, "must fail closed without pane verification");
+    assert.equal(isPaneSafeForHookIdleNudge(redesignedTui, { paneVerified: true }), true);
+
+    const paneMetaRunner = ({ paneText, displayOut, psOut = "" }) => (cmd, args) => {
+      if (cmd === "ps") return { status: 0, stdout: psOut, stderr: "" };
+      if (args[0] === "display-message") return { status: 0, stdout: displayOut, stderr: "" };
+      if (args[0] === "capture-pane") return { status: 0, stdout: paneText, stderr: "" };
+      return { status: 0, stdout: "", stderr: "" };
+    };
+
+    // Unverified pane (no command info / vim / reused zsh) refuses unrecognized prompt even with attention=done
+    const unverifiedWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: countingRunner(redesignedTui),
+      attention: "done",
+    });
+    assert.equal(unverifiedWake.nudged, false);
+    assert.equal(unverifiedWake.reason, "pane_not_agent");
+
+    const vimPaneWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: redesignedTui, displayOut: "0\t0\tvim\t4000\n" }),
+      attention: "idle",
+      harness: "claude",
+    });
+    assert.equal(vimPaneWake.nudged, false);
+    assert.equal(vimPaneWake.reason, "pane_not_agent");
+
+    // Unrelated foreground TUI (vim/ssh) with a stale Codex/Claude prompt must also be rejected
+    const vimStaleCodexWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({
+        paneText: "› Ask Codex to do anything\ngpt-5.4 · 90% left\n",
+        displayOut: "0\t0\tvim\t4000\n",
+      }),
+      attention: "idle",
+      harness: "codex",
+    });
+    assert.equal(vimStaleCodexWake.nudged, false);
+    assert.equal(vimStaleCodexWake.reason, "pane_not_agent");
+
+    const sshStaleClaudeWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tssh\t4000\n" }),
+      attention: "done",
+      harness: "claude",
+    });
+    assert.equal(sshStaleClaudeWake.nudged, false);
+    assert.equal(sshStaleClaudeWake.reason, "pane_not_agent");
+
+    // Reused shell or dead pane refuses nudge even if an old agent prompt remains in scrollback
+    const reusedShellWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tzsh\t4000\n" }),
+      attention: "idle",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(reusedShellWake.nudged, false);
+    assert.equal(reusedShellWake.reason, "pane_not_agent");
+
+    // Ctrl-Z'd agent (stopped `T` state under zsh) is NOT verified and must be refused
+    const ctrlZPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 T /Users/dev/.local/bin/claude",
+      "4100 4050 S node",
+    ].join("\n");
+    const ctrlZWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tzsh\t4000\n", psOut: ctrlZPs }),
+      attention: "done",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(ctrlZWake.nudged, false);
+    assert.equal(ctrlZWake.reason, "pane_not_agent");
+
+    // Ancestry fallback must verify the foreground process matches `harness` — rejecting
+    // orphaned MCP wrappers, reused PIDs (e.g. vim), wrong harnesses, and unrelated scripts.
+    const orphanedMcpPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ node /path/to/wrapper.mjs",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    const orphanedMcpWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tzsh\t4000\n", psOut: orphanedMcpPs }),
+      attention: "idle",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(orphanedMcpWake.nudged, false);
+    assert.equal(orphanedMcpWake.reason, "pane_not_agent");
+
+    const reusedPidVimPs = [
+      "4000 100 Ss+ zsh",
+      "4100 4000 S+ vim /Users/dev/.local/bin/claude",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "zsh",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: reusedPidVimPs }),
+      }),
+      false
+    );
+
+    const wrongHarnessPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ /opt/homebrew/bin/codex",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "zsh",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: wrongHarnessPs }),
+      }),
+      false
+    );
+
+    const unrelatedNodeArgPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ node server.js --claude",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "node",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: unrelatedNodeArgPs }),
+      }),
+      false
+    );
+
+    // Runtime-wrapped matching harness (`node .../codex` or npm `@anthropic-ai/claude-code/cli.js`) verifies
+    const nodeCodexPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ node /opt/homebrew/bin/codex --model o3",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "codex",
+        pid: 4100,
+        paneCommand: "node",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: nodeCodexPs }),
+      }),
+      true
+    );
+
+    const npmClaudePs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ /opt/homebrew/bin/node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "node",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: npmClaudePs }),
+      }),
+      true
+    );
+
+    const deadPaneWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t1\tzsh\t4000\n" }),
+      attention: "idle",
+      harness: "claude",
+    });
+    assert.equal(deadPaneWake.nudged, false);
+    assert.equal(deadPaneWake.reason, "pane_dead");
+
+    // Verified live agent pane (native semver binary or foreground wrapped child) allows redesignedTui wake
+    assert.equal(isPaneVerifiedForAgent({ harness: "claude", paneCommand: "2.1.353" }), true);
+    assert.equal(isPaneVerifiedForAgent({ harness: "agy", paneCommand: "antigravity" }), true);
+    assert.equal(isPaneVerifiedForAgent({ harness: "codex", paneCommand: "codex" }), true);
+    assert.equal(isPaneVerifiedForAgent({ harness: "claude", paneCommand: "zsh" }), false);
+
+    const hookIdleWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: redesignedTui, displayOut: "0\t0\t2.1.353\t4000\n" }),
+      attention: "done",
+      harness: "claude",
+    });
+    assert.equal(hookIdleWake.nudged, true);
+    assert.equal(hookIdleWake.reason, "tmux_nudged");
+
+    // Wrapper-launched Claude (`zsh -c claude` / `bun`) verifies via live foreground (`S+`) ancestry
+    const wrappedPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ /Users/dev/.local/bin/claude",
+      "4100 4050 S+ node",
+    ].join("\n");
+    const wrappedWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: redesignedTui, displayOut: "0\t0\tzsh\t4000\n", psOut: wrappedPs }),
+      attention: "done",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(wrappedWake.nudged, true);
+    assert.equal(wrappedWake.reason, "tmux_nudged");
+
+    // Unrelated foreground TUI (e.g. vim opened via $EDITOR) is rejected even when Claude is in ancestry
+    const editorInClaudeWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tvim\t4000\n", psOut: wrappedPs }),
+      attention: "idle",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(editorInClaudeWake.nudged, false);
+    assert.equal(editorInClaudeWake.reason, "pane_not_agent");
+
+    // Hook-confirmed idle still respects safety guards (user typing, modal, active spinner)
+    const hookIdleTyping = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: countingRunner(labeledClaudeTyping),
+      attention: "idle",
+    });
+    assert.equal(hookIdleTyping.nudged, false);
+    assert.equal(hookIdleTyping.reason, "user_typing");
+
+    const hookIdleModal = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: countingRunner("Do you want to proceed?\n1. Yes  2. No\nEnter to select\n"),
+      attention: "idle",
+    });
+    assert.equal(hookIdleModal.nudged, false);
+    assert.equal(hookIdleModal.reason, "blocked_on_prompt");
+
+    // 4. computeSendNextHint surfaces actionable wake reasons
+    assert.match(
+      computeSendNextHint({ to: "codex-app", wakeStatus: "no_tmux", recipientOnline: true, deliverMode: "wake_idle" }),
+      /outside tmux.*watch --name codex-app/i
+    );
+    assert.match(
+      computeSendNextHint({ to: "claude-api", wakeStatus: "blocked_on_prompt", recipientOnline: true, deliverMode: "wake_idle" }),
+      /human prompt\/approval/i
+    );
+    assert.match(
+      computeSendNextHint({ to: "claude-api", wakeStatus: "user_typing", recipientOnline: true, deliverMode: "wake_idle" }),
+      /currently typing/i
+    );
+    assert.match(
+      computeSendNextHint({ to: "claude-api", wakeStatus: "pane_not_agent", recipientOnline: true, deliverMode: "wake_idle" }),
+      /does not appear to be running the agent foreground session/i
+    );
+
+    // 5. Codex hooks.json install/uninstall uses real `hooks: { SessionStart, UserPromptSubmit, Stop }` schema
+    const codexHome = mkdtempSync(join(tmpdir(), "xh-codex-hooks-"));
+    try {
+      mkdirSync(join(codexHome, ".codex"), { recursive: true });
+      const hooksPath = join(codexHome, ".codex", "hooks.json");
+      writeFileSync(
+        hooksPath,
+        JSON.stringify(
+          {
+            hooks: {
+              SessionStart: [{ matcher: "", hooks: [{ type: "command", command: "gh-axi", timeout: 10 }] }],
+            },
+            session_start: [
+              { type: "command", command: "node /old/x-harness.mjs hook --harness codex --event session_start", timeout: 5 },
+            ],
+          },
+          null,
+          2
+        )
+      );
+      const initRes = spawnSync(RUNTIME, [BIN, "init", "--only", "codex", "--no-skill", "--no-bin"], {
+        encoding: "utf8",
+        env: { ...process.env, HOME: codexHome },
+      });
+      assert.equal(initRes.status, 0, initRes.stderr);
+      const installed = JSON.parse(readFileSync(hooksPath, "utf8"));
+      assert.equal(installed.session_start, undefined, "legacy top-level x-harness session_start should be removed");
+      assert.ok(installed.hooks?.SessionStart?.some((g) => g.hooks?.some((h) => h.command === "gh-axi")), "preserve third-party hook");
+      for (const ev of ["SessionStart", "UserPromptSubmit", "Stop"]) {
+        assert.ok(
+          installed.hooks?.[ev]?.some((g) => g.hooks?.some((h) => h.command.includes(`--harness codex --event ${ev}`))),
+          `Codex hooks.${ev} must be installed`
+        );
+      }
+      const uninstRes = spawnSync(RUNTIME, [BIN, "uninstall", "--only", "codex", "--no-skill", "--no-bin"], {
+        encoding: "utf8",
+        env: { ...process.env, HOME: codexHome },
+      });
+      assert.equal(uninstRes.status, 0, uninstRes.stderr);
+      const afterUninst = JSON.parse(readFileSync(hooksPath, "utf8"));
+      assert.ok(afterUninst.hooks?.SessionStart?.some((g) => g.hooks?.some((h) => h.command === "gh-axi")));
+      assert.equal(afterUninst.hooks?.UserPromptSubmit, undefined);
+      assert.equal(afterUninst.hooks?.Stop, undefined);
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+
+    // 6. Codex & Agy hooks record attention in SQLite, emit Codex Stop block JSON, and backfill tmux_target
+    const codexCwd = mkdtempSync(join(tmpdir(), "xh-codex-cwd-"));
+    const hookDb = await openDatabase(DB_PATH);
+    try {
+      const codexSess = createInboxSession(hookDb, {
+        harness: "codex",
+        name: "codex-hook-test",
+        cwd: codexCwd,
+        tmuxTarget: null,
+      });
+      const readAgentRow = () =>
+        hookDb.get("SELECT attention, tmux_target FROM agents WHERE name = ?", "codex-hook-test");
+
+      // SessionStart sets attention=idle (unambiguous single-cwd fallback, no --name needed)
+      const csStart = await runHookCmd(
+        ["--harness", "codex", "--event", "SessionStart", "--no-memory", "--no-handoff"],
+        { hook_event_name: "SessionStart", cwd: codexCwd }
+      );
+      assert.equal(csStart.code, 0);
+      assert.equal(readAgentRow().attention, "idle");
+
+      // UserPromptSubmit sets attention=working and surfaces unread as hookSpecificOutput JSON
+      const helper = createInboxSession(hookDb, { harness: "claude", name: "claude-helper-send", cwd: codexCwd });
+      await helper.sendMessage({ to: "codex-hook-test", body: "First ping for codex", deliverMode: "passive" });
+      const csPrompt = await runHookCmd(
+        ["--harness", "codex", "--event", "UserPromptSubmit"],
+        { hook_event_name: "UserPromptSubmit", cwd: codexCwd }
+      );
+      assert.equal(csPrompt.code, 0);
+      assert.equal(csPrompt.data?.hookSpecificOutput?.hookEventName, "UserPromptSubmit");
+      assert.ok(csPrompt.data?.hookSpecificOutput?.additionalContext?.includes("First ping for codex"));
+      assert.equal(readAgentRow().attention, "working");
+
+      // New unread message arriving mid-turn triggers Codex Stop JSON block and keeps attention=working
+      await helper.sendMessage({ to: "codex-hook-test", body: "Mid-turn urgent ping", deliverMode: "passive" });
+      const csStopBlock = await runHookCmd(
+        ["--harness", "codex", "--event", "Stop"],
+        { hook_event_name: "Stop", cwd: codexCwd, stop_hook_active: false }
+      );
+      assert.equal(csStopBlock.code, 0);
+      assert.equal(csStopBlock.data?.decision, "block");
+      assert.ok(csStopBlock.data?.reason?.includes("Mid-turn urgent ping"));
+      assert.equal(readAgentRow().attention, "working");
+
+      // Loop-guarded Stop (stop_hook_active=true) emits nothing and marks attention=idle
+      const csStopLoop = await runHookCmd(
+        ["--harness", "codex", "--event", "Stop"],
+        { hook_event_name: "Stop", cwd: codexCwd, stop_hook_active: true }
+      );
+      assert.equal(csStopLoop.code, 0);
+      assert.equal(csStopLoop.raw.trim(), "");
+      assert.equal(readAgentRow().attention, "idle");
+
+      // Agy hooks record attention across PreInvocation -> Stop (and continuationActive loop guard)
+      createInboxSession(hookDb, { harness: "agy", name: "agy-attn-test", cwd: codexCwd, tmuxTarget: null });
+      const readAgyAttn = () => hookDb.get("SELECT attention FROM agents WHERE name = ?", "agy-attn-test")?.attention;
+      await runHookCmd(["--harness", "agy", "--event", "PreInvocation", "--name", "agy-attn-test"], {
+        hookEventName: "PreInvocation",
+        cwd: codexCwd,
+        invocationNum: 1,
+      });
+      assert.equal(readAgyAttn(), "working");
+      await runHookCmd(["--harness", "agy", "--event", "Stop", "--name", "agy-attn-test"], {
+        hookEventName: "Stop",
+        cwd: codexCwd,
+        continuationActive: true,
+      });
+      assert.equal(readAgyAttn(), "idle");
+
+      // Backfill tmux_target when Codex hook runs inside tmux, and verify registerSelf preserves it
+      const tmuxOk = spawnSync("tmux", ["-V"], { encoding: "utf8" }).status === 0;
+      if (tmuxOk) {
+        const sock = `xh-codex-backfill-${process.pid}`;
+        const tm = (...args) => spawnSync("tmux", ["-L", sock, "-f", "/dev/null", ...args], { encoding: "utf8" });
+        try {
+          assert.equal(tm("new-session", "-d", "-s", "cx", "sleep 300").status, 0);
+          const [socketPath, paneId] = tm("display-message", "-p", "-t", "cx", "#{socket_path}\t#{pane_id}")
+            .stdout.trim()
+            .split("\t");
+          const csBackfill = await runHookCmd(
+            ["--harness", "codex", "--event", "UserPromptSubmit"],
+            { hook_event_name: "UserPromptSubmit", cwd: codexCwd },
+            { TMUX: `${socketPath},1,0`, TMUX_PANE: paneId }
+          );
+          assert.equal(csBackfill.code, 0);
+          const filledTarget = readAgentRow().tmux_target;
+          assert.ok(filledTarget && filledTarget.endsWith(`.${paneId}`), `expected tmux_target ending in .${paneId}, got ${filledTarget}`);
+          // Re-registering via inbox_register must preserve the hook-backfilled tmux_target
+          codexSess.registerSelf("codex-hook-test", "renamed summary");
+          assert.equal(readAgentRow().tmux_target, filledTarget);
+        } finally {
+          tm("kill-server");
+        }
+      }
+    } finally {
+      hookDb.close();
+      rmSync(codexCwd, { recursive: true, force: true });
+    }
+    // 7. findUniqueTmuxPaneForHarness discovers an unambiguous Codex tmux pane without $TMUX
+    {
+      const paneDir = mkdtempSync(join(tmpdir(), "xh-codex-pane-"));
+      try {
+        const singlePaneRunner = () => ({
+          status: 0,
+          stdout: [
+            `dev:@1.%10\tclaude\t${paneDir}`,
+            `dev:@1.%11\tcodex\t${paneDir}`,
+            "dev:@2.%20\tcodex\t/tmp/other-project",
+          ].join("\n"),
+        });
+        assert.equal(
+          findUniqueTmuxPaneForHarness({ harness: "codex", cwd: paneDir, runner: singlePaneRunner }),
+          "dev:@1.%11"
+        );
+        // Ambiguous: two codex panes in the same cwd -> returns null
+        const dupPaneRunner = () => ({
+          status: 0,
+          stdout: [
+            `dev:@1.%11\tcodex\t${paneDir}`,
+            `dev:@1.%12\tcodex\t${paneDir}`,
+          ].join("\n"),
+        });
+        assert.equal(
+          findUniqueTmuxPaneForHarness({ harness: "codex", cwd: paneDir, runner: dupPaneRunner }),
+          null
+        );
+        // Non-codex harness returns null
+        assert.equal(
+          findUniqueTmuxPaneForHarness({ harness: "claude", cwd: paneDir, runner: singlePaneRunner }),
+          null
+        );
+      } finally {
+        rmSync(paneDir, { recursive: true, force: true });
       }
     }
   }

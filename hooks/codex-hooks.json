@@ -1,9 +1,40 @@
 {
-  "session_start": [
-    {
-      "type": "command",
-      "command": "x-harness hook --harness codex --event session_start",
-      "timeout": 5
-    }
-  ]
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "x-harness hook --harness codex --event SessionStart",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "x-harness hook --harness codex --event UserPromptSubmit",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "x-harness hook --harness codex --event Stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
 }

@@ -77,6 +77,7 @@ import { runSitrepCli } from "./sitrep.mjs";
 import {
   bareNameShared,
   detectGitContext,
+  detectTmuxTarget,
   groupAgentsByBucket,
   projectOf,
   requireWorkstreamKey,
@@ -134,6 +135,7 @@ const CLAUDE_HOOK_EVENTS = [
   "PostToolUseFailure",
   "SessionEnd",
 ];
+const CODEX_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop"];
 const CLAUDE_BLOCKING_NOTIFICATION_MATCHER = "permission_prompt|elicitation_dialog|elicitation_url_dialog";
 
 function isManagedHookCommand(cmd) {
@@ -440,34 +442,68 @@ function getHarnessSpecs(home = homedir()) {
       },
       installHook() {
         const data = readJsonSafe(this.hookConfigPath);
-        const existing = Array.isArray(data.session_start) ? data.session_start : [];
-        const filtered = existing.filter((entry) => !isManagedHookCommand(entry?.command));
-        filtered.push({
-          type: "command",
-          command: getHookCommand("codex", "session_start"),
-          timeout: 5,
-        });
-        data.session_start = filtered;
+        data.hooks = data.hooks || {};
+        for (const event of CODEX_HOOK_EVENTS) {
+          const existing = Array.isArray(data.hooks[event]) ? data.hooks[event] : [];
+          const filtered = withoutManagedHooks(existing);
+          filtered.push({
+            matcher: "",
+            hooks: [
+              {
+                type: "command",
+                command: getHookCommand("codex", event),
+                timeout: 5,
+              },
+            ],
+          });
+          data.hooks[event] = filtered;
+        }
+        // Clean up legacy top-level `session_start` array written by older x-harness versions.
+        if (Array.isArray(data.session_start)) {
+          const keptLegacy = data.session_start.filter((entry) => !isManagedHookCommand(entry?.command));
+          if (keptLegacy.length === 0) delete data.session_start;
+          else data.session_start = keptLegacy;
+        }
         writeJsonSafe(this.hookConfigPath, data, 0o600);
       },
       uninstallHook() {
         if (!existsSync(this.hookConfigPath)) return false;
         const data = readJsonSafe(this.hookConfigPath);
-        const existing = data.session_start;
-        if (!Array.isArray(existing)) return false;
-        const filtered = existing.filter((entry) => !isManagedHookCommand(entry?.command));
-        if (filtered.length === existing.length) return false;
-        if (filtered.length === 0) {
-          delete data.session_start;
-        } else {
-          data.session_start = filtered;
+        let removed = false;
+        if (data.hooks && typeof data.hooks === "object") {
+          for (const event of CODEX_HOOK_EVENTS) {
+            const existing = data.hooks[event];
+            if (!Array.isArray(existing)) continue;
+            const filtered = withoutManagedHooks(existing);
+            if (JSON.stringify(filtered) !== JSON.stringify(existing)) {
+              removed = true;
+              if (filtered.length === 0) delete data.hooks[event];
+              else data.hooks[event] = filtered;
+            }
+          }
+          if (Object.keys(data.hooks).length === 0) delete data.hooks;
         }
-        writeJsonSafe(this.hookConfigPath, data, 0o600);
-        return true;
+        if (Array.isArray(data.session_start)) {
+          const filtered = data.session_start.filter((entry) => !isManagedHookCommand(entry?.command));
+          if (filtered.length !== data.session_start.length) {
+            removed = true;
+            if (filtered.length === 0) delete data.session_start;
+            else data.session_start = filtered;
+          }
+        }
+        if (removed) {
+          writeJsonSafe(this.hookConfigPath, data, 0o600);
+        }
+        return removed;
       },
       isHookConfigured() {
-        const existing = readJsonSafe(this.hookConfigPath).session_start;
-        return Array.isArray(existing) && existing.some((entry) => isManagedHookCommand(entry?.command));
+        const hooks = readJsonSafe(this.hookConfigPath).hooks;
+        const hasEvent = (event) =>
+          Array.isArray(hooks?.[event]) &&
+          hooks[event].some(
+            (entry) => Array.isArray(entry?.hooks) && entry.hooks.some((h) => isManagedHookCommand(h?.command))
+          );
+        return CODEX_HOOK_EVENTS.every((event) => hasEvent(event));
       },
     },
     opencode: {
@@ -727,7 +763,7 @@ function recordAttention(db, handles, attention) {
   }
 }
 
-async function withOwnHandles({ harness, targetCwd, flags }, fn) {
+async function withOwnHandles({ harness, targetCwd, flags, allowSingleCwdFallback = false }, fn) {
   const dbPath = resolveDbPath();
   if (!existsSync(dbPath)) return;
   let db;
@@ -742,10 +778,15 @@ async function withOwnHandles({ harness, targetCwd, flags }, fn) {
       const candidates = online.filter(
         (a) => a.harness === harness && (!targetCwd || normalizePath(a.cwd) === targetCwd)
       );
-      // Ancestry only: never fall back to "the one session in this folder", which
-      // could be a different Claude than the one that ran this hook.
+      // Ancestry first; Claude never falls back to cwd matching (to avoid nested-Claude clobber),
+      // while non-Claude harnesses (e.g. Codex under app-server-daemon) may fall back when unambiguous.
+      const matched = candidates.length > 0 ? matchHookAncestry(candidates, getProcessParentMap()) : [];
       handles =
-        candidates.length > 0 ? matchHookAncestry(candidates, getProcessParentMap()).map((m) => m.name) : [];
+        matched.length > 0
+          ? matched.map((m) => m.name)
+          : allowSingleCwdFallback && candidates.length === 1
+            ? [candidates[0].name]
+            : [];
     }
     fn(db, handles);
   } catch {
@@ -850,7 +891,7 @@ export async function runHook(argv) {
     (typeof flags.event === "string" && flags.event) ||
     payload.hookEventName ||
     payload.hook_event_name ||
-    (harness === "claude" ? "UserPromptSubmit" : harness === "codex" ? "session_start" : "PreInvocation");
+    (harness === "claude" ? "UserPromptSubmit" : harness === "codex" ? "SessionStart" : "PreInvocation");
 
   if (
     harness === "claude" &&
@@ -893,6 +934,33 @@ export async function runHook(argv) {
 
   // Loop guards:
   if (harness === "agy" && event === "Stop" && payload.continuationActive === true) {
+    await withOwnHandles(
+      {
+        harness,
+        targetCwd: normalizePath(
+          (typeof flags.cwd === "string" && flags.cwd) ||
+            payload.cwd ||
+            (Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]) ||
+            process.cwd()
+        ),
+        flags,
+        allowSingleCwdFallback: true,
+      },
+      (db, handles) => recordAttention(db, handles, "idle")
+    );
+    emptyResponse();
+    return;
+  }
+  if (harness === "codex" && event === "Stop" && payload.stop_hook_active === true) {
+    await withOwnHandles(
+      {
+        harness,
+        targetCwd: normalizePath((typeof flags.cwd === "string" && flags.cwd) || payload.cwd || process.cwd()),
+        flags,
+        allowSingleCwdFallback: true,
+      },
+      (db, handles) => recordAttention(db, handles, "idle")
+    );
     emptyResponse();
     return;
   }
@@ -1008,6 +1076,7 @@ export async function runHook(argv) {
       const harnessMode =
         harness === "claude" && !explicitName ? normalizeCanonicalCeiling(payload.permission_mode) : null;
       let attentionHandles = [];
+      let matchedAgents = [];
       if (explicitName) {
         handles = [explicitName];
         attentionHandles = handles;
@@ -1021,11 +1090,42 @@ export async function runHook(argv) {
         if (candidates.length > 0 || harnessMode) pidMap = getProcessParentMap();
         const matched = matchHookAncestry(candidates, pidMap);
         handles = resolveHookHandles(candidates, matched);
-        attentionHandles = matched.map((m) => m.name);
+        attentionHandles =
+          matched.length > 0
+            ? matched.map((m) => m.name)
+            : harness !== "claude" && handles.length === 1
+              ? handles
+              : [];
+        const byName = new Map(candidates.map((c) => [c.name, c]));
+        matchedAgents = attentionHandles.map((n) => byName.get(n)).filter(Boolean);
       }
 
       // Only for the session owned by this hook's own Claude process (never --name).
       recordClaudePermission(db, online, pidMap, harnessMode);
+
+      // Backfill tmux_target when an MCP server could not see $TMUX at startup (e.g. Codex
+      // running under app-server-daemon) but its hook runs inside the session's tmux pane.
+      if (!nestedClaude && attentionHandles.length === 1 && process.env.TMUX) {
+        const handle = attentionHandles[0];
+        const known = matchedAgents[0];
+        const needsBackfill = known
+          ? !known.tmux_target
+          : !db.get("SELECT tmux_target FROM agents WHERE name = ?", handle)?.tmux_target;
+        if (needsBackfill) {
+          const detected = detectTmuxTarget();
+          if (detected) {
+            try {
+              db.run(
+                "UPDATE agents SET tmux_target = ? WHERE name = ? AND tmux_target IS NULL",
+                detected,
+                handle
+              );
+            } catch {
+              // Fail-open
+            }
+          }
+        }
+      }
 
       const markRead = Boolean(flags["mark-read"]) && handles.length === 1;
       const isStop = event === "Stop";
@@ -1050,17 +1150,18 @@ export async function runHook(argv) {
         notices.push(formatUnreadNotice(entries));
       }
 
-      if (harness === "claude" && !nestedClaude) {
-        const attention =
-          event === "SessionStart"
-            ? "idle"
-            : event === "UserPromptSubmit"
-              ? "working"
-              : event === "Stop"
-                ? entries.length > 0
-                  ? "working"
-                  : finishedTurn?.state
-                : null;
+      if (!nestedClaude && attentionHandles.length > 0) {
+        const attention = isSessionStart
+          ? "idle"
+          : event === "UserPromptSubmit" || event === "PreInvocation"
+            ? "working"
+            : event === "Stop"
+              ? entries.length > 0
+                ? "working"
+                : harness === "claude"
+                  ? finishedTurn?.state
+                  : "idle"
+              : null;
         if (attention) recordAttention(db, attentionHandles, attention);
       }
     } catch {
@@ -1077,7 +1178,7 @@ export async function runHook(argv) {
   const hasUnreadNotice = notices.length > 0;
   if (nestedClaude) {
     // A Claude nested in another session's pane: leave that pane's signals alone.
-  } else if (event === "SessionStart") {
+  } else if (isSessionStart) {
     emitOsc7501({ state: "idle", app: harness || "x-harness" });
     if (harness === "claude") setPaneState(attentionPane, "idle");
   } else if (event === "PreInvocation" || event === "UserPromptSubmit") {
@@ -1100,7 +1201,19 @@ export async function runHook(argv) {
 
   const combined = notices.join("\n\n---\n\n");
   if (harness === "codex") {
-    console.log(combined);
+    if (event === "Stop") {
+      console.log(JSON.stringify({ decision: "block", reason: combined }));
+    } else {
+      const hookEventName = isSessionStart ? "SessionStart" : event;
+      console.log(
+        JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName,
+            additionalContext: combined,
+          },
+        })
+      );
+    }
   } else if (harness === "claude") {
     if (event === "Stop") {
       console.log(JSON.stringify({ decision: "block", reason: combined }));
@@ -2107,10 +2220,15 @@ export async function runStatus() {
           const wsBadge = a.workstream ? `${a.workstream_emoji ?? "◆"} ${a.workstream} ` : "";
           const roleTag = a.role && a.role !== "solo" ? `, role=${a.role}` : "";
           const stateTag = a.state && a.state !== "idle" ? `, state=${a.state}` : "";
+          const attnTag =
+            a.attention && a.attention !== "idle" && a.attention !== a.state
+              ? `, hook=${a.attention}`
+              : "";
+          const wakeTag = a.watcher_active ? ", wake=watch" : a.tmux_target ? "" : ", no-tmux";
           const prTag = a.pr_url ? ` [${a.pr_url}]` : "";
           const note = a.state_note || a.summary;
           console.log(
-            `    - ${wsBadge}${a.name} (${a.harness}${roleTag}${stateTag}, branch=${a.branch ?? "-"}, unread=${a.unread_count})${prTag}${
+            `    - ${wsBadge}${a.name} (${a.harness}${roleTag}${stateTag}${attnTag}${wakeTag}, branch=${a.branch ?? "-"}, unread=${a.unread_count})${prTag}${
               note ? ` — ${note}` : ""
             }`
           );
