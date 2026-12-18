@@ -63,15 +63,16 @@ git rev-parse --abbrev-ref HEAD
 # In-progress rebase / merge / cherry-pick — a paused one can leave a clean worktree,
 # so `git status` above is not enough to rule it out. Any output here means stop.
 git_dir=$(git rev-parse --git-dir)
-ls -d "$git_dir"/rebase-merge "$git_dir"/rebase-apply "$git_dir"/MERGE_HEAD \
-      "$git_dir"/CHERRY_PICK_HEAD 2>/dev/null
+for p in "$git_dir"/rebase-merge "$git_dir"/rebase-apply "$git_dir"/MERGE_HEAD "$git_dir"/CHERRY_PICK_HEAD; do
+  [ -e "$p" ] && echo "$p"
+done
 ```
 
 - **Working tree dirty** → ask whether to stash, commit, or proceed. Don't dispatch an agent
   that will mix unrelated changes into the review-fix commit.
 - **Not on the PR's `headRefName`** → ask before checking it out. The user may be intentionally
   addressing reviews from a different worktree.
-- **Mid-rebase / mid-merge / mid-cherry-pick** (the `ls` above printed anything) → stop. Finish
+- **Mid-rebase / mid-merge / mid-cherry-pick** (the loop above printed anything) → stop. Finish
   that first. In a worktree, `git rev-parse --git-dir` is what resolves these paths correctly —
   they do not live under the top-level `.git` directory.
 

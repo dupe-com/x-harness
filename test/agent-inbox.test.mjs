@@ -4623,6 +4623,59 @@ try {
     }
   }
 
+  // 41. Skill shell checks survive an `ls` alias. Agents' shells often alias `ls` (e.g. to
+  // `eza --icons`, which reads the first path as the --icons value and fails); with 2>/dev/null
+  // that looked like "no repo checklist", so /post-merge never handed over to the repo's own skill.
+  {
+    const skillsDir = resolve(__dirname, "..", "skills");
+    const bashBlocks = (md) => [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+
+    const postMerge = readFileSync(join(skillsDir, "post-merge", "SKILL.md"), "utf8");
+    const step0 = postMerge.split("## 0.")[1].split("## 1.")[0];
+    const [check] = bashBlocks(step0);
+    assert.ok(check, "post-merge step 0 has a bash block");
+
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "xh-postmerge-")));
+    try {
+      assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
+      const runCheck = () =>
+        spawnSync("bash", ["-c", `ls() { echo "ls: broken alias" >&2; return 2; }\n${check}`], {
+          cwd: repo,
+          encoding: "utf8",
+        });
+
+      let r = runCheck();
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), "no repo checklist");
+
+      const repoSkill = join(repo, ".agents", "skills", "post-merge", "SKILL.md");
+      mkdirSync(dirname(repoSkill), { recursive: true });
+      writeFileSync(repoSkill, "# repo checklist\n");
+      mkdirSync(join(repo, ".claude", "skills"), { recursive: true });
+      symlinkSync("../../.agents/skills/post-merge", join(repo, ".claude", "skills", "post-merge"));
+
+      r = runCheck();
+      assert.equal(r.status, 0, r.stderr);
+      const lines = r.stdout.trim().split("\n");
+      assert.deepEqual(lines, [
+        `repo checklist: ${repo}/.claude/skills/post-merge/SKILL.md (real path ${repoSkill})`,
+        `repo checklist: ${repoSkill} (real path ${repoSkill})`,
+      ]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+
+    // No bundled skill runs a bare `ls` in a bash block, where an alias would fail silently.
+    const bareLs = /(^|[;&|(]|\$\()\s*ls(\s|$)/m;
+    for (const name of readdirSync(skillsDir)) {
+      const file = join(skillsDir, name, "SKILL.md");
+      if (!existsSync(file)) continue;
+      for (const block of bashBlocks(readFileSync(file, "utf8"))) {
+        assert.doesNotMatch(block, bareLs, `skills/${name}/SKILL.md runs a bare ls in a bash block`);
+      }
+    }
+  }
+
   // Option A: Hook-driven wake state, modern Claude/Codex pane detection, and Codex hooks schema
   {
     // 1. Real Claude Code pane with branch-labeled top divider, completed "Thought for 4s", and sitrep `❯` footer
