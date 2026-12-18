@@ -18,15 +18,13 @@ Look in the repo for its own post-merge skill. Run this as written, from inside 
 if ! root=$(git rev-parse --show-toplevel); then
   echo "not in a git checkout: cd into the PR's repo and run this again"
 else
+  self="$HOME/.agents/skills/post-merge/SKILL.md"  # where x-harness installs this skill
   found=0
   for f in "$root"/.claude/skills/post-merge/SKILL.md "$root"/.agents/skills/post-merge/SKILL.md; do
     [ -f "$f" ] || continue
+    if [ "$f" -ef "$self" ] || cmp -s "$f" "$self"; then continue; fi
     found=1
-    if grep -qx '# /post-merge: what to do after a PR merges' "$f"; then
-      echo "same general skill (ignore): $f"
-    else
-      echo "repo checklist: $f"
-    fi
+    echo "repo checklist: $f"
   done
   [ "$found" = 1 ] || echo "no repo checklist"
 fi
@@ -43,7 +41,8 @@ alias (for example `eza --icons`) that fails on these arguments, and the failure
   checklist ends with a step that records the run (for example a marker file its hooks or status
   line read), do that step too: skipping it leaves them reminding everyone that post-merge has not
   run. Two lines that name the same file through a symlink are one checklist.
-- `same general skill (ignore)` or `no repo checklist`: carry on with step 1.
+- `no repo checklist`: carry on with step 1. (A repo file that is this same general skill, linked
+  or copied unchanged, does not count.)
 - `not in a git checkout`: change into the repo the PR belongs to and run the check again before
   going on. Without it you cannot tell whether the repo has its own checklist.
 
