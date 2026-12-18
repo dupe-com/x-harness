@@ -4814,6 +4814,26 @@ try {
     assert.equal(vimPaneWake.nudged, false);
     assert.equal(vimPaneWake.reason, "pane_not_agent");
 
+    // Unrelated foreground TUI (vim/ssh) with a stale Codex/Claude prompt must also be rejected
+    const vimStaleCodexWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({
+        paneText: "› Ask Codex to do anything\ngpt-5.4 · 90% left\n",
+        displayOut: "0\t0\tvim\t4000\n",
+      }),
+      attention: "idle",
+      harness: "codex",
+    });
+    assert.equal(vimStaleCodexWake.nudged, false);
+    assert.equal(vimStaleCodexWake.reason, "pane_not_agent");
+
+    const sshStaleClaudeWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tssh\t4000\n" }),
+      attention: "done",
+      harness: "claude",
+    });
+    assert.equal(sshStaleClaudeWake.nudged, false);
+    assert.equal(sshStaleClaudeWake.reason, "pane_not_agent");
+
     // Reused shell or dead pane refuses nudge even if an old agent prompt remains in scrollback
     const reusedShellWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
       runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tzsh\t4000\n" }),
@@ -4838,6 +4858,102 @@ try {
     });
     assert.equal(ctrlZWake.nudged, false);
     assert.equal(ctrlZWake.reason, "pane_not_agent");
+
+    // Ancestry fallback must verify the foreground process matches `harness` — rejecting
+    // orphaned MCP wrappers, reused PIDs (e.g. vim), wrong harnesses, and unrelated scripts.
+    const orphanedMcpPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ node /path/to/wrapper.mjs",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    const orphanedMcpWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tzsh\t4000\n", psOut: orphanedMcpPs }),
+      attention: "idle",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(orphanedMcpWake.nudged, false);
+    assert.equal(orphanedMcpWake.reason, "pane_not_agent");
+
+    const reusedPidVimPs = [
+      "4000 100 Ss+ zsh",
+      "4100 4000 S+ vim /Users/dev/.local/bin/claude",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "zsh",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: reusedPidVimPs }),
+      }),
+      false
+    );
+
+    const wrongHarnessPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ /opt/homebrew/bin/codex",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "zsh",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: wrongHarnessPs }),
+      }),
+      false
+    );
+
+    const unrelatedNodeArgPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ node server.js --claude",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "node",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: unrelatedNodeArgPs }),
+      }),
+      false
+    );
+
+    // Runtime-wrapped matching harness (`node .../codex` or npm `@anthropic-ai/claude-code/cli.js`) verifies
+    const nodeCodexPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ node /opt/homebrew/bin/codex --model o3",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "codex",
+        pid: 4100,
+        paneCommand: "node",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: nodeCodexPs }),
+      }),
+      true
+    );
+
+    const npmClaudePs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ /opt/homebrew/bin/node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+      "4100 4050 S+ node /path/to/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isPaneVerifiedForAgent({
+        harness: "claude",
+        pid: 4100,
+        paneCommand: "node",
+        panePid: 4000,
+        runner: paneMetaRunner({ paneText: "", displayOut: "", psOut: npmClaudePs }),
+      }),
+      true
+    );
 
     const deadPaneWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
       runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t1\tzsh\t4000\n" }),
@@ -4875,6 +4991,16 @@ try {
     });
     assert.equal(wrappedWake.nudged, true);
     assert.equal(wrappedWake.reason, "tmux_nudged");
+
+    // Unrelated foreground TUI (e.g. vim opened via $EDITOR) is rejected even when Claude is in ancestry
+    const editorInClaudeWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tvim\t4000\n", psOut: wrappedPs }),
+      attention: "idle",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(editorInClaudeWake.nudged, false);
+    assert.equal(editorInClaudeWake.reason, "pane_not_agent");
 
     // Hook-confirmed idle still respects safety guards (user typing, modal, active spinner)
     const hookIdleTyping = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {

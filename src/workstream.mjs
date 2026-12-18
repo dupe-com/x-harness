@@ -143,20 +143,86 @@ function matchesHarnessForegroundCommand(harness, cmd) {
   );
 }
 
+const RUNTIME_WRAPPERS = new Set(["node", "bun", "deno", "npx", "tsx"]);
+const RUNTIME_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--conditions",
+  "-C",
+  "--preload",
+  "--env-file",
+  "--tsconfig",
+  "--config",
+  "-c",
+]);
+const RUNTIME_INLINE_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+
+function matchesHarnessScriptPath(harness, scriptToken) {
+  if (!scriptToken) return false;
+  const clean = normalizeCommandBasename(scriptToken).replace(/\.(?:m?js|cjs|tsx?)$/, "");
+  if (matchesHarnessForegroundCommand(harness, clean)) return true;
+  const lowerPath = String(scriptToken).trim().toLowerCase().replace(/\\/g, "/");
+  const h = String(harness || "").trim().toLowerCase();
+  if ((!h || h === "claude") && /\/@anthropic-ai\/claude-code\/(?:cli|bin\/[^/]+)\.(?:m?js|cjs)$/.test(lowerPath)) {
+    return true;
+  }
+  return false;
+}
+
+function matchesHarnessProcessCommand(harness, commandLine) {
+  const trimmed = String(commandLine || "").trim();
+  if (!trimmed) return false;
+  const tokens = trimmed.split(/\s+/);
+  const exe = tokens[0];
+  if (matchesHarnessForegroundCommand(harness, exe)) return true;
+  const exeBase = normalizeCommandBasename(exe);
+  if (!RUNTIME_WRAPPERS.has(exeBase)) return false;
+
+  // For JS/TS runtime wrappers (node/bun/deno/npx/tsx), inspect only the entrypoint
+  // script token so arbitrary arguments (e.g. `node server.js --claude`) never match.
+  let idx = 1;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok === "--") {
+      idx++;
+      break;
+    }
+    if (RUNTIME_INLINE_FLAGS.has(tok) || /^--(?:eval|print)=/.test(tok)) {
+      return false;
+    }
+    if (RUNTIME_VALUE_FLAGS.has(tok)) {
+      idx += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      idx++;
+      continue;
+    }
+    if ((exeBase === "bun" || exeBase === "deno") && tok === "run") {
+      idx++;
+      continue;
+    }
+    break;
+  }
+  return matchesHarnessScriptPath(harness, tokens[idx]);
+}
+
 /**
- * Verify via `ps` that `agentPid` is a descendant of `panePid` whose host process
- * below `panePid` is still active in the foreground process group (not Ctrl-Z stopped).
- * Handles wrappers like `bun` or `zsh -c claude` where tmux's `pane_current_command`
+ * Verify via `ps` that `agentPid` is a descendant of `panePid` whose ancestry
+ * includes a live foreground (`+`, not Ctrl-Z stopped `T`) process matching `harness`.
+ * Handles wrappers like `node`/`bun` or `zsh -c claude` where tmux's `pane_current_command`
  * does not report the agent binary name directly.
  */
-function hasLiveForegroundAgentInPane({ pid, panePid, runner = spawnSync }) {
+function hasLiveForegroundAgentInPane({ harness, pid, panePid, runner = spawnSync }) {
   const child = Number(pid);
   const ancestor = Number(panePid);
   if (!Number.isInteger(child) || child <= 1 || !Number.isInteger(ancestor) || ancestor <= 1) {
     return false;
   }
   try {
-    const res = runner("ps", ["-eo", "pid=,ppid=,stat=,comm="], {
+    const res = runner("ps", ["-eo", "pid=,ppid=,stat=,args="], {
       encoding: "utf8",
       timeout: 1000,
     });
@@ -165,28 +231,28 @@ function hasLiveForegroundAgentInPane({ pid, panePid, runner = spawnSync }) {
     for (const line of res.stdout.split(/\r?\n/)) {
       const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
       if (m) {
-        procs.set(Number(m[1]), { ppid: Number(m[2]), stat: m[3], comm: m[4] });
+        procs.set(Number(m[1]), { ppid: Number(m[2]), stat: m[3], args: m[4] });
       }
     }
     const chain = [];
     let cur = child;
     let reachedPane = false;
     for (let depth = 0; depth < 16 && cur > 1; depth++) {
+      const info = procs.get(cur);
       if (cur === ancestor) {
+        if (info) chain.push({ pid: cur, ...info });
         reachedPane = true;
         break;
       }
-      const info = procs.get(cur);
       if (!info) break;
       chain.push({ pid: cur, ...info });
       cur = info.ppid;
     }
     if (!reachedPane || chain.length === 0) return false;
-    // The agent's host process (between panePid and the MCP child, or the process itself
-    // if `exec`d) must be in the foreground process group (`+`) and not stopped (`T`).
-    const hostCandidates = chain.length > 1 ? chain.slice(1) : chain;
-    return hostCandidates.some(
-      (p) => !SHELL_COMMANDS.has(normalizeCommandBasename(p.comm)) && p.stat.includes("+") && !p.stat.includes("T")
+    // Require an active foreground (`+`, not stopped `T`) process on the chain whose
+    // binary or wrapper entrypoint positively matches the requested harness.
+    return chain.some(
+      (p) => p.stat.includes("+") && !p.stat.includes("T") && matchesHarnessProcessCommand(harness, p.args)
     );
   } catch {
     return false;
@@ -199,8 +265,12 @@ function hasLiveForegroundAgentInPane({ pid, panePid, runner = spawnSync }) {
  */
 export function isPaneVerifiedForAgent({ harness, pid, paneCommand, panePid, runner = spawnSync } = {}) {
   if (matchesHarnessForegroundCommand(harness, paneCommand)) return true;
-  if (pid && panePid) {
-    return hasLiveForegroundAgentInPane({ pid, panePid, runner });
+  const cleanCmd = normalizeCommandBasename(paneCommand);
+  // Only fall back to process-ancestry inspection when paneCommand is empty or a
+  // plausible wrapper (shell or JS/TS runtime) — never verify an unrelated TUI (vim/ssh).
+  const allowAncestryFallback = !cleanCmd || SHELL_COMMANDS.has(cleanCmd) || RUNTIME_WRAPPERS.has(cleanCmd);
+  if (allowAncestryFallback && pid && panePid) {
+    return hasLiveForegroundAgentInPane({ harness, pid, panePid, runner });
   }
   return false;
 }
@@ -571,9 +641,10 @@ export function nudgeIdleTmuxPane(
       }
     );
     if (modeRes.status !== 0) return { nudged: false, reason: "tmux_unavailable" };
-    const [paneInMode = "", paneDead = "", paneCommand = "", panePidRaw = ""] = String(modeRes.stdout || "")
+    const [paneInMode = "", paneDead = "", paneCommandRaw = "", panePidRaw = ""] = String(modeRes.stdout || "")
       .trim()
       .split("\t");
+    const paneCommand = paneCommandRaw.trim();
     if (paneInMode === "1") {
       return { nudged: false, reason: "pane_in_mode" };
     }
@@ -582,10 +653,10 @@ export function nudgeIdleTmuxPane(
     }
     const panePid = Number.parseInt(panePidRaw, 10) || null;
     const paneVerified = isPaneVerifiedForAgent({ harness, pid, paneCommand, panePid, runner });
-    // If tmux reports a shell in the foreground and no live foreground agent descends
-    // from this pane (e.g. agent exited abnormally or was Ctrl-Z'd), never send keys
-    // even if an old agent prompt is still visible in scrollback.
-    if (paneCommand && SHELL_COMMANDS.has(normalizeCommandBasename(paneCommand)) && !paneVerified) {
+    // If tmux reports a foreground command and we cannot positively verify it is the
+    // live target agent (e.g. reused shell, Ctrl-Z'd agent, or unrelated TUI like
+    // vim/ssh), never send keys even if an old agent prompt remains visible on screen.
+    if (paneCommand && !paneVerified) {
       return { nudged: false, reason: "pane_not_agent" };
     }
 
