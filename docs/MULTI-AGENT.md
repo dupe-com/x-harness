@@ -90,8 +90,8 @@ Run `watch` as a background shell task in Antigravity or Claude Code and end you
 
 `x-harness init` wires lightweight hooks by default (pass `--no-hooks` to opt out):
 
-- **Antigravity (`~/.gemini/config/hooks.json`)**: `SessionStart` (memory + handoff + unread), `PreInvocation` (unread), `PreToolUse` (`MEMORY.md` budget guard), `Stop` (unread continuation with loop guard & ancestor-PID scoping)
-- **Claude Code (`~/.claude/settings.json`)**: `SessionStart` (handoff + unread), `UserPromptSubmit` (unread), `PreToolUse` (`MEMORY.md` budget guard), `Stop` (unread block with loop guard & ancestor-PID scoping; marks the pane `done`), `Notification` (permission prompt → `blocked` + iTerm alert), `PostToolUse` / `PostToolUseFailure` (`blocked` → `working`), `SessionEnd` (clears the pane state)
-- **Codex (`~/.codex/hooks.json`)**: `session_start` (memory + handoff + unread)
+- **Antigravity (`~/.gemini/config/hooks.json`)**: `SessionStart` (memory + handoff + unread + `attention=idle`), `PreInvocation` (unread + `attention=working`), `PreToolUse` (`MEMORY.md` budget guard), `Stop` (unread continuation with loop guard, ancestor-PID scoping, and `attention=idle`)
+- **Claude Code (`~/.claude/settings.json`)**: `SessionStart` (handoff + unread + `attention=idle`), `UserPromptSubmit` (unread + `attention=working`), `PreToolUse` (`MEMORY.md` budget guard), `Stop` (unread block with loop guard & ancestor-PID scoping; marks the pane `done`), `Notification` (permission prompt → `blocked` + iTerm alert), `PostToolUse` / `PostToolUseFailure` (`blocked` → `working`), `SessionEnd` (clears the pane state)
+- **Codex (`~/.codex/hooks.json`)**: `SessionStart` (memory + handoff + unread + `attention=idle`), `UserPromptSubmit` (unread + `attention=working`), `Stop` (unread block with `stop_hook_active` loop guard + `attention=idle`); hooks also backfill `tmux_target` when Codex's MCP daemon couldn't see `$TMUX`
 
 Reference templates live in [`hooks/agy-hooks.json`](../hooks/agy-hooks.json), [`hooks/claude-hooks.json`](../hooks/claude-hooks.json), and [`hooks/codex-hooks.json`](../hooks/codex-hooks.json).

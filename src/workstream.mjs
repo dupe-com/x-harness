@@ -92,10 +92,92 @@ const MODAL_OR_PROMPT_RE =
 const ACTIVE_GENERATING_RE =
   /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking(?:\.\.\.|…)|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
 const GENERATING_RE = new RegExp(`${ACTIVE_GENERATING_RE.source}|thought for \\d`, "i");
-const BUSY_OR_MODAL_RE = new RegExp(`${MODAL_OR_PROMPT_RE.source}|${GENERATING_RE.source}`, "i");
-const DIVIDER_RE = /^[─━-]{10,}$/;
+// Matches plain horizontal rules (`──────────`, `----------`) as well as labeled
+// rules rendered by Claude Code (`────────── feature/branch ─`).
+const DIVIDER_RE = /^(?:[─━]{10,}|[─━]{4,}\s+[^\n─━]{1,120}\s+[─━]+|-{10,})$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
+// Codex renders dim placeholder text inside its empty prompt line.
+const CODEX_PLACEHOLDER_PROMPT_RE = /^›[\s\u00a0]+Ask Codex to do anything[\s\u00a0]*$/i;
+const CODEX_PROMPT_LINE_RE = /^›(?:[\s\u00a0]|$)/;
+// Inside a framed divider box, real prompt lines start at column 0 (so indented
+// status-bar lines like `  ❯ ...` below the bottom divider are never mistaken for drafts).
+const FRAMED_DRAFT_PROMPT_RE = /^[❯>›]\s*\S/;
 const NON_EMPTY_PROMPT_RE = /^[│┃|]?\s*[❯>›]\s*\S/;
+// If a hook marked a session "working" recently, trust it without relying on screen
+// scraping; after this grace window, allow recovery if a turn was Escape-cancelled
+// (where Stop may not fire) and the pane visibly shows an idle prompt.
+const WORKING_HOOK_TRUST_MS = 15_000;
+
+function isEmptyPromptLine(line) {
+  return EMPTY_PROMPT_RE.test(line) || CODEX_PLACEHOLDER_PROMPT_RE.test(line);
+}
+
+function isUserDraftPromptLine(line, { framed = false } = {}) {
+  const re = framed ? FRAMED_DRAFT_PROMPT_RE : NON_EMPTY_PROMPT_RE;
+  return re.test(line) && !CODEX_PLACEHOLDER_PROMPT_RE.test(line);
+}
+
+/**
+ * Locate a framed input box (`DIVIDER_RE` -> prompt -> optional `DIVIDER_RE`) in `tail`.
+ * Returns `{ index, hasDraft, empty }` or `null` if no framed prompt box is present.
+ */
+function findFramedPrompt(tail) {
+  for (let i = tail.length - 1; i >= 1; i--) {
+    if (!DIVIDER_RE.test(tail[i - 1])) continue;
+    const line = tail[i];
+    if (isEmptyPromptLine(line)) {
+      const next = tail[i + 1] ?? "";
+      const hasContinuation = Boolean(next && !DIVIDER_RE.test(next));
+      return { index: i, empty: !hasContinuation, hasDraft: hasContinuation };
+    }
+    if (isUserDraftPromptLine(line, { framed: true })) {
+      return { index: i, empty: false, hasDraft: true };
+    }
+  }
+  return null;
+}
+
+/**
+ * Locate an unframed Codex prompt line (`› ...` at column 0) near the bottom of `tail`
+ * (Codex renders 1-3 status footer lines below its dividerless prompt).
+ */
+function findCodexPrompt(tail) {
+  let seenNonEmpty = 0;
+  for (let i = tail.length - 1; i >= 0 && seenNonEmpty < 6; i--) {
+    const line = tail[i];
+    if (!line.trim()) continue;
+    seenNonEmpty++;
+    if (CODEX_PROMPT_LINE_RE.test(line)) {
+      const empty = isEmptyPromptLine(line);
+      return { index: i, empty, hasDraft: !empty };
+    }
+  }
+  return null;
+}
+
+/**
+ * Check whether the user has typed unsent draft text into the pane's input box.
+ * Inspects a framed input box first so footer status lines below the bottom divider
+ * (such as Claude Code / sitrep `❯ ...` summary rows) never trigger false positives.
+ */
+export function hasUserDraftInPane(capturedText) {
+  if (!capturedText || typeof capturedText !== "string") return false;
+  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
+  const tail = lines.slice(-18);
+
+  const framed = findFramedPrompt(tail);
+  if (framed) return framed.hasDraft;
+
+  const codex = findCodexPrompt(tail);
+  if (codex) return codex.hasDraft;
+
+  // Catch boxed `│ > text │` and plain bottom prompts
+  const nonEmptyTail = tail.filter((l) => l.trim().length > 0).slice(-6);
+  for (const line of nonEmptyTail) {
+    if (isUserDraftPromptLine(line.trim())) return true;
+  }
+  return false;
+}
 
 /**
  * Determine whether a non-idle pane is actively generating (safe to Escape-interrupt)
@@ -108,19 +190,43 @@ export function isPaneSafeToInterrupt(capturedText) {
   const tailJoined = tail.join("\n");
   if (MODAL_OR_PROMPT_RE.test(tailJoined)) return false;
   if (!GENERATING_RE.test(tailJoined)) return false;
-  // Never interrupt if the user has typed text into a framed input box anywhere in the 18-line tail
-  for (let i = tail.length - 1; i >= 1; i--) {
-    if (DIVIDER_RE.test(tail[i - 1]) && NON_EMPTY_PROMPT_RE.test(tail[i])) {
-      return false;
-    }
+  if (hasUserDraftInPane(capturedText)) return false;
+  return true;
+}
+
+/**
+ * Minimal safety guard used when lifecycle hooks have already confirmed the session
+ * is idle/done: blocks only on visible modals, active spinners/generation near the
+ * prompt, or user-typed draft text — without depending on TUI divider styling.
+ */
+export function isPaneSafeForHookIdleNudge(capturedText) {
+  if (!capturedText || typeof capturedText !== "string") return false;
+  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
+  const tail = lines.slice(-18);
+  if (MODAL_OR_PROMPT_RE.test(tail.join("\n"))) return false;
+  if (hasUserDraftInPane(capturedText)) return false;
+
+  const framed = findFramedPrompt(tail);
+  if (framed) {
+    const justAbove = tail.slice(Math.max(0, framed.index - 4), framed.index - 1);
+    if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
+    const afterPrompt = tail.slice(framed.index + 1);
+    if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
+    return true;
   }
-  // Also catch boxed `│ > text │` and dividerless `› text` prompts near the bottom
-  const nonEmptyTail = tail.filter((l) => l.trim().length > 0).slice(-6);
-  for (const line of nonEmptyTail) {
-    if (NON_EMPTY_PROMPT_RE.test(line.trim())) {
-      return false;
-    }
+
+  const codex = findCodexPrompt(tail);
+  if (codex) {
+    const around = [
+      ...tail.slice(Math.max(0, codex.index - 4), codex.index),
+      ...tail.slice(codex.index + 1),
+    ];
+    if (ACTIVE_GENERATING_RE.test(around.join("\n"))) return false;
+    return true;
   }
+
+  const recentNonEmpty = tail.filter((l) => l.trim().length > 0).slice(-6);
+  if (ACTIVE_GENERATING_RE.test(recentNonEmpty.join("\n"))) return false;
   return true;
 }
 
@@ -128,28 +234,11 @@ export function isPaneSafeToInterrupt(capturedText) {
  * Determine from `tmux capture-pane -p` text whether an agent TUI pane is sitting
  * idle at an empty input prompt (safe to nudge) vs. busy, in a modal dialog, or
  * has user-typed text in the input box.
+ *
+ * Used as a fallback when hook-driven `attention` state is not available.
  */
 export function isPaneIdleForNudge(capturedText) {
-  if (!capturedText || typeof capturedText !== "string") return false;
-  const lines = capturedText.split(/\r?\n/).map((l) => l.replace(/\s+$/g, ""));
-  const tail = lines.slice(-18);
-  const tailJoined = tail.join("\n");
-  if (BUSY_OR_MODAL_RE.test(tailJoined)) return false;
-
-  // 1. Framed TUI input box (Claude Code `❯`, Antigravity `>`, Codex `›` between horizontal rules)
-  for (let i = tail.length - 1; i >= 1; i--) {
-    if (DIVIDER_RE.test(tail[i - 1]) && EMPTY_PROMPT_RE.test(tail[i])) {
-      // Ensure the line immediately after (if present) isn't continuation text typed by the user
-      const next = tail[i + 1] ?? "";
-      if (!next || DIVIDER_RE.test(next)) return true;
-      return false;
-    }
-  }
-
-  // 2. Plain/unframed bottom prompt line (e.g. minimalist CLI prompt at the very end)
-  const nonEmpty = tail.filter((l) => l.length > 0);
-  const last = nonEmpty[nonEmpty.length - 1] ?? "";
-  return EMPTY_PROMPT_RE.test(last);
+  return isInputBoxIdle(capturedText);
 }
 
 /**
@@ -170,11 +259,13 @@ export function sleepSyncMs(ms) {
 }
 
 /**
- * Determine whether the input box is idle and empty after an Escape interrupt:
+ * Determine whether the input box is idle and empty (used for fallback idle detection
+ * and post-Escape polling):
  * - Blocks on any modal/permission dialog.
  * - Blocks if active generation (e.g. "✻ Thinking… (esc to interrupt)", spinners)
- *   appears in the 3 lines immediately above the prompt's top divider OR below the prompt.
+ *   appears immediately above or below the prompt.
  * - Allows historical completed lines like "✻ Thought for 4s" above the divider.
+ * - Recognizes Claude Code labeled dividers, Agy dividers, Codex prompts, and plain prompts.
  */
 export function isInputBoxIdle(capturedText) {
   if (!capturedText || typeof capturedText !== "string") return false;
@@ -182,27 +273,32 @@ export function isInputBoxIdle(capturedText) {
   const tail = lines.slice(-18);
   if (MODAL_OR_PROMPT_RE.test(tail.join("\n"))) return false;
 
-  // 1. Framed TUI input box: check from the last divider containing a prompt
-  for (let i = tail.length - 1; i >= 1; i--) {
-    if (DIVIDER_RE.test(tail[i - 1])) {
-      if (!EMPTY_PROMPT_RE.test(tail[i])) {
-        if (NON_EMPTY_PROMPT_RE.test(tail[i])) return false;
-        continue;
-      }
-      const justAbove = tail.slice(Math.max(0, i - 4), i - 1);
-      if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
-      const afterPrompt = tail.slice(i + 1);
-      const next = afterPrompt[0] ?? "";
-      if (next && !DIVIDER_RE.test(next)) return false;
-      if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
-      return true;
-    }
+  // 1. Framed TUI input box (Claude Code `❯`, Antigravity `>`, Codex `›` between rules)
+  const framed = findFramedPrompt(tail);
+  if (framed) {
+    if (!framed.empty) return false;
+    const justAbove = tail.slice(Math.max(0, framed.index - 4), framed.index - 1);
+    if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
+    const afterPrompt = tail.slice(framed.index + 1);
+    if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
+    return true;
   }
 
-  // 2. Plain/unframed bottom prompt line
+  // 2. Unframed Codex prompt (`›` or `› Ask Codex to do anything` above footer lines)
+  const codex = findCodexPrompt(tail);
+  if (codex) {
+    if (!codex.empty) return false;
+    const justAbove = tail.slice(Math.max(0, codex.index - 4), codex.index);
+    if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
+    const afterPrompt = tail.slice(codex.index + 1);
+    if (ACTIVE_GENERATING_RE.test(afterPrompt.join("\n"))) return false;
+    return true;
+  }
+
+  // 3. Plain/unframed bottom prompt line
   const nonEmpty = tail.filter((l) => l.length > 0);
   const last = nonEmpty[nonEmpty.length - 1] ?? "";
-  if (!EMPTY_PROMPT_RE.test(last)) return false;
+  if (!isEmptyPromptLine(last)) return false;
   const justAbove = nonEmpty.slice(Math.max(0, nonEmpty.length - 4), nonEmpty.length - 1);
   if (ACTIVE_GENERATING_RE.test(justAbove.join("\n"))) return false;
   return true;
@@ -217,10 +313,27 @@ export function nudgeIdleTmuxPane(
     allowInterrupt = false,
     interruptPollAttempts = 5,
     interruptPollMs = runner === spawnSync ? 200 : 0,
+    attention = null,
+    attentionAt = null,
+    now = Date.now(),
   } = {}
 ) {
   const paneId = extractTmuxPaneId(tmuxTarget);
   if (!paneId) return { nudged: false, reason: "invalid_target" };
+
+  // Hook-driven attention state is authoritative when available:
+  // - "blocked": user is at a permission/input dialog -> never nudge or interrupt.
+  // - "working": active turn -> skip wake_idle during the trust window (Stop hook handles it).
+  const cleanAttention = typeof attention === "string" ? attention.trim().toLowerCase() : null;
+  if (cleanAttention === "blocked") {
+    return { nudged: false, reason: allowInterrupt ? "unsafe_to_interrupt" : "blocked_on_prompt" };
+  }
+  const workingFresh =
+    cleanAttention === "working" &&
+    (!attentionAt || now - Number(attentionAt) < WORKING_HOOK_TRUST_MS);
+  if (workingFresh && !allowInterrupt) {
+    return { nudged: false, reason: "busy_or_active" };
+  }
 
   try {
     const modeRes = runner("tmux", ["display-message", "-t", paneId, "-p", "#{pane_in_mode}"], {
@@ -238,9 +351,20 @@ export function nudgeIdleTmuxPane(
     });
     if (capRes.status !== 0) return { nudged: false, reason: "capture_failed" };
     const captured = capRes.stdout || "";
-    const idle = isPaneIdleForNudge(captured);
+
+    const hookConfirmedIdle = cleanAttention === "idle" || cleanAttention === "done";
+    const idle = hookConfirmedIdle
+      ? isPaneSafeForHookIdleNudge(captured)
+      : isPaneIdleForNudge(captured);
+
     if (!idle) {
       if (!allowInterrupt) {
+        if (MODAL_OR_PROMPT_RE.test(captured.split(/\r?\n/).slice(-18).join("\n"))) {
+          return { nudged: false, reason: "blocked_on_prompt" };
+        }
+        if (hookConfirmedIdle && hasUserDraftInPane(captured)) {
+          return { nudged: false, reason: "user_typing" };
+        }
         return { nudged: false, reason: "busy_or_active" };
       }
       if (!isPaneSafeToInterrupt(captured)) {

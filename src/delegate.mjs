@@ -276,7 +276,7 @@ function deliverCompletionToParent(db, row, { resultText, errorText, status, exe
   // Wake parent if idle in tmux and not already actively waiting/watching
   if (process.env.X_HARNESS_NO_AUTO_WAKE === "1") return;
   const parent = db.get(
-    "SELECT name, pid, tmux_target, watcher_pid, last_nudged_at FROM agents WHERE name = ?",
+    "SELECT name, pid, tmux_target, watcher_pid, last_nudged_at, attention, attention_at FROM agents WHERE name = ?",
     row.parent_name
   );
   if (!parent || !isPidAlive(parent.pid)) return;
@@ -284,7 +284,11 @@ function deliverCompletionToParent(db, row, { resultText, errorText, status, exe
   if (!parent.tmux_target) return;
   if (parent.last_nudged_at && now - parent.last_nudged_at < 5000) return;
 
-  const nudge = nudgeIdleTmuxPane(parent.tmux_target, "Check x-harness inbox");
+  const nudge = nudgeIdleTmuxPane(parent.tmux_target, "Check x-harness inbox", {
+    attention: parent.attention ?? null,
+    attentionAt: parent.attention_at ?? null,
+    now,
+  });
   if (nudge.nudged) {
     db.run("UPDATE agents SET last_nudged_at = ? WHERE name = ?", now, parent.name);
   }

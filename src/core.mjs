@@ -235,8 +235,17 @@ export function computeSendNextHint({ to, wakeStatus, recipientOnline, reply, de
   if (wakeStatus === "watcher" || wakeStatus === "tmux_nudged" || wakeStatus === "tmux_interrupted") {
     return "Recipient was woken automatically. Do not poll inbox_check or inbox_wait in a loop; continue other work or end your turn.";
   }
+  if (recipientOnline && wakeStatus === "blocked_on_prompt") {
+    return "Recipient is waiting on a human prompt/approval dialog. Message is queued and will be picked up once unblocked.";
+  }
+  if (recipientOnline && wakeStatus === "user_typing") {
+    return "User is currently typing in the recipient's pane. Message is queued and will be surfaced on its next hook/check.";
+  }
   if (recipientOnline && (wakeStatus === "busy_or_active" || wakeStatus === "rate_limited")) {
     return "Recipient is active and will see this message on its next hook/check. Do not poll in a loop.";
+  }
+  if (recipientOnline && wakeStatus === "no_tmux") {
+    return `Recipient is online outside tmux (no auto-wake). Message is queued for its next hook/inbox_check, or ask it to run \`x-harness watch --name ${to}\`.`;
   }
   if (deliverMode === "passive") {
     return "Message queued passively (auto-wake disabled). Recipient will see it on next inbox_check or hook.";
@@ -561,14 +570,15 @@ export function createInboxSession(db, opts = {}) {
       }
 
       const ownRow = db.get(
-        "SELECT permission_mode, live_permission_mode, attention, attention_at FROM agents WHERE id = ?",
+        "SELECT permission_mode, live_permission_mode, attention, attention_at, tmux_target FROM agents WHERE id = ?",
         sessionId
       );
       nextPermissionMode = resolvePermission(
         lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(ownRow?.permission_mode))
       );
-      // Re-registering rewrites the row; keep the live mode the hook last reported.
+      // Re-registering rewrites the row; keep the live mode and hook-backfilled tmux target.
       nextLivePermissionMode = ownRow ? ownRow.live_permission_mode ?? null : myLivePermissionMode;
+      const effectiveTmuxTarget = tmuxTarget || ownRow?.tmux_target || null;
       db.run("DELETE FROM agents WHERE id = ?", sessionId);
       db.run(
         `INSERT INTO agents (
@@ -590,7 +600,7 @@ export function createInboxSession(db, opts = {}) {
         nextState,
         nextStateNote,
         nextPrUrl,
-        tmuxTarget,
+        effectiveTmuxTarget,
         nextPermissionMode,
         nextLivePermissionMode,
         // Hook-observed attention (blocked/done/...) survives a re-register.
@@ -849,7 +859,7 @@ export function createInboxSession(db, opts = {}) {
       cleanTo === "*"
         ? null
         : db.get(
-            "SELECT id, name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode FROM agents WHERE name = ?",
+            "SELECT id, name, harness, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode, attention, attention_at FROM agents WHERE name = ?",
             cleanTo
           );
 
@@ -923,6 +933,9 @@ export function createInboxSession(db, opts = {}) {
       } else {
         const nudge = nudgeIdleTmuxPane(recipientRow.tmux_target, "Check x-harness inbox", {
           allowInterrupt: cleanDeliverMode === "interrupt",
+          attention: recipientRow.attention ?? null,
+          attentionAt: recipientRow.attention_at ?? null,
+          now,
         });
         wakeStatus = nudge.reason;
         if (nudge.nudged) {
@@ -1144,6 +1157,8 @@ export function createInboxSession(db, opts = {}) {
           state_note: r.state_note || null,
           pr_url: r.pr_url || null,
           tmux_target: r.tmux_target || null,
+          watcher_active: Boolean(r.watcher_pid && isPidAlive(r.watcher_pid)),
+          attention: r.attention || null,
           permission_mode: r.permission_mode || null,
           live_permission_mode: r.live_permission_mode || null,
           unread_count: countUnread(r.name),
