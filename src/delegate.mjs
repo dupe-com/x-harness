@@ -309,6 +309,8 @@ function deliverCompletionToParent(db, row, { resultText, errorText, status, exe
   const nudge = nudgeIdleTmuxPane(parentTmuxTarget, "Check x-harness inbox", {
     attention: parent.attention ?? null,
     attentionAt: parent.attention_at ?? null,
+    harness: parent.harness ?? null,
+    pid: parent.pid ?? null,
     now,
   });
   if (nudge.nudged) {

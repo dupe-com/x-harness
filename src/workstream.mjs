@@ -95,6 +95,116 @@ const HARNESS_TMUX_COMMANDS = {
   codex: new Set(["codex", "codex-cli"]),
 };
 
+const SHELL_COMMANDS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ksh",
+  "tcsh",
+  "csh",
+  "nu",
+  "pwsh",
+  "login",
+]);
+
+const SEMVER_CMD_RE = /^\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?$/i;
+
+function normalizeCommandBasename(cmd) {
+  return String(cmd || "")
+    .trim()
+    .toLowerCase()
+    .split("/")
+    .pop()
+    .replace(/^-/, "");
+}
+
+function matchesHarnessForegroundCommand(harness, cmd) {
+  const clean = normalizeCommandBasename(cmd);
+  if (!clean || SHELL_COMMANDS.has(clean)) return false;
+  const h = String(harness || "").trim().toLowerCase();
+  if (h === "claude") return clean === "claude" || SEMVER_CMD_RE.test(clean);
+  if (h === "agy") return clean === "agy" || clean === "antigravity" || clean === "antigravity-cli";
+  if (h === "codex") return clean === "codex" || clean === "codex-cli";
+  if (h === "opencode") return clean === "opencode";
+  if (h === "cursor") return clean === "cursor" || clean === "cursor-agent";
+  // When harness is unspecified, accept only unambiguous known agent binaries.
+  return (
+    clean === "claude" ||
+    SEMVER_CMD_RE.test(clean) ||
+    clean === "agy" ||
+    clean === "antigravity" ||
+    clean === "antigravity-cli" ||
+    clean === "codex" ||
+    clean === "codex-cli" ||
+    clean === "opencode" ||
+    clean === "cursor-agent"
+  );
+}
+
+/**
+ * Verify via `ps` that `agentPid` is a descendant of `panePid` whose host process
+ * below `panePid` is still active in the foreground process group (not Ctrl-Z stopped).
+ * Handles wrappers like `bun` or `zsh -c claude` where tmux's `pane_current_command`
+ * does not report the agent binary name directly.
+ */
+function hasLiveForegroundAgentInPane({ pid, panePid, runner = spawnSync }) {
+  const child = Number(pid);
+  const ancestor = Number(panePid);
+  if (!Number.isInteger(child) || child <= 1 || !Number.isInteger(ancestor) || ancestor <= 1) {
+    return false;
+  }
+  try {
+    const res = runner("ps", ["-eo", "pid=,ppid=,stat=,comm="], {
+      encoding: "utf8",
+      timeout: 1000,
+    });
+    if (res.status !== 0 || !res.stdout) return false;
+    const procs = new Map();
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+      if (m) {
+        procs.set(Number(m[1]), { ppid: Number(m[2]), stat: m[3], comm: m[4] });
+      }
+    }
+    const chain = [];
+    let cur = child;
+    let reachedPane = false;
+    for (let depth = 0; depth < 16 && cur > 1; depth++) {
+      if (cur === ancestor) {
+        reachedPane = true;
+        break;
+      }
+      const info = procs.get(cur);
+      if (!info) break;
+      chain.push({ pid: cur, ...info });
+      cur = info.ppid;
+    }
+    if (!reachedPane || chain.length === 0) return false;
+    // The agent's host process (between panePid and the MCP child, or the process itself
+    // if `exec`d) must be in the foreground process group (`+`) and not stopped (`T`).
+    const hostCandidates = chain.length > 1 ? chain.slice(1) : chain;
+    return hostCandidates.some(
+      (p) => !SHELL_COMMANDS.has(normalizeCommandBasename(p.comm)) && p.stat.includes("+") && !p.stat.includes("T")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Positively validate that a live tmux pane is currently running the target agent
+ * session (and not a reused shell, Ctrl-Z'd shell, or unrelated TUI like vim/ssh).
+ */
+export function isPaneVerifiedForAgent({ harness, pid, paneCommand, panePid, runner = spawnSync } = {}) {
+  if (matchesHarnessForegroundCommand(harness, paneCommand)) return true;
+  if (pid && panePid) {
+    return hasLiveForegroundAgentInPane({ pid, panePid, runner });
+  }
+  return false;
+}
+
 /**
  * Fallback tmux-pane lookup for harnesses whose MCP server runs in a detached daemon
  * without `$TMUX` / `$TMUX_PANE` (notably Codex's `app-server-daemon`).
@@ -301,10 +411,14 @@ export function isPaneSafeToInterrupt(capturedText) {
 
 /**
  * Minimal safety guard used when lifecycle hooks have already confirmed the session
- * is idle/done: blocks only on visible modals, active spinners/generation near the
- * prompt, or user-typed draft text — without depending on TUI divider styling.
+ * is idle/done: blocks on visible modals, active spinners/generation near the
+ * prompt, or user-typed draft text.
+ *
+ * When no recognized prompt is visible (e.g. a future redesigned TUI), fails closed
+ * unless `paneVerified` positively confirmed the pane is running the live agent
+ * session — preventing stale hook state from typing into a reused shell or TUI.
  */
-export function isPaneSafeForHookIdleNudge(capturedText) {
+export function isPaneSafeForHookIdleNudge(capturedText, { paneVerified = false } = {}) {
   if (!capturedText || typeof capturedText !== "string") return false;
   const { plainTail, rawTail } = splitTailLines(capturedText);
   if (MODAL_OR_PROMPT_RE.test(plainTail.join("\n"))) return false;
@@ -329,6 +443,7 @@ export function isPaneSafeForHookIdleNudge(capturedText) {
     return true;
   }
 
+  if (!paneVerified) return false;
   const recentNonEmpty = plainTail.filter((l) => l.trim().length > 0).slice(-6);
   if (ACTIVE_GENERATING_RE.test(recentNonEmpty.join("\n"))) return false;
   return true;
@@ -424,6 +539,8 @@ export function nudgeIdleTmuxPane(
     interruptPollMs = runner === spawnSync ? 200 : 0,
     attention = null,
     attentionAt = null,
+    harness = null,
+    pid = null,
     now = Date.now(),
   } = {}
 ) {
@@ -445,13 +562,31 @@ export function nudgeIdleTmuxPane(
   }
 
   try {
-    const modeRes = runner("tmux", ["display-message", "-t", paneId, "-p", "#{pane_in_mode}"], {
-      encoding: "utf8",
-      timeout: 800,
-    });
+    const modeRes = runner(
+      "tmux",
+      ["display-message", "-t", paneId, "-p", "#{pane_in_mode}\t#{pane_dead}\t#{pane_current_command}\t#{pane_pid}"],
+      {
+        encoding: "utf8",
+        timeout: 800,
+      }
+    );
     if (modeRes.status !== 0) return { nudged: false, reason: "tmux_unavailable" };
-    if (String(modeRes.stdout || "").trim() === "1") {
+    const [paneInMode = "", paneDead = "", paneCommand = "", panePidRaw = ""] = String(modeRes.stdout || "")
+      .trim()
+      .split("\t");
+    if (paneInMode === "1") {
       return { nudged: false, reason: "pane_in_mode" };
+    }
+    if (paneDead === "1") {
+      return { nudged: false, reason: "pane_dead" };
+    }
+    const panePid = Number.parseInt(panePidRaw, 10) || null;
+    const paneVerified = isPaneVerifiedForAgent({ harness, pid, paneCommand, panePid, runner });
+    // If tmux reports a shell in the foreground and no live foreground agent descends
+    // from this pane (e.g. agent exited abnormally or was Ctrl-Z'd), never send keys
+    // even if an old agent prompt is still visible in scrollback.
+    if (paneCommand && SHELL_COMMANDS.has(normalizeCommandBasename(paneCommand)) && !paneVerified) {
+      return { nudged: false, reason: "pane_not_agent" };
     }
 
     const capRes = runner("tmux", ["capture-pane", "-p", "-e", "-t", paneId, "-S", "-20"], {
@@ -463,7 +598,7 @@ export function nudgeIdleTmuxPane(
 
     const hookConfirmedIdle = cleanAttention === "idle" || cleanAttention === "done";
     const idle = hookConfirmedIdle
-      ? isPaneSafeForHookIdleNudge(captured)
+      ? isPaneSafeForHookIdleNudge(captured, { paneVerified })
       : isPaneIdleForNudge(captured);
 
     if (!idle) {
@@ -474,6 +609,9 @@ export function nudgeIdleTmuxPane(
         }
         if (hookConfirmedIdle && hasUserDraftInPane(captured)) {
           return { nudged: false, reason: "user_typing" };
+        }
+        if (hookConfirmedIdle && !paneVerified && !ACTIVE_GENERATING_RE.test(plainTailJoined)) {
+          return { nudged: false, reason: "pane_not_agent" };
         }
         return { nudged: false, reason: "busy_or_active" };
       }

@@ -132,6 +132,7 @@ import {
   isPaneIdleForNudge,
   isPaneSafeForHookIdleNudge,
   isPaneSafeToInterrupt,
+  isPaneVerifiedForAgent,
   projectOf,
   nudgeIdleTmuxPane,
   requireWorkstreamKey,
@@ -4778,7 +4779,8 @@ try {
     assert.equal(staleWorkingWake.nudged, true);
     assert.equal(staleWorkingWake.reason, "tmux_nudged");
 
-    // Hook-confirmed idle/done works even on a redesigned TUI with unrecognized border chrome
+    // Hook-confirmed idle/done fails closed on an unrecognized prompt unless the live pane
+    // is positively verified as running the target agent (never types into a reused shell/TUI).
     const redesignedTui = [
       "All tests passed.",
       "╭──────────────────────────────────╮",
@@ -4786,13 +4788,93 @@ try {
       "╰──────────────────────────────────╯",
       "status: ready",
     ].join("\n");
-    assert.equal(isPaneSafeForHookIdleNudge(redesignedTui), true);
-    const hookIdleWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+    assert.equal(isPaneSafeForHookIdleNudge(redesignedTui), false, "must fail closed without pane verification");
+    assert.equal(isPaneSafeForHookIdleNudge(redesignedTui, { paneVerified: true }), true);
+
+    const paneMetaRunner = ({ paneText, displayOut, psOut = "" }) => (cmd, args) => {
+      if (cmd === "ps") return { status: 0, stdout: psOut, stderr: "" };
+      if (args[0] === "display-message") return { status: 0, stdout: displayOut, stderr: "" };
+      if (args[0] === "capture-pane") return { status: 0, stdout: paneText, stderr: "" };
+      return { status: 0, stdout: "", stderr: "" };
+    };
+
+    // Unverified pane (no command info / vim / reused zsh) refuses unrecognized prompt even with attention=done
+    const unverifiedWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
       runner: countingRunner(redesignedTui),
       attention: "done",
     });
+    assert.equal(unverifiedWake.nudged, false);
+    assert.equal(unverifiedWake.reason, "pane_not_agent");
+
+    const vimPaneWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: redesignedTui, displayOut: "0\t0\tvim\t4000\n" }),
+      attention: "idle",
+      harness: "claude",
+    });
+    assert.equal(vimPaneWake.nudged, false);
+    assert.equal(vimPaneWake.reason, "pane_not_agent");
+
+    // Reused shell or dead pane refuses nudge even if an old agent prompt remains in scrollback
+    const reusedShellWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tzsh\t4000\n" }),
+      attention: "idle",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(reusedShellWake.nudged, false);
+    assert.equal(reusedShellWake.reason, "pane_not_agent");
+
+    // Ctrl-Z'd agent (stopped `T` state under zsh) is NOT verified and must be refused
+    const ctrlZPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 T /Users/dev/.local/bin/claude",
+      "4100 4050 S node",
+    ].join("\n");
+    const ctrlZWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t0\tzsh\t4000\n", psOut: ctrlZPs }),
+      attention: "done",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(ctrlZWake.nudged, false);
+    assert.equal(ctrlZWake.reason, "pane_not_agent");
+
+    const deadPaneWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: labeledClaudeIdle, displayOut: "0\t1\tzsh\t4000\n" }),
+      attention: "idle",
+      harness: "claude",
+    });
+    assert.equal(deadPaneWake.nudged, false);
+    assert.equal(deadPaneWake.reason, "pane_dead");
+
+    // Verified live agent pane (native semver binary or foreground wrapped child) allows redesignedTui wake
+    assert.equal(isPaneVerifiedForAgent({ harness: "claude", paneCommand: "2.1.353" }), true);
+    assert.equal(isPaneVerifiedForAgent({ harness: "agy", paneCommand: "antigravity" }), true);
+    assert.equal(isPaneVerifiedForAgent({ harness: "codex", paneCommand: "codex" }), true);
+    assert.equal(isPaneVerifiedForAgent({ harness: "claude", paneCommand: "zsh" }), false);
+
+    const hookIdleWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: redesignedTui, displayOut: "0\t0\t2.1.353\t4000\n" }),
+      attention: "done",
+      harness: "claude",
+    });
     assert.equal(hookIdleWake.nudged, true);
     assert.equal(hookIdleWake.reason, "tmux_nudged");
+
+    // Wrapper-launched Claude (`zsh -c claude` / `bun`) verifies via live foreground (`S+`) ancestry
+    const wrappedPs = [
+      "4000 100 Ss+ zsh",
+      "4050 4000 S+ /Users/dev/.local/bin/claude",
+      "4100 4050 S+ node",
+    ].join("\n");
+    const wrappedWake = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
+      runner: paneMetaRunner({ paneText: redesignedTui, displayOut: "0\t0\tzsh\t4000\n", psOut: wrappedPs }),
+      attention: "done",
+      harness: "claude",
+      pid: 4100,
+    });
+    assert.equal(wrappedWake.nudged, true);
+    assert.equal(wrappedWake.reason, "tmux_nudged");
 
     // Hook-confirmed idle still respects safety guards (user typing, modal, active spinner)
     const hookIdleTyping = nudgeIdleTmuxPane("dev:@1.%50", "Check x-harness inbox", {
@@ -4821,6 +4903,10 @@ try {
     assert.match(
       computeSendNextHint({ to: "claude-api", wakeStatus: "user_typing", recipientOnline: true, deliverMode: "wake_idle" }),
       /currently typing/i
+    );
+    assert.match(
+      computeSendNextHint({ to: "claude-api", wakeStatus: "pane_not_agent", recipientOnline: true, deliverMode: "wake_idle" }),
+      /does not appear to be running the agent foreground session/i
     );
 
     // 5. Codex hooks.json install/uninstall uses real `hooks: { SessionStart, UserPromptSubmit, Stop }` schema

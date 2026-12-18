@@ -245,6 +245,9 @@ export function computeSendNextHint({ to, wakeStatus, recipientOnline, reply, de
   if (recipientOnline && (wakeStatus === "busy_or_active" || wakeStatus === "rate_limited")) {
     return "Recipient is active and will see this message on its next hook/check. Do not poll in a loop.";
   }
+  if (recipientOnline && (wakeStatus === "pane_not_agent" || wakeStatus === "pane_dead")) {
+    return "Recipient's tmux pane does not appear to be running the agent foreground session. Message is queued for its next hook/inbox_check.";
+  }
   if (recipientOnline && wakeStatus === "no_tmux") {
     return `Recipient is online outside tmux (no auto-wake). Message is queued for its next hook/inbox_check, or ask it to run \`x-harness watch --name ${to}\`.`;
   }
@@ -975,6 +978,8 @@ export function createInboxSession(db, opts = {}) {
           allowInterrupt: cleanDeliverMode === "interrupt",
           attention: recipientRow.attention ?? null,
           attentionAt: recipientRow.attention_at ?? null,
+          harness: recipientRow.harness ?? null,
+          pid: recipientRow.pid ?? null,
           now,
         });
         wakeStatus = nudge.reason;
