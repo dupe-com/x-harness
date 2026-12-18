@@ -4639,6 +4639,9 @@ try {
     ].join("\n");
     assert.equal(isPaneIdleForNudge(labeledClaudeIdle), true);
     assert.equal(hasUserDraftInPane(labeledClaudeIdle), false);
+    // Completed "Thought for 4s" history alone must NOT authorize Escape-interrupting a finished pane
+    assert.equal(isPaneSafeToInterrupt(labeledClaudeIdle), false);
+    assert.equal(isPaneSafeToInterrupt("✻ Thought for 4s\nAll done.\n"), false);
 
     // Same labeled divider with user typing inside the input box -> NOT idle
     const labeledClaudeTyping = labeledClaudeIdle.replace("❯\u00a0", "❯ hold on let me check");

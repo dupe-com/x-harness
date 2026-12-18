@@ -140,7 +140,6 @@ const MODAL_OR_PROMPT_RE =
   /enter to select|do you want to (?:proceed|create|edit|run|delete|overwrite|allow|continue)|allow once|question \d+\/\d+/i;
 const ACTIVE_GENERATING_RE =
   /esc to interrupt|esc to cancel|ctrl\+c to (?:cancel|interrupt)|thinking(?:\.\.\.|…)|running (?:tool|command)|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/i;
-const GENERATING_RE = new RegExp(`${ACTIVE_GENERATING_RE.source}|thought for \\d`, "i");
 // Matches plain horizontal rules (`──────────`, `----------`) as well as labeled
 // rules rendered by Claude Code (`────────── feature/branch ─`).
 const DIVIDER_RE = /^(?:[─━]{10,}|[─━]{4,}\s+[^\n─━]{1,120}\s+[─━]+|-{10,})$/;
@@ -295,7 +294,7 @@ export function isPaneSafeToInterrupt(capturedText) {
   const { plainTail } = splitTailLines(capturedText);
   const tailJoined = plainTail.join("\n");
   if (MODAL_OR_PROMPT_RE.test(tailJoined)) return false;
-  if (!GENERATING_RE.test(tailJoined)) return false;
+  if (!ACTIVE_GENERATING_RE.test(tailJoined)) return false;
   if (hasUserDraftInPane(capturedText)) return false;
   return true;
 }
