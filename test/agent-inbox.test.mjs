@@ -4628,7 +4628,7 @@ try {
   // that looked like "no repo checklist", so /post-merge never handed over to the repo's own skill.
   {
     const skillsDir = resolve(__dirname, "..", "skills");
-    const bashBlocks = (md) => [...md.matchAll(/```bash\n([\s\S]*?)```/g)].map((m) => m[1]);
+    const bashBlocks = (md) => [...md.matchAll(/```(?:bash|sh|shell|zsh)?\n([\s\S]*?)```/g)].map((m) => m[1]);
 
     const postMerge = readFileSync(join(skillsDir, "post-merge", "SKILL.md"), "utf8");
     const step0 = postMerge.split("## 0.")[1].split("## 1.")[0];
@@ -4666,12 +4666,16 @@ try {
     }
 
     // No bundled skill runs a bare `ls` in a bash block, where an alias would fail silently.
-    const bareLs = /(^|[;&|(]|\$\()\s*ls(\s|$)/m;
+    const bareLs = /(^|[;&|(!]|\$\(|\b(?:then|do|else|elif|while|until)\b)\s*ls(\s|$)/m;
+    for (const bad of ["ls -la", "if x; then ls a; fi", "for f in *; do ls \"$f\"; done", "x=$(ls a)", "a && ls b"]) {
+      assert.match(bad, bareLs, bad);
+    }
+    for (const ok of ["command ls a", "echo also", "lsof -i", "# tools: ls"]) assert.doesNotMatch(ok, bareLs, ok);
     for (const name of readdirSync(skillsDir)) {
       const file = join(skillsDir, name, "SKILL.md");
       if (!existsSync(file)) continue;
       for (const block of bashBlocks(readFileSync(file, "utf8"))) {
-        assert.doesNotMatch(block, bareLs, `skills/${name}/SKILL.md runs a bare ls in a bash block`);
+        assert.doesNotMatch(block, bareLs, `skills/${name}/SKILL.md runs a bare ls in a shell block`);
       }
     }
   }

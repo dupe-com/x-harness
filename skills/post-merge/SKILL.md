@@ -18,7 +18,7 @@ Look in the repo for its own post-merge skill. Run this as written:
 root=$(git rev-parse --show-toplevel)
 found=0
 for f in "$root"/.claude/skills/post-merge/SKILL.md "$root"/.agents/skills/post-merge/SKILL.md; do
-  if [ -f "$f" ]; then found=1; printf 'repo checklist: %s (real path %s)\n' "$f" "$(realpath "$f")"; fi
+  if [ -f "$f" ]; then found=1; printf 'repo checklist: %s (real path %s)\n' "$f" "$(realpath "$f" 2>/dev/null || echo "$f")"; fi
 done
 [ "$found" = 1 ] || echo "no repo checklist"
 ```
@@ -31,8 +31,8 @@ If it prints a repo checklist whose real path is not this file's, read it and fo
 of steps 1 to 6 below. It knows things about the repo that this general version cannot. In Claude
 Code, a user-level skill replaces a project skill with the same name, so this skill must hand over
 to the repo's version itself. The repo's file may name its own helper scripts or skills; use them
-as it says. Do its last steps too: a repo often ends with a step that records the run (a marker
-file its hooks or status line read), and skipping it leaves those reminding everyone that
+as it says. If its checklist ends with a step that records the run (for example a marker file its
+hooks or status line read), do that step too: skipping it leaves them reminding everyone that
 post-merge has not run.
 
 ## 1. Find the PR
