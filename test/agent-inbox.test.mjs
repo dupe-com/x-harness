@@ -4623,6 +4623,104 @@ try {
     }
   }
 
+  // 41. Skill shell checks survive an `ls` alias. Agents' shells often alias `ls` (e.g. to
+  // `eza --icons`, which reads the first path as the --icons value and fails); with 2>/dev/null
+  // that looked like "no repo checklist", so /post-merge never handed over to the repo's own skill.
+  {
+    const skillsDir = resolve(__dirname, "..", "skills");
+    // Shell code blocks, read fence by fence so a closing fence is never taken for an opening one.
+    const bashBlocks = (md) => {
+      const blocks = [];
+      let open = null;
+      for (const line of md.split("\n")) {
+        const fence = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`]*)/);
+        if (fence && open === null) open = { mark: fence[1], shell: /^(bash|sh|shell|zsh|)$/.test(fence[2]), lines: [] };
+        else if (fence && fence[1][0] === open.mark[0] && fence[1].length >= open.mark.length && !fence[2]) {
+          if (open.shell) blocks.push(open.lines.join("\n"));
+          open = null;
+        } else if (open) open.lines.push(line);
+      }
+      return blocks;
+    };
+    assert.deepEqual(bashBlocks("```ts\nx\n```\ntext\n```bash\nls a\n```\n```\nb\n```\n~~~bash\nc\n~~~\n````bash\nd\n````"), ["ls a", "b", "c", "d"]);
+
+    const postMerge = readFileSync(join(skillsDir, "post-merge", "SKILL.md"), "utf8");
+    const step0 = postMerge.split("## 0.")[1].split("## 1.")[0];
+    const [check] = bashBlocks(step0);
+    assert.ok(check, "post-merge step 0 has a bash block");
+
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "xh-postmerge-")));
+    try {
+      assert.equal(spawnSync("git", ["init", "-q", repo]).status, 0);
+      const runCheck = (cwd = repo) =>
+        spawnSync("bash", ["-c", `ls() { echo "ls: broken alias" >&2; return 2; }\n${check}`], {
+          cwd,
+          encoding: "utf8",
+          env: { ...process.env, GIT_CEILING_DIRECTORIES: tmpdir() },
+        });
+
+      const outside = realpathSync(mkdtempSync(join(tmpdir(), "xh-postmerge-nogit-")));
+      try {
+        const r0 = runCheck(outside);
+        assert.equal(r0.stdout.trim(), "not in a git checkout: cd into the PR's repo and run this again");
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+
+      let r = runCheck();
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), "no repo checklist");
+
+      const repoSkill = join(repo, ".agents", "skills", "post-merge", "SKILL.md");
+      mkdirSync(dirname(repoSkill), { recursive: true });
+      writeFileSync(repoSkill, "# repo checklist\n");
+      mkdirSync(join(repo, ".claude", "skills"), { recursive: true });
+      symlinkSync("../../.agents/skills/post-merge", join(repo, ".claude", "skills", "post-merge"));
+
+      r = runCheck();
+      assert.equal(r.status, 0, r.stderr);
+      const lines = r.stdout.trim().split("\n");
+      assert.deepEqual(lines, [
+        `repo checklist: ${repo}/.claude/skills/post-merge/SKILL.md`,
+        `repo checklist: ${repoSkill}`,
+      ]);
+
+      // A repo file that is this general skill, linked or copied unchanged, is not handed over to
+      // (that would loop); an edited copy is the repo's own checklist.
+      const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "xh-postmerge-home-")));
+      try {
+        const installed = join(fakeHome, ".agents", "skills", "post-merge", "SKILL.md");
+        mkdirSync(dirname(installed), { recursive: true });
+        writeFileSync(installed, postMerge);
+        const runWithHome = () =>
+          spawnSync("bash", ["-c", check], { cwd: repo, encoding: "utf8", env: { ...process.env, HOME: fakeHome } });
+        writeFileSync(repoSkill, postMerge);
+        assert.equal(runWithHome().stdout.trim(), "no repo checklist");
+        writeFileSync(repoSkill, `${postMerge}\n## 7. Mark shipped\n`);
+        assert.equal(runWithHome().stdout.trim().split("\n").length, 2);
+      } finally {
+        rmSync(fakeHome, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+
+    // No bundled skill runs a bare `ls` in a bash block, where an alias would fail silently.
+    const bareLs = /(^|[;&|(!]|\$\(|\b(?:if|then|do|else|elif|while|until)\b)\s*ls(?=[\s;&|)]|$)/m;
+    const withoutComments = (block) => block.split("\n").map((l) => l.replace(/(^|\s)#.*$/, "")).join("\n");
+    for (const bad of ["ls -la", "if x; then ls a; fi", "for f in *; do ls \"$f\"; done", "x=$(ls a)", "a && ls b", "if ls \"$p\" 2>/dev/null; then x; fi", "if ls; then echo found; fi"]) {
+      assert.match(bad, bareLs, bad);
+    }
+    for (const ok of ["command ls a", "echo also", "lsof -i", "# if ls is aliased"]) assert.doesNotMatch(withoutComments(ok), bareLs, ok);
+    for (const name of readdirSync(skillsDir)) {
+      const file = join(skillsDir, name, "SKILL.md");
+      if (!existsSync(file)) continue;
+      for (const block of bashBlocks(readFileSync(file, "utf8"))) {
+        assert.doesNotMatch(withoutComments(block), bareLs, `skills/${name}/SKILL.md runs a bare ls in a shell block`);
+      }
+    }
+  }
+
   // Option A: Hook-driven wake state, modern Claude/Codex pane detection, and Codex hooks schema
   {
     // 1. Real Claude Code pane with branch-labeled top divider, completed "Thought for 4s", and sitrep `❯` footer

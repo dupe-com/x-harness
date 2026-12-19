@@ -12,18 +12,39 @@ and works through it with the user.
 
 ## 0. Use the repo's own checklist if there is one
 
-Look in the repo for its own post-merge skill:
+Look in the repo for its own post-merge skill. Run this as written, from inside the PR's repo:
 
 ```bash
-root=$(git rev-parse --show-toplevel)
-ls "$root"/.claude/skills/post-merge/SKILL.md "$root"/.agents/skills/post-merge/SKILL.md 2>/dev/null
+if ! root=$(git rev-parse --show-toplevel); then
+  echo "not in a git checkout: cd into the PR's repo and run this again"
+else
+  self="$HOME/.agents/skills/post-merge/SKILL.md"  # where x-harness installs this skill
+  found=0
+  for f in "$root"/.claude/skills/post-merge/SKILL.md "$root"/.agents/skills/post-merge/SKILL.md; do
+    [ -f "$f" ] || continue
+    if [ "$f" -ef "$self" ] || cmp -s "$f" "$self"; then continue; fi
+    found=1
+    echo "repo checklist: $f"
+  done
+  [ "$found" = 1 ] || echo "no repo checklist"
+fi
 ```
 
-If one exists and it is not this file (compare `realpath` of both), read it and follow it instead
-of steps 1 to 6 below. It knows things about the repo that this general version cannot. In Claude
-Code, a user-level skill replaces a project skill with the same name, so this skill must hand over
-to the repo's version itself. The repo's file may name its own helper scripts or skills; use them
-as it says.
+It uses the shell's own `[ -f ]` test on purpose. Do not swap in `ls`: in many shells `ls` is an
+alias (for example `eza --icons`) that fails on these arguments, and the failure looks exactly like
+"no file". Act only on the line it prints:
+
+- `repo checklist: <path>`: read that file and follow it instead of steps 1 to 6 below. It knows
+  things about the repo that this general version cannot. In Claude Code, a user-level skill
+  replaces a project skill with the same name, so this skill must hand over to the repo's version
+  itself. The repo's file may name its own helper scripts or skills; use them as it says. If its
+  checklist ends with a step that records the run (for example a marker file its hooks or status
+  line read), do that step too: skipping it leaves them reminding everyone that post-merge has not
+  run. Two lines that name the same file through a symlink are one checklist.
+- `no repo checklist`: carry on with step 1. (A repo file that is this same general skill, linked
+  or copied unchanged, does not count.)
+- `not in a git checkout`: change into the repo the PR belongs to and run the check again before
+  going on. Without it you cannot tell whether the repo has its own checklist.
 
 ## 1. Find the PR
 
