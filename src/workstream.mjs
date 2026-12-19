@@ -82,7 +82,7 @@ export function detectTmuxTarget() {
   return null;
 }
 
-function normalizeFsPath(p) {
+export function normalizeFsPath(p) {
   if (!p) return null;
   try {
     return realpathSync(p);
@@ -222,7 +222,7 @@ function hasLiveForegroundAgentInPane({ harness, pid, panePid, runner = spawnSyn
     return false;
   }
   try {
-    const res = runner("ps", ["-eo", "pid=,ppid=,stat=,args="], {
+    const res = runner("ps", ["-ww", "-eo", "pid=,ppid=,stat=,args="], {
       encoding: "utf8",
       timeout: 1000,
     });
@@ -324,8 +324,13 @@ const ACTIVE_GENERATING_RE =
 // rules rendered by Claude Code (`────────── feature/branch ─`).
 const DIVIDER_RE = /^(?:[─━]{10,}|[─━]{4,}\s+[^\n─━]{1,120}\s+[─━]+|-{10,})$/;
 const EMPTY_PROMPT_RE = /^[❯>›][\s\u00a0]*$/;
+// Claude Code renders dim ghost suggestions (`❯ Try "write a test for ..."`) inside its
+// empty input box; terminals that expose plain text without ANSI codes (iTerm2, Terminal.app)
+// need an explicit placeholder check so fresh sessions aren't mistaken for user drafts.
+const CLAUDE_PLACEHOLDER_PROMPT_RE = /^❯[\s\u00a0]+Try[\s\u00a0]+["“][^"”\n]+["”][\s\u00a0]*$/;
 // Codex renders dim placeholder text inside its empty prompt line.
-const CODEX_PLACEHOLDER_PROMPT_RE = /^›[\s\u00a0]+Ask Codex to do anything[\s\u00a0]*$/i;
+const CODEX_PLACEHOLDER_PROMPT_RE =
+  /^›[\s\u00a0]+(?:Ask Codex to do anything|Implement \{feature\}|Find and fix a bug in @filename|Explain this codebase|Write tests for @filename|Summarize recent commits|Improve documentation in @filename|Use \/skills to list available skills)[\s\u00a0]*$/i;
 const CODEX_PROMPT_LINE_RE = /^›(?:[\s\u00a0]|$)/;
 // Inside a framed divider box, real prompt lines start at column 0 (so indented
 // status-bar lines like `  ❯ ...` below the bottom divider are never mistaken for drafts).
@@ -337,7 +342,13 @@ const NON_EMPTY_PROMPT_RE = /^[│┃|]?\s*[❯>›]\s*\S/;
 export const WORKING_HOOK_TRUST_MS = 15_000;
 
 function isEmptyPromptLine(plainLine, rawLine = plainLine) {
-  if (EMPTY_PROMPT_RE.test(plainLine) || CODEX_PLACEHOLDER_PROMPT_RE.test(plainLine)) return true;
+  if (
+    EMPTY_PROMPT_RE.test(plainLine) ||
+    CLAUDE_PLACEHOLDER_PROMPT_RE.test(plainLine) ||
+    CODEX_PLACEHOLDER_PROMPT_RE.test(plainLine)
+  ) {
+    return true;
+  }
   if (rawLine !== plainLine && /^[❯>›](?:[\s\u00a0]|$)/.test(plainLine)) {
     const visible = stripDimAnsi(rawLine).replace(/\s+$/g, "");
     if (visible === "" || EMPTY_PROMPT_RE.test(visible)) return true;
@@ -395,7 +406,11 @@ export function stripDimAnsi(text) {
 
 function splitTailLines(capturedText) {
   const rawAll = capturedText.split(/\r?\n/);
-  const rawTail = rawAll.slice(-18);
+  let end = rawAll.length;
+  while (end > 0 && stripAnsi(rawAll[end - 1]).trim() === "") {
+    end--;
+  }
+  const rawTail = rawAll.slice(Math.max(0, end - 18), end);
   const plainTail = rawTail.map((l) => stripAnsi(l).replace(/\s+$/g, ""));
   return { rawTail, plainTail };
 }

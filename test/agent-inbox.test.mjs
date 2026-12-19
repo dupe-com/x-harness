@@ -152,6 +152,7 @@ import { migrateWorkstreamKeys } from "../src/migrate-keys.mjs";
 import {
   detectControllingTtyAndShellPid,
   detectTerminalTarget,
+  findUniqueTerminalTargetForHarness,
   isTtyVerifiedForAgent,
   nudgeTerminalTarget,
   parseTerminalTarget,
@@ -5700,6 +5701,262 @@ try {
       assert.equal(listed?.terminal_kind, "iterm2");
     } finally {
       termDb.close();
+    }
+
+    // 10. Plain-text ghost suggestions (iTerm2/Terminal.app have no ANSI dim codes) & trailing blank rows
+    const freshItermClaude = [
+      "──────────────────────────────────────────────────────────────────────────",
+      '❯\u00a0Try "write a test for route.ts"',
+      "──────────────────────────────────────────────────────────────────────────",
+      "  Opus 5.5 · medium | ⎇ main ~/Work/x-harness",
+      "  ⏵⏵ auto mode on (shift+tab to cycle)",
+      ...Array(25).fill(""),
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(freshItermClaude), true);
+    assert.equal(hasUserDraftInPane(freshItermClaude), false);
+
+    // Real user draft starting with "Try" (not a quoted Claude ghost suggestion) must still block
+    const realTryDraft = freshItermClaude.replace('❯\u00a0Try "write a test for route.ts"', "❯\u00a0Try fixing the auth bug");
+    assert.equal(isPaneIdleForNudge(realTryDraft), false);
+    assert.equal(hasUserDraftInPane(realTryDraft), true);
+
+    // Fresh Claude session in iTerm2 with attention=null wakes cleanly via plain-text placeholder check
+    const freshItermWake = nudgeTerminalTarget({
+      terminalTarget: "iterm2:GUID-1|/dev/ttys007",
+      attention: null,
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: (cmd, args) => {
+        if (cmd === "ps") {
+          assert.equal(args.includes("-ww"), true, "ps must pass -ww to prevent 80-col truncation");
+          return { status: 0, stdout: fgClaudePs };
+        }
+        if (cmd === "osascript" && args[1]?.includes("ASCII character 30")) {
+          return { status: 0, stdout: `/dev/ttys007\x1e${freshItermClaude}` };
+        }
+        return { status: 0, stdout: "OK\n" };
+      },
+    });
+    assert.equal(freshItermWake.nudged, true);
+    assert.equal(freshItermWake.reason, "iterm2_nudged");
+
+    // Plain-text Codex rotating placeholders with trailing blank rows -> idle
+    const codexRotatingPlaceholder = [
+      "› Summarize recent commits",
+      "",
+      "  GPT-6.3-Astra · ~/Work/x-harness · main",
+      ...Array(20).fill("   "),
+    ].join("\n");
+    assert.equal(isPaneIdleForNudge(codexRotatingPlaceholder), true);
+    assert.equal(hasUserDraftInPane(codexRotatingPlaceholder), false);
+
+    // Long Homebrew Cask agy binary path verifies cleanly when ps -ww returns untruncated args
+    const fgAgyLongPs = [
+      "24856 24855 S -zsh",
+      "31105 24856 S+ /opt/homebrew/Caskroom/antigravity-cli/1.5.25,4542227695927296/antigravity",
+      "31110 31105 S+ /Users/ramin/.nvm/versions/node/v26.11.1/bin/node /Users/ramin/Work/x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    assert.equal(
+      isTtyVerifiedForAgent({
+        harness: "agy",
+        pid: 31110,
+        tty: "/dev/ttys000",
+        runner: (cmd, args) => {
+          assert.equal(cmd, "ps");
+          assert.equal(args.includes("-ww"), true);
+          return { status: 0, stdout: fgAgyLongPs };
+        },
+      }),
+      true
+    );
+
+    // 11. Detached-daemon native terminal discovery (findUniqueTerminalTargetForHarness)
+    const detDir = realpathSync(mkdtempSync(join(tmpdir(), "xh-det-term-")));
+    try {
+      const itermCodexPs = [
+        "12867 1 ?? S /Applications/iTerm.app/Contents/MacOS/iTermServer",
+        "32011 12867 ttys007 Ss /usr/bin/login -fpl ramin /Applications/iTerm.app/Contents/MacOS/ShellLauncher",
+        "32017 32011 ttys007 S -zsh",
+        "33004 32017 ttys007 S+ codex",
+      ].join("\n");
+      const lsofOne = `p33004\nfcwd\nn${detDir}\n`;
+      const itermDetRunner = (cmd, args) => {
+        if (cmd === "ps") return { status: 0, stdout: itermCodexPs };
+        if (cmd === "lsof") return { status: 0, stdout: lsofOne };
+        if (cmd === "osascript" && args[1]?.includes('application "iTerm2"')) {
+          return { status: 0, stdout: "E8AAF8AD-C9F7-4176-A47F-1869C44D62A0\n" };
+        }
+        return { status: 1, stdout: "" };
+      };
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: {},
+          runner: itermDetRunner,
+        }),
+        "iterm2:E8AAF8AD-C9F7-4176-A47F-1869C44D62A0|/dev/ttys007"
+      );
+
+      // Respects opt-out env flags
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: { X_HARNESS_NO_AUTO_WAKE: "1" },
+          runner: itermDetRunner,
+        }),
+        null
+      );
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: { X_HARNESS_NO_TERMINAL_DISCOVERY: "1" },
+          runner: itermDetRunner,
+        }),
+        null
+      );
+
+      // VS Code / Cursor integrated terminal discovery (no osascript needed)
+      const vscodeCodexPs = [
+        "500 1 ?? S /Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper ptyHost",
+        "510 500 ttys009 Ss /bin/zsh",
+        "520 510 ttys009 S+ codex",
+      ].join("\n");
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: {},
+          runner: (cmd) => {
+            if (cmd === "ps") return { status: 0, stdout: vscodeCodexPs };
+            if (cmd === "lsof") return { status: 0, stdout: `p520\nfcwd\nn${detDir}\n` };
+            throw new Error("unexpected osascript call for VS Code");
+          },
+        }),
+        "vscode:510|/dev/ttys009"
+      );
+
+      // Terminal.app discovery
+      const termAppCodexPs = [
+        "700 1 ?? S /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+        "710 700 ttys004 Ss /usr/bin/login -pf ramin",
+        "720 710 ttys004 S -zsh",
+        "730 720 ttys004 S+ codex",
+      ].join("\n");
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: {},
+          runner: (cmd, args) => {
+            if (cmd === "ps") return { status: 0, stdout: termAppCodexPs };
+            if (cmd === "lsof") return { status: 0, stdout: `p730\nfcwd\nn${detDir}\n` };
+            if (cmd === "osascript" && args[1]?.includes('application "Terminal"')) {
+              return { status: 0, stdout: "/dev/ttys004\n" };
+            }
+            return { status: 1, stdout: "" };
+          },
+        }),
+        "terminal:/dev/ttys004"
+      );
+
+      // Ghostty discovery
+      const ghosttyCodexPs = [
+        "800 1 ?? S /Applications/Ghostty.app/Contents/MacOS/ghostty",
+        "810 800 ttys005 Ss /bin/zsh",
+        "820 810 ttys005 S+ codex",
+      ].join("\n");
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: {},
+          runner: (cmd, args) => {
+            if (cmd === "ps") return { status: 0, stdout: ghosttyCodexPs };
+            if (cmd === "lsof") return { status: 0, stdout: `p820\nfcwd\nn${detDir}\n` };
+            if (cmd === "osascript" && args[1]?.includes('application "Ghostty"')) {
+              return { status: 0, stdout: "GHOST-CODEX-1\n" };
+            }
+            return { status: 1, stdout: "" };
+          },
+        }),
+        "ghostty:GHOST-CODEX-1|/dev/ttys005"
+      );
+
+      // Never misclassifies a tmux pane PTY as a native terminal
+      const tmuxCodexPs = [
+        "900 1 ?? Ss tmux new-session -d",
+        "910 900 ttys010 Ss -zsh",
+        "920 910 ttys010 S+ codex",
+      ].join("\n");
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: {},
+          runner: (cmd) => {
+            if (cmd === "ps") return { status: 0, stdout: tmuxCodexPs };
+            if (cmd === "lsof") return { status: 0, stdout: `p920\nfcwd\nn${detDir}\n` };
+            return { status: 1, stdout: "" };
+          },
+        }),
+        null
+      );
+
+      // Ambiguous: two codex sessions in the same cwd on different TTYs -> returns null
+      const dupCodexPs = [
+        "12867 1 ?? S /Applications/iTerm.app/Contents/MacOS/iTermServer",
+        "32017 12867 ttys007 S -zsh",
+        "33004 32017 ttys007 S+ codex",
+        "32018 12867 ttys008 S -zsh",
+        "33005 32018 ttys008 S+ codex",
+      ].join("\n");
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: {},
+          runner: (cmd) => {
+            if (cmd === "ps") return { status: 0, stdout: dupCodexPs };
+            if (cmd === "lsof") return { status: 0, stdout: `p33004\nfcwd\nn${detDir}\np33005\nfcwd\nn${detDir}\n` };
+            return { status: 0, stdout: "SHOULD-NOT-BE-USED\n" };
+          },
+        }),
+        null
+      );
+
+      // Ctrl-Z stopped codex process is ignored
+      const stoppedCodexPs = [
+        "12867 1 ?? S /Applications/iTerm.app/Contents/MacOS/iTermServer",
+        "32017 12867 ttys007 S+ -zsh",
+        "33004 32017 ttys007 T codex",
+      ].join("\n");
+      assert.equal(
+        findUniqueTerminalTargetForHarness({
+          harness: "codex",
+          cwd: detDir,
+          platform: "darwin",
+          env: {},
+          runner: (cmd) => {
+            if (cmd === "ps") return { status: 0, stdout: stoppedCodexPs };
+            return { status: 1, stdout: "" };
+          },
+        }),
+        null
+      );
+    } finally {
+      rmSync(detDir, { recursive: true, force: true });
     }
   }
 

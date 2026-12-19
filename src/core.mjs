@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import { emitOsc7501, mapAgentStateToOsc7501 } from "./osc7501.mjs";
 import {
   detectTerminalTarget,
+  findUniqueTerminalTargetForHarness,
   nudgeTerminalTarget,
   terminalKindLabel,
   WAKE_SUCCESS_REASONS,
@@ -334,6 +335,19 @@ export function createInboxSession(db, opts = {}) {
       .find((r) => isPidAlive(r.pid) && r.name !== excludeName);
     return holder ? null : candidate;
   };
+  const resolveCodexTerminalTarget = (targetHarness, targetCwd, excludeName = null) => {
+    if (String(targetHarness || "").toLowerCase() !== "codex" || !targetCwd) return null;
+    const peers = db
+      .all("SELECT name, pid, terminal_target FROM agents WHERE harness = 'codex' AND cwd = ?", targetCwd)
+      .filter((r) => isPidAlive(r.pid) && r.name !== excludeName);
+    if (peers.length > 0) return null;
+    const candidate = findUniqueTerminalTargetForHarness({ harness: "codex", cwd: targetCwd });
+    if (!candidate) return null;
+    const holder = db
+      .all("SELECT name, pid FROM agents WHERE terminal_target = ?", candidate)
+      .find((r) => isPidAlive(r.pid) && r.name !== excludeName);
+    return holder ? null : candidate;
+  };
   const tmuxTarget =
     opts.tmuxTarget !== undefined
       ? opts.tmuxTarget
@@ -343,7 +357,7 @@ export function createInboxSession(db, opts = {}) {
       ? opts.terminalTarget
       : tmuxTarget
         ? null
-        : detectTerminalTarget({ cwd, pid });
+        : detectTerminalTarget({ cwd, pid }) || resolveCodexTerminalTarget(harness, cwd);
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
@@ -953,7 +967,7 @@ export function createInboxSession(db, opts = {}) {
 
     const recipientOnline = Boolean(recipientRow && isPidAlive(recipientRow.pid));
     let recipientTmuxTarget = recipientRow?.tmux_target || null;
-    const recipientTerminalTarget = recipientRow?.terminal_target || null;
+    let recipientTerminalTarget = recipientRow?.terminal_target || null;
     if (
       cleanTo !== "*" &&
       recipientOnline &&
@@ -973,6 +987,20 @@ export function createInboxSession(db, opts = {}) {
           );
         } catch {
           // Best-effort backfill
+        }
+      } else {
+        const discoveredTerm = resolveCodexTerminalTarget(recipientRow.harness, recipientRow.cwd, recipientRow.name);
+        if (discoveredTerm) {
+          recipientTerminalTarget = discoveredTerm;
+          try {
+            db.run(
+              "UPDATE agents SET terminal_target = ? WHERE name = ? AND terminal_target IS NULL",
+              discoveredTerm,
+              cleanTo
+            );
+          } catch {
+            // Best-effort backfill
+          }
         }
       }
     }

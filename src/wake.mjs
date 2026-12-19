@@ -25,6 +25,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -37,6 +38,7 @@ import {
   isPaneIdleForNudge,
   isPaneSafeForHookIdleNudge,
   matchesHarnessProcessCommand,
+  normalizeFsPath,
   nudgeIdleTmuxPane,
   sleepSyncMs,
   stripAnsi,
@@ -155,9 +157,7 @@ export function detectControllingTtyAndShellPid({ pid = process.pid, runner = sp
 const GHOSTTY_DETECT_SCRIPT = `
 on run argv
   set targetCwd to item 1 of argv
-  tell application "System Events"
-    if not (exists process "Ghostty") then return ""
-  end tell
+  if application "Ghostty" is not running then return ""
   tell application "Ghostty"
     set matches to {}
     repeat with w in windows
@@ -265,8 +265,230 @@ export function detectTerminalTarget({
   return null;
 }
 
+const ITERM_FIND_BY_TTY_SCRIPT = `
+on run argv
+  set targetTty to item 1 of argv
+  if application "iTerm2" is not running then return ""
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          try
+            if (tty of s as text) is targetTty then
+              return (unique ID of s as text)
+            end if
+          end try
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return ""
+end run
+`;
+
+const TERMINAL_APP_FIND_BY_TTY_SCRIPT = `
+on run argv
+  set targetTty to item 1 of argv
+  if application "Terminal" is not running then return ""
+  tell application "Terminal"
+    repeat with w in windows
+      repeat with t in tabs of w
+        try
+          if (tty of t as text) is targetTty then
+            return targetTty
+          end if
+        end try
+      end repeat
+    end repeat
+  end tell
+  return ""
+end run
+`;
+
+function detectIterm2IdByTty({ tty, runner = spawnSync }) {
+  if (!tty) return null;
+  try {
+    const res = runner("osascript", ["-e", ITERM_FIND_BY_TTY_SCRIPT, "--", tty], {
+      encoding: "utf8",
+      timeout: 1500,
+    });
+    if (res.status !== 0) return null;
+    const id = String(res.stdout || "").trim();
+    return id || null;
+  } catch {
+    return null;
+  }
+}
+
+function hasTerminalAppTabForTty({ tty, runner = spawnSync }) {
+  if (!tty) return false;
+  try {
+    const res = runner("osascript", ["-e", TERMINAL_APP_FIND_BY_TTY_SCRIPT, "--", tty], {
+      encoding: "utf8",
+      timeout: 1500,
+    });
+    if (res.status !== 0) return false;
+    return String(res.stdout || "").trim() === tty;
+  } catch {
+    return false;
+  }
+}
+
+function resolveProcessCwds(pids, { platform = osPlatform(), runner = spawnSync } = {}) {
+  const cwds = new Map();
+  if (!Array.isArray(pids) || pids.length === 0) return cwds;
+
+  if (platform === "linux" && runner === spawnSync) {
+    for (const pid of pids) {
+      try {
+        cwds.set(pid, readlinkSync(`/proc/${pid}/cwd`));
+      } catch {
+        // Process exited or permission denied
+      }
+    }
+    if (cwds.size > 0) return cwds;
+  }
+
+  try {
+    const res = runner("lsof", ["-a", "-d", "cwd", "-Fn", "-p", pids.join(",")], {
+      encoding: "utf8",
+      timeout: 1500,
+    });
+    const out = String(res.stdout || "");
+    if (!out) return cwds;
+    let curPid = null;
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith("p")) {
+        const parsedPid = Number.parseInt(line.slice(1), 10);
+        curPid = Number.isInteger(parsedPid) && parsedPid > 0 ? parsedPid : null;
+      } else if (line.startsWith("n") && curPid !== null) {
+        cwds.set(curPid, line.slice(1));
+      }
+    }
+  } catch {
+    // Fail-open
+  }
+  return cwds;
+}
+
+const TMUX_ANCESTOR_RE = /(?:^|\/)tmux(?:\s|$)/i;
+const VSCODE_ANCESTOR_RE = /(?:visual studio code\.app|cursor\.app|windsurf\.app|code helper|cursor helper|ptyhost|vscode)/i;
+const ITERM_ANCESTOR_RE = /iterm(?:\.app|2|server)/i;
+const TERMINAL_APP_ANCESTOR_RE = /\/Terminal\.app\//i;
+const GHOSTTY_ANCESTOR_RE = /(?:^|\/)ghostty(?:\.app|\s|$)/i;
+
 /**
- * Positively verify via `ps -t <tty>` that a live foreground (`+`, not `T`-stopped)
+ * Fallback native-terminal lookup for harnesses whose MCP server runs in a detached daemon
+ * without terminal env vars or a controlling TTY (notably Codex's `app-server-daemon`).
+ *
+ * Inspects live foreground processes matching `harness` in `cwd` and returns a typed
+ * `terminal_target` ONLY when there is a single unambiguous non-tmux TTY match.
+ */
+export function findUniqueTerminalTargetForHarness({
+  harness,
+  cwd,
+  platform = osPlatform(),
+  runner = spawnSync,
+  env = process.env,
+} = {}) {
+  if (env.X_HARNESS_NO_TERMINAL_DISCOVERY === "1") return null;
+  if (env.X_HARNESS_NO_AUTO_WAKE === "1") return null;
+  if (platform === "win32") return null;
+  const targetPath = normalizeFsPath(cwd);
+  if (!harness || !targetPath) return null;
+
+  let psOut = "";
+  try {
+    const res = runner("ps", ["-ww", "-eo", "pid=,ppid=,tty=,stat=,args="], {
+      encoding: "utf8",
+      timeout: 1000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    if (res.status !== 0 || !res.stdout) return null;
+    psOut = res.stdout;
+  } catch {
+    return null;
+  }
+
+  const procs = new Map();
+  const fgCandidates = [];
+  for (const line of psOut.split(/\r?\n/)) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
+    if (!m) continue;
+    const p = {
+      pid: Number(m[1]),
+      ppid: Number(m[2]),
+      tty: normalizeTtyPath(m[3]),
+      stat: m[4],
+      args: m[5],
+    };
+    procs.set(p.pid, p);
+    if (p.tty && p.stat.includes("+") && !p.stat.includes("T") && matchesHarnessProcessCommand(harness, p.args)) {
+      fgCandidates.push(p);
+    }
+  }
+  if (fgCandidates.length === 0) return null;
+
+  const cwds = resolveProcessCwds(
+    fgCandidates.map((p) => p.pid),
+    { platform, runner }
+  );
+  const matchedByTty = new Map();
+  for (const p of fgCandidates) {
+    const procCwd = cwds.get(p.pid);
+    if (!procCwd) continue;
+    if (normalizeFsPath(procCwd) === targetPath && !matchedByTty.has(p.tty)) {
+      matchedByTty.set(p.tty, p);
+    }
+  }
+  if (matchedByTty.size !== 1) return null;
+
+  const [tty, fgProc] = [...matchedByTty.entries()][0];
+  let shellPid = fgProc.pid;
+  const ancestorArgs = [];
+  let cur = fgProc.pid;
+  for (let depth = 0; depth < 16 && cur > 1; depth++) {
+    const info = procs.get(cur);
+    if (!info) break;
+    if (info.tty === tty) {
+      shellPid = cur;
+    }
+    if (cur !== fgProc.pid && info.args) {
+      ancestorArgs.push(info.args);
+    }
+    cur = info.ppid;
+  }
+
+  // Never misclassify a tmux pane PTY as a native terminal (tmux is handled separately).
+  if (ancestorArgs.some((a) => TMUX_ANCESTOR_RE.test(a))) return null;
+
+  if (ancestorArgs.some((a) => VSCODE_ANCESTOR_RE.test(a))) {
+    return Number.isInteger(shellPid) && shellPid > 1 ? `vscode:${shellPid}|${tty}` : null;
+  }
+
+  if (platform !== "darwin") return null;
+
+  if (ancestorArgs.some((a) => ITERM_ANCESTOR_RE.test(a))) {
+    const id = detectIterm2IdByTty({ tty, runner });
+    return id ? `iterm2:${id}|${tty}` : null;
+  }
+  if (ancestorArgs.some((a) => TERMINAL_APP_ANCESTOR_RE.test(a))) {
+    return hasTerminalAppTabForTty({ tty, runner }) ? `terminal:${tty}` : null;
+  }
+  if (ancestorArgs.some((a) => GHOSTTY_ANCESTOR_RE.test(a))) {
+    const id = detectGhosttyTerminalId({ cwd: targetPath, runner });
+    return id ? `ghostty:${id}|${tty}` : null;
+  }
+
+  // Unknown wrapper ancestor on macOS: probe exact TTY ownership in iTerm2, then Terminal.app.
+  const itermId = detectIterm2IdByTty({ tty, runner });
+  if (itermId) return `iterm2:${itermId}|${tty}`;
+  if (hasTerminalAppTabForTty({ tty, runner })) return `terminal:${tty}`;
+  return null;
+}
+
+/**
+ * Positively verify via `ps -ww -t <tty>` that a live foreground (`+`, not `T`-stopped)
  * process matching `harness` owns the given TTY. If `pid` is present on that TTY,
  * also verify that `pid` is or descends from that foreground harness process.
  */
@@ -275,7 +497,7 @@ export function isTtyVerifiedForAgent({ harness, pid, tty, runner = spawnSync } 
   if (!normTty) return false;
   const shortTty = normTty.replace(/^\/dev\//, "");
   try {
-    const res = runner("ps", ["-t", shortTty, "-o", "pid=,ppid=,stat=,args="], {
+    const res = runner("ps", ["-ww", "-t", shortTty, "-o", "pid=,ppid=,stat=,args="], {
       encoding: "utf8",
       timeout: 1000,
     });
@@ -314,9 +536,7 @@ export function isTtyVerifiedForAgent({ harness, pid, tty, runner = spawnSync } 
 const ITERM_INSPECT_SCRIPT = `
 on run argv
   set targetId to item 1 of argv
-  tell application "System Events"
-    if not (exists process "iTerm2") then return "NOT_RUNNING"
-  end tell
+  if application "iTerm2" is not running then return "NOT_RUNNING"
   tell application "iTerm2"
     repeat with w in windows
       repeat with t in tabs of w
@@ -324,6 +544,9 @@ on run argv
           if (unique ID of s as text) is targetId then
             set sessionTty to (tty of s as text)
             set sessionContents to (contents of s as text)
+            if (length of sessionContents) > 16000 then
+              set sessionContents to text -16000 thru -1 of sessionContents
+            end if
             return sessionTty & (ASCII character 30) & sessionContents
           end if
         end repeat
@@ -383,6 +606,7 @@ function nudgeIterm2(
     const inspect = runner("osascript", ["-e", ITERM_INSPECT_SCRIPT, "--", parsed.id], {
       encoding: "utf8",
       timeout: 2500,
+      maxBuffer: 4 * 1024 * 1024,
     });
     if (inspect.status !== 0) return { nudged: false, reason: "iterm2_unavailable" };
     const out = String(inspect.stdout || "");
@@ -418,14 +642,16 @@ function nudgeIterm2(
 const TERMINAL_APP_INSPECT_SCRIPT = `
 on run argv
   set targetTty to item 1 of argv
-  tell application "System Events"
-    if not (exists process "Terminal") then return "NOT_RUNNING"
-  end tell
+  if application "Terminal" is not running then return "NOT_RUNNING"
   tell application "Terminal"
     repeat with w in windows
       repeat with t in tabs of w
         if (tty of t as text) is targetTty then
-          return (contents of t as text)
+          set tabContents to (contents of t as text)
+          if (length of tabContents) > 16000 then
+            set tabContents to text -16000 thru -1 of tabContents
+          end if
+          return tabContents
         end if
       end repeat
     end repeat
@@ -461,6 +687,7 @@ function nudgeTerminalApp(parsed, nudgeText, { runner, hookConfirmedIdle, harnes
     const inspect = runner("osascript", ["-e", TERMINAL_APP_INSPECT_SCRIPT, "--", parsed.tty], {
       encoding: "utf8",
       timeout: 2500,
+      maxBuffer: 4 * 1024 * 1024,
     });
     if (inspect.status !== 0) return { nudged: false, reason: "terminal_unavailable" };
     const contents = String(inspect.stdout || "");
@@ -490,9 +717,7 @@ on run argv
   set targetId to item 1 of argv
   set msgText to item 2 of argv
   set delaySec to (item 3 of argv) as number
-  tell application "System Events"
-    if not (exists process "Ghostty") then return "NOT_RUNNING"
-  end tell
+  if application "Ghostty" is not running then return "NOT_RUNNING"
   tell application "Ghostty"
     repeat with w in windows
       repeat with t in tabs of w
