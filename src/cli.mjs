@@ -74,6 +74,7 @@ import { emitOsc7501 } from "./osc7501.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
 import { runSitrepCli } from "./sitrep.mjs";
+import { detectTerminalTarget } from "./wake.mjs";
 import {
   bareNameShared,
   detectGitContext,
@@ -90,6 +91,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, "..");
 const BIN_PATH = resolve(PKG_ROOT, "bin", "x-harness.mjs");
 const SKILLS_ROOT = resolve(PKG_ROOT, "skills");
+const VSCODE_EXT_SRC = resolve(PKG_ROOT, "adapters", "vscode-wake");
+const VSCODE_EXT_DIR_NAME = "dupe.x-harness-wake-0.1.0";
+const VSCODE_EXT_MARKER = ".x-harness-managed";
 
 function parseFlags(argv) {
   const flags = {};
@@ -1103,25 +1107,46 @@ export async function runHook(argv) {
       // Only for the session owned by this hook's own Claude process (never --name).
       recordClaudePermission(db, online, pidMap, harnessMode);
 
-      // Backfill tmux_target when an MCP server could not see $TMUX at startup (e.g. Codex
-      // running under app-server-daemon) but its hook runs inside the session's tmux pane.
-      if (!nestedClaude && attentionHandles.length === 1 && process.env.TMUX) {
+      // Backfill tmux_target or native terminal_target when an MCP server could not see
+      // terminal env vars at startup (e.g. Codex running under app-server-daemon) while
+      // its hook runs inside the session's terminal.
+      if (!nestedClaude && attentionHandles.length === 1) {
         const handle = attentionHandles[0];
         const known = matchedAgents[0];
-        const needsBackfill = known
-          ? !known.tmux_target
-          : !db.get("SELECT tmux_target FROM agents WHERE name = ?", handle)?.tmux_target;
-        if (needsBackfill) {
-          const detected = detectTmuxTarget();
-          if (detected) {
-            try {
-              db.run(
-                "UPDATE agents SET tmux_target = ? WHERE name = ? AND tmux_target IS NULL",
-                detected,
-                handle
-              );
-            } catch {
-              // Fail-open
+        if (process.env.TMUX) {
+          const needsBackfill = known
+            ? !known.tmux_target
+            : !db.get("SELECT tmux_target FROM agents WHERE name = ?", handle)?.tmux_target;
+          if (needsBackfill) {
+            const detected = detectTmuxTarget();
+            if (detected) {
+              try {
+                db.run(
+                  "UPDATE agents SET tmux_target = ? WHERE name = ? AND tmux_target IS NULL",
+                  detected,
+                  handle
+                );
+              } catch {
+                // Fail-open
+              }
+            }
+          }
+        } else {
+          const rowTargets = known
+            ? { tmux_target: known.tmux_target, terminal_target: known.terminal_target }
+            : db.get("SELECT tmux_target, terminal_target FROM agents WHERE name = ?", handle);
+          if (rowTargets && !rowTargets.tmux_target && !rowTargets.terminal_target) {
+            const detectedTerm = detectTerminalTarget({ cwd: targetCwd });
+            if (detectedTerm) {
+              try {
+                db.run(
+                  "UPDATE agents SET terminal_target = ? WHERE name = ? AND terminal_target IS NULL",
+                  detectedTerm,
+                  handle
+                );
+              } catch {
+                // Fail-open
+              }
             }
           }
         }
@@ -1788,6 +1813,38 @@ export function uninstallSkills({ home = homedir(), skillsRoot = SKILLS_ROOT } =
   return removed;
 }
 
+export function installVsCodeWakeExtension({ home = homedir(), srcDir = VSCODE_EXT_SRC } = {}) {
+  const results = [];
+  if (!existsSync(srcDir)) return results;
+  const targets = [
+    { editor: "vscode", root: join(home, ".vscode"), extDir: join(home, ".vscode", "extensions") },
+    { editor: "cursor", root: join(home, ".cursor"), extDir: join(home, ".cursor", "extensions") },
+  ];
+  for (const t of targets) {
+    if (!existsSync(t.root)) continue;
+    const dest = join(t.extDir, VSCODE_EXT_DIR_NAME);
+    mkdirSync(t.extDir, { recursive: true });
+    cpSync(srcDir, dest, { recursive: true, force: true });
+    writeFileSync(join(dest, VSCODE_EXT_MARKER), "managed by x-harness\n", "utf8");
+    results.push({ editor: t.editor, dest, status: "installed" });
+  }
+  return results;
+}
+
+export function uninstallVsCodeWakeExtension({ home = homedir() } = {}) {
+  const removed = [];
+  const targets = [
+    { editor: "vscode", dest: join(home, ".vscode", "extensions", VSCODE_EXT_DIR_NAME) },
+    { editor: "cursor", dest: join(home, ".cursor", "extensions", VSCODE_EXT_DIR_NAME) },
+  ];
+  for (const t of targets) {
+    if (!existsSync(join(t.dest, VSCODE_EXT_MARKER))) continue;
+    rmSync(t.dest, { recursive: true, force: true });
+    removed.push(t);
+  }
+  return removed;
+}
+
 export function installCliShim({ home = homedir(), binPath = BIN_PATH, pathEnv = process.env.PATH || "" } = {}) {
   const localBin = join(home, ".local", "bin");
   const inPath = pathEnv.split(":").some((p) => p && normalizePath(p) === normalizePath(localBin));
@@ -2137,6 +2194,12 @@ export async function runInit(argv) {
     }
   }
 
+  if (!flags["no-vscode-ext"]) {
+    for (const r of installVsCodeWakeExtension()) {
+      console.log(`[ok] ${r.editor} wake extension -> ${r.dest} (reload window to activate)`);
+    }
+  }
+
   if (!flags["no-statusline"] && selected.includes("agy")) {
     const slResults = installStatusLine({
       selectedHarnesses: ["agy"],
@@ -2224,7 +2287,13 @@ export async function runStatus() {
             a.attention && a.attention !== "idle" && a.attention !== a.state
               ? `, hook=${a.attention}`
               : "";
-          const wakeTag = a.watcher_active ? ", wake=watch" : a.tmux_target ? "" : ", no-tmux";
+          const wakeTag = a.watcher_active
+            ? ", wake=watch"
+            : a.tmux_target
+              ? ""
+              : a.terminal_kind
+                ? `, wake=${a.terminal_kind}`
+                : ", no-wake";
           const prTag = a.pr_url ? ` [${a.pr_url}]` : "";
           const note = a.state_note || a.summary;
           console.log(
@@ -2874,6 +2943,9 @@ export async function runUninstall(argv) {
   const removedShim = uninstallCliShim();
   if (removedShim) {
     console.log(`[removed] cli symlink (${removedShim.dest})`);
+  }
+  for (const r of uninstallVsCodeWakeExtension()) {
+    console.log(`[removed] ${r.editor} wake extension (${r.dest})`);
   }
   if (flags.purge) {
     const dbPath = resolveDbPath();

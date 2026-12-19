@@ -2,6 +2,12 @@ import { randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { emitOsc7501, mapAgentStateToOsc7501 } from "./osc7501.mjs";
 import {
+  detectTerminalTarget,
+  nudgeTerminalTarget,
+  terminalKindLabel,
+  WAKE_SUCCESS_REASONS,
+} from "./wake.mjs";
+import {
   cleanWorkstreamKey,
   computeWaitingStatus,
   detectGitContext,
@@ -9,7 +15,6 @@ import {
   findUniqueTmuxPaneForHarness,
   inferRole,
   inferWorkstreamKey,
-  nudgeIdleTmuxPane,
   projectOf,
   coordinatorRouteKey,
   OPS_PROJECT,
@@ -233,7 +238,7 @@ export function computeSendNextHint({ to, wakeStatus, recipientOnline, reply, de
   if (to === "*") {
     return "Broadcast queued for online peers. Continue other work; replies arrive via inbox_check/hooks.";
   }
-  if (wakeStatus === "watcher" || wakeStatus === "tmux_nudged" || wakeStatus === "tmux_interrupted") {
+  if (WAKE_SUCCESS_REASONS.has(wakeStatus)) {
     return "Recipient was woken automatically. Do not poll inbox_check or inbox_wait in a loop; continue other work or end your turn.";
   }
   if (recipientOnline && wakeStatus === "blocked_on_prompt") {
@@ -245,11 +250,14 @@ export function computeSendNextHint({ to, wakeStatus, recipientOnline, reply, de
   if (recipientOnline && (wakeStatus === "busy_or_active" || wakeStatus === "rate_limited")) {
     return "Recipient is active and will see this message on its next hook/check. Do not poll in a loop.";
   }
-  if (recipientOnline && (wakeStatus === "pane_not_agent" || wakeStatus === "pane_dead")) {
-    return "Recipient's tmux pane does not appear to be running the agent foreground session. Message is queued for its next hook/inbox_check.";
+  if (recipientOnline && (wakeStatus === "pane_not_agent" || wakeStatus === "pane_dead" || wakeStatus === "terminal_not_found")) {
+    return "Recipient's terminal does not appear to be running the agent foreground session. Message is queued for its next hook/inbox_check.";
   }
-  if (recipientOnline && wakeStatus === "no_tmux") {
-    return `Recipient is online outside tmux (no auto-wake). Message is queued for its next hook/inbox_check, or ask it to run \`x-harness watch --name ${to}\`.`;
+  if (recipientOnline && wakeStatus === "vscode_no_ext") {
+    return `Recipient is in a VS Code terminal, but the x-harness wake extension did not respond (run \`x-harness init\` and reload VS Code, or ask it to run \`x-harness watch --name ${to}\`). Message is queued for its next hook/inbox_check.`;
+  }
+  if (recipientOnline && (wakeStatus === "no_tmux" || wakeStatus === "no_terminal")) {
+    return `Recipient is online without an auto-wake terminal (tmux/iTerm2/Ghostty/Terminal/VS Code). Message is queued for its next hook/inbox_check, or ask it to run \`x-harness watch --name ${to}\`.`;
   }
   if (deliverMode === "passive") {
     return "Message queued passively (auto-wake disabled). Recipient will see it on next inbox_check or hook.";
@@ -330,6 +338,12 @@ export function createInboxSession(db, opts = {}) {
     opts.tmuxTarget !== undefined
       ? opts.tmuxTarget
       : detectTmuxTarget() || resolveCodexTmuxTarget(harness, cwd);
+  const terminalTarget =
+    opts.terminalTarget !== undefined
+      ? opts.terminalTarget
+      : tmuxTarget
+        ? null
+        : detectTerminalTarget({ cwd, pid });
 
   const harnessSlug = sanitizeSegment(harness, 10) || "agent";
   const defaultSlug = cleanBranchOrDirSlug(branch, cwd);
@@ -591,23 +605,24 @@ export function createInboxSession(db, opts = {}) {
       }
 
       const ownRow = db.get(
-        "SELECT permission_mode, live_permission_mode, attention, attention_at, tmux_target FROM agents WHERE id = ?",
+        "SELECT permission_mode, live_permission_mode, attention, attention_at, tmux_target, terminal_target FROM agents WHERE id = ?",
         sessionId
       );
       nextPermissionMode = resolvePermission(
         lowerPermissionMode(myPermissionMode, safeNormalizePermissionMode(ownRow?.permission_mode))
       );
-      // Re-registering rewrites the row; keep the live mode and hook-backfilled tmux target.
+      // Re-registering rewrites the row; keep the live mode and hook-backfilled targets.
       nextLivePermissionMode = ownRow ? ownRow.live_permission_mode ?? null : myLivePermissionMode;
       const effectiveTmuxTarget = tmuxTarget || ownRow?.tmux_target || null;
+      const effectiveTerminalTarget = terminalTarget || ownRow?.terminal_target || null;
       db.run("DELETE FROM agents WHERE id = ?", sessionId);
       db.run(
         `INSERT INTO agents (
            id, name, harness, cwd, branch, pid, summary,
-           role, workstream, worktree_root, state, state_note, pr_url, tmux_target,
+           role, workstream, worktree_root, state, state_note, pr_url, tmux_target, terminal_target,
            permission_mode, live_permission_mode, attention, attention_at, registered_at, last_seen_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         sessionId,
         clean,
         harness,
@@ -622,6 +637,7 @@ export function createInboxSession(db, opts = {}) {
         nextStateNote,
         nextPrUrl,
         effectiveTmuxTarget,
+        effectiveTerminalTarget,
         nextPermissionMode,
         nextLivePermissionMode,
         // Hook-observed attention (blocked/done/...) survives a re-register.
@@ -880,7 +896,7 @@ export function createInboxSession(db, opts = {}) {
       cleanTo === "*"
         ? null
         : db.get(
-            "SELECT id, name, harness, cwd, pid, tmux_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode, attention, attention_at FROM agents WHERE name = ?",
+            "SELECT id, name, harness, cwd, pid, tmux_target, terminal_target, watcher_pid, last_nudged_at, permission_mode, live_permission_mode, attention, attention_at FROM agents WHERE name = ?",
             cleanTo
           );
 
@@ -937,10 +953,12 @@ export function createInboxSession(db, opts = {}) {
 
     const recipientOnline = Boolean(recipientRow && isPidAlive(recipientRow.pid));
     let recipientTmuxTarget = recipientRow?.tmux_target || null;
+    const recipientTerminalTarget = recipientRow?.terminal_target || null;
     if (
       cleanTo !== "*" &&
       recipientOnline &&
       !recipientTmuxTarget &&
+      !recipientTerminalTarget &&
       cleanDeliverMode !== "passive" &&
       process.env.X_HARNESS_NO_AUTO_WAKE !== "1"
     ) {
@@ -964,9 +982,12 @@ export function createInboxSession(db, opts = {}) {
         wakeStatus = "watcher";
       } else if (cleanDeliverMode === "passive" || process.env.X_HARNESS_NO_AUTO_WAKE === "1") {
         wakeStatus = "disabled";
-      } else if (!recipientTmuxTarget) {
+      } else if (!recipientTmuxTarget && !recipientTerminalTarget) {
         wakeStatus = "no_tmux";
-      } else if (tmuxTarget && recipientTmuxTarget === tmuxTarget) {
+      } else if (
+        (tmuxTarget && recipientTmuxTarget && recipientTmuxTarget === tmuxTarget) ||
+        (terminalTarget && recipientTerminalTarget && recipientTerminalTarget === terminalTarget)
+      ) {
         wakeStatus = "same_pane";
       } else if (
         recipientRow.last_nudged_at &&
@@ -974,7 +995,10 @@ export function createInboxSession(db, opts = {}) {
       ) {
         wakeStatus = "rate_limited";
       } else {
-        const nudge = nudgeIdleTmuxPane(recipientTmuxTarget, "Check x-harness inbox", {
+        const nudge = nudgeTerminalTarget({
+          tmuxTarget: recipientTmuxTarget,
+          terminalTarget: recipientTerminalTarget,
+          nudgeText: "Check x-harness inbox",
           allowInterrupt: cleanDeliverMode === "interrupt",
           attention: recipientRow.attention ?? null,
           attentionAt: recipientRow.attention_at ?? null,
@@ -1150,9 +1174,7 @@ export function createInboxSession(db, opts = {}) {
       }
     }
 
-    const wokeCoord = Boolean(
-      notified && ["watcher", "tmux_nudged", "tmux_interrupted"].includes(notified.wake)
-    );
+    const wokeCoord = Boolean(notified && WAKE_SUCCESS_REASONS.has(notified.wake));
     const next =
       state === "stuck" || state === "needs_input"
         ? wokeCoord
@@ -1202,6 +1224,8 @@ export function createInboxSession(db, opts = {}) {
           state_note: r.state_note || null,
           pr_url: r.pr_url || null,
           tmux_target: r.tmux_target || null,
+          terminal_target: r.terminal_target || null,
+          terminal_kind: r.tmux_target ? "tmux" : terminalKindLabel(r.terminal_target),
           watcher_active: Boolean(r.watcher_pid && isPidAlive(r.watcher_pid)),
           attention: r.attention || null,
           permission_mode: r.permission_mode || null,
@@ -1237,6 +1261,7 @@ export function createInboxSession(db, opts = {}) {
       state_note: myStateNote,
       pr_url: myPrUrl,
       tmux_target: tmuxTarget,
+      terminal_target: terminalTarget,
       unread_count: countUnread(myName),
       db_path: db.path,
     };

@@ -26,11 +26,13 @@ import {
   installCliShim,
   installSkills,
   installStatusLine,
+  installVsCodeWakeExtension,
   listBundledSkills,
   listRecentMessages,
   parseSkillSkip,
   uninstallCliShim,
   uninstallSkills,
+  uninstallVsCodeWakeExtension,
   withoutManagedHooks,
 } from "../src/cli.mjs";
 import { getWorkstreamStatus, listWorkstreamSessions, submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
@@ -147,6 +149,15 @@ import {
   worktreeRootOf,
 } from "../src/workstream.mjs";
 import { migrateWorkstreamKeys } from "../src/migrate-keys.mjs";
+import {
+  detectControllingTtyAndShellPid,
+  detectTerminalTarget,
+  isTtyVerifiedForAgent,
+  nudgeTerminalTarget,
+  parseTerminalTarget,
+  resolveWakeQueueDir,
+  terminalKindLabel,
+} from "../src/wake.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Hooks spawned by these tests must never touch the tmux server (or pane) the
@@ -154,6 +165,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 delete process.env.TMUX;
 delete process.env.TMUX_PANE;
 delete process.env.CLAUDE_PID;
+delete process.env.ITERM_SESSION_ID;
+delete process.env.TERM_PROGRAM;
+delete process.env.TERM_SESSION_ID;
+delete process.env.VSCODE_IPC_HOOK_CLI;
 // Same for the Claude config dir: rate-limit tests would read and write the real one.
 delete process.env.CLAUDE_CONFIG_DIR;
 
@@ -5118,7 +5133,7 @@ try {
     // 4. computeSendNextHint surfaces actionable wake reasons
     assert.match(
       computeSendNextHint({ to: "codex-app", wakeStatus: "no_tmux", recipientOnline: true, deliverMode: "wake_idle" }),
-      /outside tmux.*watch --name codex-app/i
+      /auto-wake terminal.*watch --name codex-app/i
     );
     assert.match(
       computeSendNextHint({ to: "claude-api", wakeStatus: "blocked_on_prompt", recipientOnline: true, deliverMode: "wake_idle" }),
@@ -5131,6 +5146,14 @@ try {
     assert.match(
       computeSendNextHint({ to: "claude-api", wakeStatus: "pane_not_agent", recipientOnline: true, deliverMode: "wake_idle" }),
       /does not appear to be running the agent foreground session/i
+    );
+    assert.match(
+      computeSendNextHint({ to: "claude-api", wakeStatus: "vscode_no_ext", recipientOnline: true, deliverMode: "wake_idle" }),
+      /VS Code terminal.*x-harness init/i
+    );
+    assert.match(
+      computeSendNextHint({ to: "claude-api", wakeStatus: "iterm2_nudged", recipientOnline: true, deliverMode: "wake_idle" }),
+      /woken automatically/i
     );
 
     // 5. Codex hooks.json install/uninstall uses real `hooks: { SessionStart, UserPromptSubmit, Stop }` schema
@@ -5314,6 +5337,369 @@ try {
       } finally {
         rmSync(paneDir, { recursive: true, force: true });
       }
+    }
+  }
+
+  // Non-tmux native terminal auto-wake: iTerm2, Ghostty, Terminal.app, VS Code
+  {
+    // 1. Target parsing & TTY/shell-PID ancestry detection
+    assert.deepEqual(parseTerminalTarget("iterm2:ABC-123|/dev/ttys004"), {
+      kind: "iterm2",
+      id: "ABC-123",
+      tty: "/dev/ttys004",
+      shellPid: null,
+      raw: "iterm2:ABC-123|/dev/ttys004",
+    });
+    assert.deepEqual(parseTerminalTarget("ghostty:term-99|/dev/ttys005"), {
+      kind: "ghostty",
+      id: "term-99",
+      tty: "/dev/ttys005",
+      shellPid: null,
+      raw: "ghostty:term-99|/dev/ttys005",
+    });
+    assert.deepEqual(parseTerminalTarget("terminal:/dev/ttys006"), {
+      kind: "terminal",
+      id: "/dev/ttys006",
+      tty: "/dev/ttys006",
+      shellPid: null,
+      raw: "terminal:/dev/ttys006",
+    });
+    assert.deepEqual(parseTerminalTarget("vscode:4200|/dev/ttys007"), {
+      kind: "vscode",
+      id: "4200",
+      tty: "/dev/ttys007",
+      shellPid: 4200,
+      raw: "vscode:4200|/dev/ttys007",
+    });
+    assert.equal(parseTerminalTarget("bogus:foo"), null);
+    assert.equal(terminalKindLabel("ghostty:term-99|/dev/ttys005"), "ghostty");
+
+    const psTreeRunner = () => ({
+      status: 0,
+      stdout: [
+        "100 1 ??",
+        "4200 100 ttys007",
+        "4250 4200 ttys007",
+        "4300 4250 ttys007",
+      ].join("\n"),
+    });
+    assert.deepEqual(detectControllingTtyAndShellPid({ pid: 4300, runner: psTreeRunner }), {
+      tty: "/dev/ttys007",
+      shellPid: 4200,
+    });
+
+    // 2. detectTerminalTarget per terminal environment
+    assert.equal(
+      detectTerminalTarget({ env: { TMUX: "/tmp/tmux,1,0", ITERM_SESSION_ID: "w0t0p0:GUID-1" }, pid: 4300, platform: "darwin", runner: psTreeRunner }),
+      null,
+      "must yield to tmux when $TMUX is set"
+    );
+    assert.equal(
+      detectTerminalTarget({ env: { ITERM_SESSION_ID: "w0t0p0:GUID-1", TERM_PROGRAM: "iTerm.app" }, pid: 4300, platform: "darwin", runner: psTreeRunner }),
+      "iterm2:GUID-1|/dev/ttys007"
+    );
+    assert.equal(
+      detectTerminalTarget({ env: { TERM_PROGRAM: "vscode" }, pid: 4300, platform: "darwin", runner: psTreeRunner }),
+      "vscode:4200|/dev/ttys007"
+    );
+    assert.equal(
+      detectTerminalTarget({ env: { TERM_PROGRAM: "Apple_Terminal", TERM_SESSION_ID: "S1" }, pid: 4300, platform: "darwin", runner: psTreeRunner }),
+      "terminal:/dev/ttys007"
+    );
+    const ghosttyDetectRunner = (cmd) =>
+      cmd === "osascript" ? { status: 0, stdout: "GHOST-TERM-7\n" } : psTreeRunner();
+    assert.equal(
+      detectTerminalTarget({ env: { TERM_PROGRAM: "ghostty" }, cwd: "/tmp/proj", pid: 4300, platform: "darwin", runner: ghosttyDetectRunner }),
+      "ghostty:GHOST-TERM-7|/dev/ttys007"
+    );
+
+    // 3. TTY foreground agent verification (`ps -t <tty>`)
+    const fgClaudePs = [
+      "4200 100 Ss -zsh",
+      "4250 4200 S+ /Users/dev/.local/bin/claude",
+      "4300 4250 S+ /usr/local/bin/node /x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    const ctrlZClaudePs = [
+      "4200 100 Ss+ -zsh",
+      "4250 4200 T /Users/dev/.local/bin/claude",
+      "4300 4250 S /usr/local/bin/node /x-harness/bin/x-harness.mjs serve",
+    ].join("\n");
+    const vimTtyPs = [
+      "4200 100 Ss -zsh",
+      "4250 4200 S+ /usr/bin/vim README.md",
+    ].join("\n");
+    const fgCodexPs = [
+      "4200 100 Ss -zsh",
+      "4250 4200 S+ codex",
+    ].join("\n");
+
+    assert.equal(isTtyVerifiedForAgent({ harness: "claude", pid: 4300, tty: "/dev/ttys007", runner: () => ({ status: 0, stdout: fgClaudePs }) }), true);
+    assert.equal(isTtyVerifiedForAgent({ harness: "claude", pid: 4300, tty: "/dev/ttys007", runner: () => ({ status: 0, stdout: ctrlZClaudePs }) }), false);
+    assert.equal(isTtyVerifiedForAgent({ harness: "claude", pid: 4300, tty: "/dev/ttys007", runner: () => ({ status: 0, stdout: vimTtyPs }) }), false);
+    assert.equal(isTtyVerifiedForAgent({ harness: "codex", pid: 99999, tty: "/dev/ttys007", runner: () => ({ status: 0, stdout: fgCodexPs }) }), true);
+    assert.equal(isTtyVerifiedForAgent({ harness: "claude", pid: 4300, tty: "/dev/ttys007", runner: () => ({ status: 0, stdout: fgCodexPs }) }), false);
+
+    // 4. iTerm2 nudge: happy path, blocked/working gate, non-agent TTY, and user draft
+    const idleClaudeScreen = "────────────────────────────────────────── main ─\n❯\u00a0\n─────────────────────────────────────────────────\n  CTX 10%";
+    const itermCalls = [];
+    const itermOkRunner = (cmd, args) => {
+      itermCalls.push([cmd, ...args]);
+      if (cmd === "ps") return { status: 0, stdout: fgClaudePs };
+      if (cmd === "osascript" && args[1]?.includes("ASCII character 30")) {
+        return { status: 0, stdout: `/dev/ttys007\x1e${idleClaudeScreen}` };
+      }
+      if (cmd === "osascript") return { status: 0, stdout: "OK\n" };
+      return { status: 1, stdout: "" };
+    };
+    const itermWake = nudgeTerminalTarget({
+      terminalTarget: "iterm2:GUID-1|/dev/ttys007",
+      nudgeText: "Check x-harness inbox",
+      attention: "done",
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: itermOkRunner,
+    });
+    assert.equal(itermWake.nudged, true);
+    assert.equal(itermWake.reason, "iterm2_nudged");
+    assert.equal(itermCalls.some((c) => c[0] === "osascript" && c.includes("GUID-1") && c.includes("Check x-harness inbox")), true);
+
+    // Blocked attention short-circuits before calling osascript or ps
+    itermCalls.length = 0;
+    const itermBlocked = nudgeTerminalTarget({
+      terminalTarget: "iterm2:GUID-1|/dev/ttys007",
+      attention: "blocked",
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: itermOkRunner,
+    });
+    assert.equal(itermBlocked.nudged, false);
+    assert.equal(itermBlocked.reason, "blocked_on_prompt");
+    assert.equal(itermCalls.length, 0);
+
+    // iTerm2 with Ctrl-Z'd shell on TTY rejects nudge
+    const itermShellWake = nudgeTerminalTarget({
+      terminalTarget: "iterm2:GUID-1|/dev/ttys007",
+      attention: "idle",
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: (cmd, args) =>
+        cmd === "ps" ? { status: 0, stdout: ctrlZClaudePs } : itermOkRunner(cmd, args),
+    });
+    assert.equal(itermShellWake.nudged, false);
+    assert.equal(itermShellWake.reason, "pane_not_agent");
+
+    // iTerm2 with user draft text refuses nudge
+    const itermDraftWake = nudgeTerminalTarget({
+      terminalTarget: "iterm2:GUID-1|/dev/ttys007",
+      attention: "idle",
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: (cmd, args) => {
+        if (cmd === "ps") return { status: 0, stdout: fgClaudePs };
+        return { status: 0, stdout: "/dev/ttys007\x1e────────────────────\n❯ wait a sec\n────────────────────\n" };
+      },
+    });
+    assert.equal(itermDraftWake.nudged, false);
+    assert.equal(itermDraftWake.reason, "user_typing");
+
+    // 5. macOS Terminal.app nudge: happy path & modal rejection
+    const termAppRunner = (cmd, args) => {
+      if (cmd === "ps") return { status: 0, stdout: fgClaudePs };
+      if (cmd === "osascript" && args[1]?.includes("contents of t")) {
+        return { status: 0, stdout: idleClaudeScreen };
+      }
+      if (cmd === "osascript" && args[1]?.includes("do script")) {
+        return { status: 0, stdout: "OK\n" };
+      }
+      return { status: 1, stdout: "" };
+    };
+    const termAppWake = nudgeTerminalTarget({
+      terminalTarget: "terminal:/dev/ttys007",
+      attention: "idle",
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: termAppRunner,
+    });
+    assert.equal(termAppWake.nudged, true);
+    assert.equal(termAppWake.reason, "terminal_nudged");
+
+    const termAppModal = nudgeTerminalTarget({
+      terminalTarget: "terminal:/dev/ttys007",
+      attention: "idle",
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: (cmd) =>
+        cmd === "ps"
+          ? { status: 0, stdout: fgClaudePs }
+          : { status: 0, stdout: "Do you want to proceed?\n1. Yes  2. No\nEnter to select\n" },
+    });
+    assert.equal(termAppModal.nudged, false);
+    assert.equal(termAppModal.reason, "blocked_on_prompt");
+
+    // 6. Ghostty nudge: requires hook-confirmed idle/done AND verified TTY
+    const ghosttyRunner = (cmd) =>
+      cmd === "ps" ? { status: 0, stdout: fgClaudePs } : { status: 0, stdout: "OK\n" };
+    assert.equal(
+      nudgeTerminalTarget({
+        terminalTarget: "ghostty:GHOST-TERM-7|/dev/ttys007",
+        attention: null,
+        harness: "claude",
+        pid: 4300,
+        platform: "darwin",
+        runner: ghosttyRunner,
+      }).reason,
+      "busy_or_active",
+      "Ghostty must require hook-confirmed idle/done"
+    );
+    assert.equal(
+      nudgeTerminalTarget({
+        terminalTarget: "ghostty:GHOST-TERM-7|/dev/ttys007",
+        attention: "idle",
+        harness: "claude",
+        pid: 4300,
+        platform: "darwin",
+        runner: (cmd) => (cmd === "ps" ? { status: 0, stdout: vimTtyPs } : { status: 0, stdout: "OK\n" }),
+      }).reason,
+      "pane_not_agent"
+    );
+    const ghosttyOk = nudgeTerminalTarget({
+      terminalTarget: "ghostty:GHOST-TERM-7|/dev/ttys007",
+      attention: "done",
+      harness: "claude",
+      pid: 4300,
+      platform: "darwin",
+      runner: ghosttyRunner,
+    });
+    assert.equal(ghosttyOk.nudged, true);
+    assert.equal(ghosttyOk.reason, "ghostty_nudged");
+
+    // 7. VS Code integrated terminal wake queue (ack success, timeout without extension, and safety gates)
+    const vsDataDir = mkdtempSync(join(tmpdir(), "xh-vscode-wake-"));
+    try {
+      // Must refuse without hook-confirmed idle/done
+      assert.equal(
+        nudgeTerminalTarget({
+          terminalTarget: "vscode:4200|/dev/ttys007",
+          attention: null,
+          harness: "claude",
+          pid: 4300,
+          platform: "darwin",
+          dataDir: vsDataDir,
+          runner: () => ({ status: 0, stdout: fgClaudePs }),
+          ackTimeoutMs: 100,
+          ackPollMs: 20,
+        }).reason,
+        "busy_or_active"
+      );
+
+      // Timeout cleanly returns vscode_no_ext and cleans up queue files
+      const vsNoExt = nudgeTerminalTarget({
+        terminalTarget: "vscode:4200|/dev/ttys007",
+        attention: "idle",
+        harness: "claude",
+        pid: 4300,
+        platform: "darwin",
+        dataDir: vsDataDir,
+        runner: () => ({ status: 0, stdout: fgClaudePs }),
+        ackTimeoutMs: 80,
+        ackPollMs: 20,
+      });
+      assert.equal(vsNoExt.nudged, false);
+      assert.equal(vsNoExt.reason, "vscode_no_ext");
+      assert.deepEqual(readdirSync(resolveWakeQueueDir(vsDataDir)), []);
+
+      // Simulated extension ack succeeds via a helper child process
+      const ackWorker = spawn(
+        RUNTIME,
+        [
+          "-e",
+          `
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const q = ${JSON.stringify(resolveWakeQueueDir(vsDataDir))};
+          const end = Date.now() + 3000;
+          const tick = () => {
+            try {
+              for (const f of fs.readdirSync(q)) {
+                if (!f.endsWith(".req.json")) continue;
+                const req = JSON.parse(fs.readFileSync(path.join(q, f), "utf8"));
+                if (req.shellPid === 4200 && req.text === "Check x-harness inbox") {
+                  fs.writeFileSync(path.join(q, req.id + ".ack.json"), JSON.stringify({ ok: true, ackedAt: Date.now() }));
+                  process.exit(0);
+                }
+              }
+            } catch {}
+            if (Date.now() < end) setTimeout(tick, 20);
+            else process.exit(1);
+          };
+          tick();
+        `,
+        ],
+        { stdio: "ignore" }
+      );
+      const vsAcked = nudgeTerminalTarget({
+        terminalTarget: "vscode:4200|/dev/ttys007",
+        attention: "done",
+        harness: "claude",
+        pid: 4300,
+        platform: "darwin",
+        dataDir: vsDataDir,
+        runner: () => ({ status: 0, stdout: fgClaudePs }),
+        ackTimeoutMs: 2000,
+        ackPollMs: 25,
+      });
+      ackWorker.kill();
+      assert.equal(vsAcked.nudged, true);
+      assert.equal(vsAcked.reason, "vscode_nudged");
+      assert.deepEqual(readdirSync(resolveWakeQueueDir(vsDataDir)), []);
+    } finally {
+      rmSync(vsDataDir, { recursive: true, force: true });
+    }
+
+    // 8. VS Code / Cursor wake extension installer & uninstaller
+    const vsHome = mkdtempSync(join(tmpdir(), "xh-vscode-home-"));
+    try {
+      mkdirSync(join(vsHome, ".vscode"), { recursive: true });
+      mkdirSync(join(vsHome, ".cursor"), { recursive: true });
+      const installed = installVsCodeWakeExtension({ home: vsHome });
+      assert.equal(installed.length, 2);
+      for (const r of installed) {
+        assert.ok(existsSync(join(r.dest, "package.json")));
+        assert.ok(existsSync(join(r.dest, "extension.js")));
+        assert.ok(existsSync(join(r.dest, ".x-harness-managed")));
+      }
+      const removed = uninstallVsCodeWakeExtension({ home: vsHome });
+      assert.equal(removed.length, 2);
+      for (const r of installed) {
+        assert.equal(existsSync(r.dest), false);
+      }
+    } finally {
+      rmSync(vsHome, { recursive: true, force: true });
+    }
+
+    // 9. terminal_target persists in SQLite and survives registerSelf renames
+    const termDb = await openDatabase(DB_PATH);
+    try {
+      const s = createInboxSession(termDb, {
+        harness: "claude",
+        name: "claude-iterm-persist",
+        tmuxTarget: null,
+        terminalTarget: "iterm2:PERSIST-1|/dev/ttys009",
+      });
+      assert.equal(s.whoami().terminal_target, "iterm2:PERSIST-1|/dev/ttys009");
+      s.registerSelf("claude-iterm-renamed", "updated summary");
+      const row = termDb.get("SELECT terminal_target FROM agents WHERE name = ?", "claude-iterm-renamed");
+      assert.equal(row?.terminal_target, "iterm2:PERSIST-1|/dev/ttys009");
+      const listed = s.listAgents(false).find((a) => a.name === "claude-iterm-renamed");
+      assert.equal(listed?.terminal_kind, "iterm2");
+    } finally {
+      termDb.close();
     }
   }
 

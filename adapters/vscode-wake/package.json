@@ -1,0 +1,17 @@
+{
+  "name": "x-harness-wake",
+  "displayName": "x-harness Terminal Wake",
+  "description": "Allows x-harness to wake idle AI coding sessions inside VS Code and Cursor integrated terminals without stealing focus.",
+  "version": "0.1.0",
+  "publisher": "dupe",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js"
+}

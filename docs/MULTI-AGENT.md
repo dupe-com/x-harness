@@ -80,11 +80,20 @@ An agy session started by `x-harness launch` in tmux gets Remote Control turned 
 
 ## Auto-Wake an Idle Session
 
+`inbox_send` automatically wakes idle recipients without stealing window focus across:
+- **tmux** (`tmux send-keys` gated by hook `attention` state + live pane verification + prompt safety checks)
+- **iTerm2** (macOS AppleScript by `$ITERM_SESSION_ID` `unique ID`, gated by TTY foreground verification + visible screen checks)
+- **Ghostty** (macOS 1.3+ AppleScript by terminal `id`, gated by hook-confirmed `idle`/`done` + TTY foreground verification)
+- **macOS Terminal.app** (AppleScript by tab TTY, gated by TTY foreground verification + visible screen checks)
+- **VS Code / Cursor integrated terminal** (via the zero-dep `x-harness-wake` extension installed automatically by `x-harness init` into `~/.vscode/extensions` and `~/.cursor/extensions`; reload the editor window once after `init`)
+
+For any other terminal (or without the VS Code extension), run `watch` as a background shell task in Antigravity or Claude Code and end your turn:
+
 ```bash
 x-harness watch --name agy-review
 ```
 
-Run `watch` as a background shell task in Antigravity or Claude Code and end your turn. When a message arrives, `watch` prints the JSON to stdout and exits `0`, waking the session automatically.
+When a message arrives, `watch` prints the JSON to stdout and exits `0`, waking the session automatically.
 
 ## Lifecycle Hooks
 
