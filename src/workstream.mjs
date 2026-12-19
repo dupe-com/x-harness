@@ -171,7 +171,7 @@ function matchesHarnessScriptPath(harness, scriptToken) {
   return false;
 }
 
-function matchesHarnessProcessCommand(harness, commandLine) {
+export function matchesHarnessProcessCommand(harness, commandLine) {
   const trimmed = String(commandLine || "").trim();
   if (!trimmed) return false;
   const tokens = trimmed.split(/\s+/);
@@ -334,7 +334,7 @@ const NON_EMPTY_PROMPT_RE = /^[│┃|]?\s*[❯>›]\s*\S/;
 // If a hook marked a session "working" recently, trust it without relying on screen
 // scraping; after this grace window, allow recovery if a turn was Escape-cancelled
 // (where Stop may not fire) and the pane visibly shows an idle prompt.
-const WORKING_HOOK_TRUST_MS = 15_000;
+export const WORKING_HOOK_TRUST_MS = 15_000;
 
 function isEmptyPromptLine(plainLine, rawLine = plainLine) {
   if (EMPTY_PROMPT_RE.test(plainLine) || CODEX_PLACEHOLDER_PROMPT_RE.test(plainLine)) return true;

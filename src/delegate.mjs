@@ -17,7 +17,8 @@ import {
   sanitizeSegment,
 } from "./core.mjs";
 import { ensureWorktree, mapHarnessModeArgs, VALID_HARNESSES } from "./launcher.mjs";
-import { findUniqueTmuxPaneForHarness, nudgeIdleTmuxPane } from "./workstream.mjs";
+import { nudgeTerminalTarget } from "./wake.mjs";
+import { findUniqueTmuxPaneForHarness } from "./workstream.mjs";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_WAIT_SECONDS = 110;
@@ -276,13 +277,14 @@ function deliverCompletionToParent(db, row, { resultText, errorText, status, exe
   // Wake parent if idle in tmux and not already actively waiting/watching
   if (process.env.X_HARNESS_NO_AUTO_WAKE === "1") return;
   const parent = db.get(
-    "SELECT name, harness, cwd, pid, tmux_target, watcher_pid, last_nudged_at, attention, attention_at FROM agents WHERE name = ?",
+    "SELECT name, harness, cwd, pid, tmux_target, terminal_target, watcher_pid, last_nudged_at, attention, attention_at FROM agents WHERE name = ?",
     row.parent_name
   );
   if (!parent || !isPidAlive(parent.pid)) return;
   if (parent.watcher_pid && isPidAlive(parent.watcher_pid)) return;
   let parentTmuxTarget = parent.tmux_target || null;
-  if (!parentTmuxTarget && String(parent.harness || "").toLowerCase() === "codex" && parent.cwd) {
+  const parentTerminalTarget = parent.terminal_target || null;
+  if (!parentTmuxTarget && !parentTerminalTarget && String(parent.harness || "").toLowerCase() === "codex" && parent.cwd) {
     const peers = db
       .all("SELECT name, pid FROM agents WHERE harness = 'codex' AND cwd = ?", parent.cwd)
       .filter((r) => isPidAlive(r.pid) && r.name !== parent.name);
@@ -303,10 +305,13 @@ function deliverCompletionToParent(db, row, { resultText, errorText, status, exe
       }
     }
   }
-  if (!parentTmuxTarget) return;
+  if (!parentTmuxTarget && !parentTerminalTarget) return;
   if (parent.last_nudged_at && now - parent.last_nudged_at < 5000) return;
 
-  const nudge = nudgeIdleTmuxPane(parentTmuxTarget, "Check x-harness inbox", {
+  const nudge = nudgeTerminalTarget({
+    tmuxTarget: parentTmuxTarget,
+    terminalTarget: parentTerminalTarget,
+    nudgeText: "Check x-harness inbox",
     attention: parent.attention ?? null,
     attentionAt: parent.attention_at ?? null,
     harness: parent.harness ?? null,
