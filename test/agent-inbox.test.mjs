@@ -37,6 +37,15 @@ import {
 } from "../src/cli.mjs";
 import { getWorkstreamStatus, listWorkstreamSessions, submitHumanAnswer, updateWorkstreamStatus } from "../src/coord.mjs";
 import {
+  extractReleaseNotes,
+  findUnknownUpdateArgs,
+  formatReleaseNotesText,
+  formatVersionBanner,
+  parseChangelog,
+  readInstallState,
+  runUpdateFlow,
+} from "../src/update.mjs";
+import {
   assertPermissionCeiling,
   computeSendNextHint,
   createInboxSession,
@@ -5957,6 +5966,346 @@ try {
       );
     } finally {
       rmSync(detDir, { recursive: true, force: true });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 26. Release notes (CHANGELOG.md), version banner, and x-harness update/upgrade
+  // ---------------------------------------------------------------------------
+  {
+    const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    // Verify the repo's seeded CHANGELOG.md parses cleanly with all major releases
+    const repoChangelog = readFileSync(resolve(REPO_ROOT, "CHANGELOG.md"), "utf8");
+    const parsedRepo = parseChangelog(repoChangelog);
+    const headings = parsedRepo.map((s) => s.heading);
+    assert.ok(headings.includes("Unreleased"), "CHANGELOG.md should include [Unreleased]");
+    assert.ok(headings.includes("0.5.0"), "CHANGELOG.md should include [0.5.0]");
+    assert.ok(headings.includes("0.1.0"), "CHANGELOG.md should include [0.1.0]");
+    const unreleased = parsedRepo.find((s) => s.heading === "Unreleased");
+    assert.ok(unreleased.categories.some((c) => c.name === "Added" && c.items.length >= 10));
+    assert.ok(unreleased.categories.some((c) => c.name === "Fixed" && c.items.length >= 5));
+
+    // Path 1: CHANGELOG diff extracts only newly added bullets
+    const clBefore = [
+      "# Release Notes",
+      "## [Unreleased]",
+      "### Added",
+      "- Existing feature (#24).",
+      "## [0.5.0] - 2026-12-01",
+      "### Added",
+      "- Old launch command.",
+    ].join("\n");
+    const clAfter = [
+      "# Release Notes",
+      "## [Unreleased]",
+      "### Added",
+      "- Brand new update command (#26).",
+      "- Existing feature (#24).",
+      "### Fixed",
+      "- Fixed edge case (#27).",
+      "## [0.5.0] - 2026-12-01",
+      "### Added",
+      "- Old launch command.",
+    ].join("\n");
+    const diffNotes = extractReleaseNotes({
+      beforeChangelog: clBefore,
+      afterChangelog: clAfter,
+      beforeVersion: "0.5.0",
+      commits: [{ sha: "aaaa111", date: "2026-12-21", subject: "Add update command (#26)" }],
+    });
+    assert.equal(diffNotes.source, "changelog-diff");
+    assert.equal(diffNotes.entries.length, 1);
+    assert.equal(diffNotes.entries[0].categories.length, 2);
+    assert.deepEqual(diffNotes.entries[0].categories[0].items, ["Brand new update command (#26)."]);
+    assert.deepEqual(diffNotes.entries[0].categories[1].items, ["Fixed edge case (#27)."]);
+    const renderedDiff = formatReleaseNotesText(diffNotes);
+    assert.ok(renderedDiff.includes("Brand new update command (#26)"));
+    assert.ok(!renderedDiff.includes("Existing feature (#24)"));
+
+    // Path 2: First update from pre-CHANGELOG commit only matches PRs in range (+ unreferenced Unreleased)
+    const matchedNotes = extractReleaseNotes({
+      beforeChangelog: null,
+      afterChangelog: repoChangelog,
+      beforeVersion: "0.5.0",
+      commits: [
+        { sha: "80dbd9e", date: "2026-12-18", subject: "Fix iTerm2 auto-wake (#25)" },
+        { sha: "28e0ed2", date: "2026-12-18", subject: "Add native auto-wake (#24)" },
+      ],
+    });
+    assert.equal(matchedNotes.source, "changelog-matched");
+    const matchedText = formatReleaseNotesText(matchedNotes);
+    assert.ok(matchedText.includes("#24"), "should include PR #24");
+    assert.ok(matchedText.includes("#25"), "should include PR #25");
+    assert.ok(matchedText.includes("x-harness update"), "should include unreferenced Unreleased update entry");
+    assert.ok(!matchedText.includes("#20"), "should not include older PR #20 outside commit range");
+    assert.ok(!matchedText.includes("0.5.0"), "should not include already-installed 0.5.0 section");
+
+    // Path 3: Fallback to git-log when CHANGELOG.md wasn't changed
+    const fallbackNotes = extractReleaseNotes({
+      beforeChangelog: clAfter,
+      afterChangelog: clAfter,
+      beforeVersion: "0.5.0",
+      commits: [{ sha: "bbbb222", date: "2026-12-21", subject: "chore: tidy helper" }],
+    });
+    assert.equal(fallbackNotes.source, "git-log");
+    assert.ok(formatReleaseNotesText(fallbackNotes).includes("bbbb222 chore: tidy helper"));
+
+    // Unknown arg detection rejects typos and accepts valid flags
+    assert.deepEqual(findUnknownUpdateArgs(["--check", "--json", "--only", "claude", "--no-hooks"]), []);
+    assert.deepEqual(findUnknownUpdateArgs(["--chcek"]), ["--chcek"]);
+    assert.deepEqual(findUnknownUpdateArgs(["--only"]), ["--only (missing value)"]);
+
+    // CLI --version, update --help, upgrade --help, and invalid flag exit code
+    const verOut = spawnSync(process.execPath, [resolve(REPO_ROOT, "bin", "x-harness.mjs"), "--version"], {
+      encoding: "utf8",
+    });
+    assert.equal(verOut.status, 0);
+    assert.match(verOut.stdout.trim(), /^x-harness v\d+\.\d+\.\d+/);
+    assert.equal(verOut.stdout.trim(), formatVersionBanner({ pkgRoot: REPO_ROOT }));
+
+    for (const sub of ["update", "upgrade"]) {
+      const helpOut = spawnSync(process.execPath, [resolve(REPO_ROOT, "bin", "x-harness.mjs"), sub, "--help"], {
+        encoding: "utf8",
+      });
+      assert.equal(helpOut.status, 0);
+      assert.ok(helpOut.stdout.includes("x-harness update [options]"));
+    }
+
+    const badArgOut = spawnSync(process.execPath, [resolve(REPO_ROOT, "bin", "x-harness.mjs"), "update", "--bogus"], {
+      encoding: "utf8",
+    });
+    assert.equal(badArgOut.status, 2);
+    assert.ok(badArgOut.stderr.includes("Unknown argument"));
+
+    // End-to-end git update flow with an isolated bare remote, working clone, fake HOME, and fake X_HARNESS_DIR
+    const updTmp = mkdtempSync(join(tmpdir(), "x-harness-update-test-"));
+    try {
+      const bareRemote = join(updTmp, "remote.git");
+      const seedRepo = join(updTmp, "seed");
+      const userClone = join(updTmp, "clone");
+      const fakeHome = join(updTmp, "home");
+      const fakeData = join(updTmp, "data");
+      mkdirSync(join(fakeHome, ".claude"), { recursive: true });
+      mkdirSync(join(fakeHome, ".local", "bin"), { recursive: true });
+
+      const gitRun = (cwd, args) => {
+        const r = spawnSync("git", args, {
+          cwd,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+        assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+        return r.stdout.trim();
+      };
+
+      gitRun(updTmp, ["init", "--bare", bareRemote]);
+      mkdirSync(seedRepo, { recursive: true });
+      gitRun(seedRepo, ["init", "-b", "main"]);
+      // Minimal working x-harness checkout (real bin/src + 1 skill + package.json + CHANGELOG.md)
+      cpSync(resolve(REPO_ROOT, "bin"), join(seedRepo, "bin"), { recursive: true });
+      cpSync(resolve(REPO_ROOT, "src"), join(seedRepo, "src"), { recursive: true });
+      writeFileSync(
+        join(seedRepo, "package.json"),
+        JSON.stringify({ name: "@dupe/x-harness", version: "0.5.0", type: "module" }, null, 2) + "\n",
+      );
+      mkdirSync(join(seedRepo, "skills", "alpha"), { recursive: true });
+      writeFileSync(
+        join(seedRepo, "skills", "alpha", "SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha v1\n---\n# Alpha v1\n",
+      );
+      writeFileSync(
+        join(seedRepo, "CHANGELOG.md"),
+        "# Release Notes\n\n## [Unreleased]\n\n### Added\n- Initial alpha skill (#1).\n",
+      );
+      gitRun(seedRepo, ["add", "."]);
+      gitRun(seedRepo, ["commit", "-m", "Initial v0.5.0"]);
+      gitRun(seedRepo, ["remote", "add", "origin", bareRemote]);
+      gitRun(seedRepo, ["push", "-u", "origin", "main"]);
+
+      // Clone for the user and run initial `init`
+      gitRun(updTmp, ["clone", bareRemote, userClone]);
+      const v1Sha = gitRun(userClone, ["rev-parse", "HEAD"]);
+      const initRes = spawnSync(process.execPath, [join(userClone, "bin", "x-harness.mjs"), "init", "--only", "claude"], {
+        cwd: userClone,
+        encoding: "utf8",
+        env: { ...process.env, HOME: fakeHome, X_HARNESS_DIR: fakeData },
+      });
+      assert.equal(initRes.status, 0, `initial init failed: ${initRes.stderr}`);
+      const stateAfterInit = readInstallState({ dataDir: fakeData });
+      assert.equal(stateAfterInit.commit, v1Sha);
+      assert.equal(stateAfterInit.version, "0.5.0");
+
+      // Running update when already at latest reports up_to_date
+      const upToDateLines = [];
+      const upToDateRes = await runUpdateFlow(
+        {},
+        {
+          pkgRoot: userClone,
+          home: fakeHome,
+          dataDir: fakeData,
+          log: (m) => upToDateLines.push(m),
+          err: (m) => upToDateLines.push(m),
+        },
+      );
+      assert.equal(upToDateRes.exitCode, 0);
+      assert.equal(upToDateRes.summary.up_to_date, true);
+      assert.ok(upToDateLines.join("\n").includes("already up to date"));
+
+      // Push a new release to remote: bump to 0.6.0, update alpha skill, add beta skill, add CHANGELOG bullet
+      writeFileSync(
+        join(seedRepo, "package.json"),
+        JSON.stringify({ name: "@dupe/x-harness", version: "0.6.0", type: "module" }, null, 2) + "\n",
+      );
+      writeFileSync(
+        join(seedRepo, "skills", "alpha", "SKILL.md"),
+        "---\nname: alpha\ndescription: Alpha v2\n---\n# Alpha v2\n",
+      );
+      mkdirSync(join(seedRepo, "skills", "beta"), { recursive: true });
+      writeFileSync(
+        join(seedRepo, "skills", "beta", "SKILL.md"),
+        "---\nname: beta\ndescription: Beta v1\n---\n# Beta v1\n",
+      );
+      writeFileSync(
+        join(seedRepo, "CHANGELOG.md"),
+        [
+          "# Release Notes",
+          "",
+          "## [0.6.0] - 2026-12-21",
+          "",
+          "### Added",
+          "- Added beta skill and improved alpha skill (#26).",
+          "- Initial alpha skill (#1).",
+        ].join("\n") + "\n",
+      );
+      gitRun(seedRepo, ["add", "."]);
+      gitRun(seedRepo, ["commit", "-m", "Add beta skill and bump to 0.6.0 (#26)"]);
+      gitRun(seedRepo, ["push", "origin", "main"]);
+      const v2Sha = gitRun(seedRepo, ["rev-parse", "HEAD"]);
+
+      // 1) --check previews release notes & local skill changes without mutating repo or HOME
+      const checkOut = [];
+      const checkRes = await runUpdateFlow(
+        { check: true, only: "claude" },
+        {
+          pkgRoot: userClone,
+          home: fakeHome,
+          dataDir: fakeData,
+          log: (m) => checkOut.push(m),
+          err: (m) => checkOut.push(m),
+        },
+      );
+      assert.equal(checkRes.exitCode, 0);
+      assert.equal(checkRes.summary.up_to_date, false);
+      assert.equal(checkRes.summary.current.version, "0.5.0");
+      assert.equal(checkRes.summary.latest.version, "0.6.0");
+      assert.deepEqual(checkRes.summary.local_changes.skillsAdded, ["beta"]);
+      assert.deepEqual(checkRes.summary.local_changes.skillsUpdated, ["alpha"]);
+      const checkText = checkOut.join("\n");
+      assert.ok(checkText.includes("Added beta skill and improved alpha skill (#26)"));
+      assert.ok(checkText.includes("Skills to add (1): beta"));
+      assert.ok(checkText.includes("Skills to update (1): alpha"));
+      assert.equal(gitRun(userClone, ["rev-parse", "HEAD"]), v1Sha, "--check must not pull");
+      assert.equal(existsSync(join(fakeHome, ".agents", "skills", "beta")), false, "--check must not install skills");
+
+      // 2) Dirty tracked file blocks real update (exit 1) while --check still succeeds
+      writeFileSync(join(userClone, "CHANGELOG.md"), "# dirty local edit\n");
+      const dirtyErr = [];
+      const dirtyRes = await runUpdateFlow(
+        { only: "claude" },
+        {
+          pkgRoot: userClone,
+          home: fakeHome,
+          dataDir: fakeData,
+          log: () => {},
+          err: (m) => dirtyErr.push(m),
+        },
+      );
+      assert.equal(dirtyRes.exitCode, 1);
+      assert.ok(dirtyErr.join("\n").includes("uncommitted changes"));
+      gitRun(userClone, ["checkout", "--", "CHANGELOG.md"]);
+
+      // 3) Real update via CLI `upgrade` alias fast-forwards repo and re-runs fresh `init`
+      const upgradeCli = spawnSync(
+        process.execPath,
+        [join(userClone, "bin", "x-harness.mjs"), "upgrade", "--only", "claude"],
+        {
+          cwd: userClone,
+          encoding: "utf8",
+          env: { ...process.env, HOME: fakeHome, X_HARNESS_DIR: fakeData },
+        },
+      );
+      assert.equal(upgradeCli.status, 0, `upgrade CLI failed: ${upgradeCli.stderr}`);
+      assert.ok(upgradeCli.stdout.includes("Added beta skill and improved alpha skill (#26)"));
+      assert.ok(upgradeCli.stdout.includes("Updated x-harness to v0.6.0"));
+      assert.equal(gitRun(userClone, ["rev-parse", "HEAD"]), v2Sha);
+      assert.equal(existsSync(join(fakeHome, ".agents", "skills", "beta", "SKILL.md")), true);
+      assert.ok(readFileSync(join(fakeHome, ".agents", "skills", "alpha", "SKILL.md"), "utf8").includes("Alpha v2"));
+      assert.equal(readInstallState({ dataDir: fakeData }).commit, v2Sha);
+
+      // 4) Manual `git pull` before `x-harness update` still detects changes since prior init
+      mkdirSync(join(seedRepo, "skills", "gamma"), { recursive: true });
+      writeFileSync(
+        join(seedRepo, "skills", "gamma", "SKILL.md"),
+        "---\nname: gamma\ndescription: Gamma v1\n---\n# Gamma v1\n",
+      );
+      writeFileSync(
+        join(seedRepo, "CHANGELOG.md"),
+        readFileSync(join(seedRepo, "CHANGELOG.md"), "utf8") + "- Added gamma skill (#27).\n",
+      );
+      gitRun(seedRepo, ["add", "."]);
+      gitRun(seedRepo, ["commit", "-m", "Add gamma skill (#27)"]);
+      gitRun(seedRepo, ["push", "origin", "main"]);
+      const v3Sha = gitRun(seedRepo, ["rev-parse", "HEAD"]);
+      gitRun(userClone, ["pull", "--ff-only"]);
+
+      const postManualPullOut = [];
+      const postManualPullRes = await runUpdateFlow(
+        { only: "claude" },
+        {
+          pkgRoot: userClone,
+          home: fakeHome,
+          dataDir: fakeData,
+          log: (m) => postManualPullOut.push(m),
+          err: (m) => postManualPullOut.push(m),
+        },
+      );
+      assert.equal(postManualPullRes.exitCode, 0);
+      assert.equal(postManualPullRes.summary.pulled, false);
+      assert.equal(postManualPullRes.summary.initialized, true);
+      assert.deepEqual(postManualPullRes.summary.local_changes.skillsAdded, ["gamma"]);
+      assert.ok(postManualPullOut.join("\n").includes("Added gamma skill (#27)"));
+      assert.equal(existsSync(join(fakeHome, ".agents", "skills", "gamma", "SKILL.md")), true);
+      assert.equal(readInstallState({ dataDir: fakeData }).commit, v3Sha);
+
+      // 5) Diverged branch refuses safely (exit 1)
+      writeFileSync(join(seedRepo, "skills", "gamma", "SKILL.md"), "---\nname: gamma\ndescription: Remote\n---\n");
+      gitRun(seedRepo, ["add", "."]);
+      gitRun(seedRepo, ["commit", "-m", "Remote diverge"]);
+      gitRun(seedRepo, ["push", "origin", "main"]);
+      writeFileSync(join(userClone, "skills", "gamma", "SKILL.md"), "---\nname: gamma\ndescription: Local\n---\n");
+      gitRun(userClone, ["add", "."]);
+      gitRun(userClone, ["commit", "-m", "Local diverge"]);
+      const divergeErr = [];
+      const divergeRes = await runUpdateFlow(
+        { only: "claude" },
+        {
+          pkgRoot: userClone,
+          home: fakeHome,
+          dataDir: fakeData,
+          log: () => {},
+          err: (m) => divergeErr.push(m),
+        },
+      );
+      assert.equal(divergeRes.exitCode, 1);
+      assert.ok(divergeErr.join("\n").includes("diverged"));
+    } finally {
+      rmSync(updTmp, { recursive: true, force: true });
     }
   }
 

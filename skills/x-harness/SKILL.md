@@ -117,3 +117,9 @@ and canonical `~/.agents/` skills, memory, and handoffs.
   `PreInvocation`/`UserPromptSubmit`, `PreToolUse` memory budget guard, and
   `Stop` with loop guards). When a hook injects `[x-harness]` unread notices,
   call `inbox_check` to read full messages and mark them read.
+
+### 7. Updating x-harness
+- Run `x-harness update --check` to preview release notes and local skill/hook
+  changes without modifying anything, or `x-harness update` (alias: `x-harness upgrade`)
+  to fast-forward the checkout and re-run `x-harness init`.
+- Check the installed version and commit with `x-harness --version` or `x-harness status`.

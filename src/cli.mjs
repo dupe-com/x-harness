@@ -74,6 +74,13 @@ import { emitOsc7501 } from "./osc7501.mjs";
 import { pollTrackedPrs } from "./pr-watch.mjs";
 import { formatStatusLine } from "./statusline.mjs";
 import { runSitrepCli } from "./sitrep.mjs";
+import {
+  findUnknownUpdateArgs,
+  formatVersionBanner,
+  runUpdateFlow,
+  UPDATE_USAGE,
+  writeInstallState,
+} from "./update.mjs";
 import { detectTerminalTarget } from "./wake.mjs";
 import {
   bareNameShared,
@@ -2212,13 +2219,41 @@ export async function runInit(argv) {
     }
   }
 
+  writeInstallState({ pkgRoot: PKG_ROOT });
   console.log("\nDone! Restart or open fresh agent sessions to connect to x-harness.");
+}
+
+export function runVersion() {
+  console.log(formatVersionBanner({ pkgRoot: PKG_ROOT }));
+}
+
+export async function runUpdate(argv = []) {
+  if (argv.includes("--help") || argv.includes("-h") || argv[0] === "help") {
+    console.log(UPDATE_USAGE);
+    return;
+  }
+  const unknown = findUnknownUpdateArgs(argv);
+  if (unknown.length > 0) {
+    console.error(`Unknown argument(s) for update: ${unknown.join(", ")}\n\n${UPDATE_USAGE}`);
+    process.exit(2);
+  }
+  const flags = parseFlags(argv);
+  const home = homedir();
+  const res = await runUpdateFlow(flags, {
+    pkgRoot: PKG_ROOT,
+    home,
+    harnessSpecs: getHarnessSpecs(home),
+  });
+  if (res.exitCode !== 0) {
+    process.exit(res.exitCode);
+  }
 }
 
 export async function runStatus() {
   const home = homedir();
   const specs = getHarnessSpecs(home);
   const dbPath = resolveDbPath();
+  console.log(`Version:  ${formatVersionBanner({ pkgRoot: PKG_ROOT })}`);
   console.log(`Database: ${dbPath}`);
   console.log("\nHarnesses:");
   for (const [key, spec] of Object.entries(specs)) {

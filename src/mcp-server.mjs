@@ -13,6 +13,7 @@ import { cancelDelegation, cleanupActiveDelegations, getDelegationStatus, startD
 import { VALID_HARNESSES } from "./launcher.mjs";
 import { getMemoryInfo } from "./memory.mjs";
 import { recordOrchAction, renderOrchDigest, runOrchCheck } from "./orch-gate.mjs";
+import { readPackageVersion } from "./update.mjs";
 import { requireWorkstreamKey } from "./workstream.mjs";
 
 export const CORE_TOOL_NAMES = new Set([
@@ -876,7 +877,7 @@ export async function startMcpServer() {
           result: {
             protocolVersion,
             capabilities: { tools: { listChanged: true } },
-            serverInfo: { name: "x-harness", version: "0.5.0" },
+            serverInfo: { name: "x-harness", version: readPackageVersion() },
           },
         });
         return;
