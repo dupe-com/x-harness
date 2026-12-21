@@ -6104,7 +6104,7 @@ try {
         return r.stdout.trim();
       };
 
-      gitRun(updTmp, ["init", "--bare", bareRemote]);
+      gitRun(updTmp, ["init", "--bare", "-b", "main", bareRemote]);
       mkdirSync(seedRepo, { recursive: true });
       gitRun(seedRepo, ["init", "-b", "main"]);
       // Minimal working x-harness checkout (real bin/src + 1 skill + package.json + CHANGELOG.md)
@@ -6188,7 +6188,11 @@ try {
       gitRun(seedRepo, ["push", "origin", "main"]);
       const v2Sha = gitRun(seedRepo, ["rev-parse", "HEAD"]);
 
-      // 1) --check previews release notes & local skill changes without mutating repo or HOME
+      // 1) --check previews release notes & local skill changes without mutating repo, .git metadata, or HOME
+      const fetchHeadPath = join(userClone, ".git", "FETCH_HEAD");
+      const fetchHeadBefore = existsSync(fetchHeadPath) ? readFileSync(fetchHeadPath, "utf8") : null;
+      const trackingRefBefore = gitRun(userClone, ["rev-parse", "refs/remotes/origin/main"]);
+      assert.equal(trackingRefBefore, v1Sha);
       const checkOut = [];
       const checkRes = await runUpdateFlow(
         { check: true, only: "claude" },
@@ -6211,6 +6215,16 @@ try {
       assert.ok(checkText.includes("Skills to add (1): beta"));
       assert.ok(checkText.includes("Skills to update (1): alpha"));
       assert.equal(gitRun(userClone, ["rev-parse", "HEAD"]), v1Sha, "--check must not pull");
+      assert.equal(
+        gitRun(userClone, ["rev-parse", "refs/remotes/origin/main"]),
+        v1Sha,
+        "--check must not update remote-tracking refs",
+      );
+      assert.equal(
+        existsSync(fetchHeadPath) ? readFileSync(fetchHeadPath, "utf8") : null,
+        fetchHeadBefore,
+        "--check must not mutate .git/FETCH_HEAD",
+      );
       assert.equal(existsSync(join(fakeHome, ".agents", "skills", "beta")), false, "--check must not install skills");
 
       // 2) Dirty tracked file blocks real update (exit 1) while --check still succeeds
@@ -6283,7 +6297,7 @@ try {
       assert.equal(existsSync(join(fakeHome, ".agents", "skills", "gamma", "SKILL.md")), true);
       assert.equal(readInstallState({ dataDir: fakeData }).commit, v3Sha);
 
-      // 5) Diverged branch refuses safely (exit 1)
+      // 5) Diverged branch refuses safely (exit 1) in both --check (read-only) and real update
       writeFileSync(join(seedRepo, "skills", "gamma", "SKILL.md"), "---\nname: gamma\ndescription: Remote\n---\n");
       gitRun(seedRepo, ["add", "."]);
       gitRun(seedRepo, ["commit", "-m", "Remote diverge"]);
@@ -6291,6 +6305,25 @@ try {
       writeFileSync(join(userClone, "skills", "gamma", "SKILL.md"), "---\nname: gamma\ndescription: Local\n---\n");
       gitRun(userClone, ["add", "."]);
       gitRun(userClone, ["commit", "-m", "Local diverge"]);
+      const divergeTrackBefore = gitRun(userClone, ["rev-parse", "refs/remotes/origin/main"]);
+      const divergeCheckErr = [];
+      const divergeCheckRes = await runUpdateFlow(
+        { check: true, only: "claude" },
+        {
+          pkgRoot: userClone,
+          home: fakeHome,
+          dataDir: fakeData,
+          log: () => {},
+          err: (m) => divergeCheckErr.push(m),
+        },
+      );
+      assert.equal(divergeCheckRes.exitCode, 1);
+      assert.ok(divergeCheckErr.join("\n").includes("diverged"));
+      assert.equal(
+        gitRun(userClone, ["rev-parse", "refs/remotes/origin/main"]),
+        divergeTrackBefore,
+        "--check on diverged branch must not update remote-tracking refs",
+      );
       const divergeErr = [];
       const divergeRes = await runUpdateFlow(
         { only: "claude" },

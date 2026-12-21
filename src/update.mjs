@@ -8,8 +8,8 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveDataDir } from "./db.mjs";
@@ -70,17 +70,19 @@ Options:
   --no-statusline      Pass through to init
   -h, --help           Show this help`;
 
-function runGit(pkgRoot, args, { timeout = 15000 } = {}) {
-  const res = spawnSync("git", args, {
+function runGit(pkgRoot, args, { timeout = 15000, gitDir = null, trimStdout = true } = {}) {
+  const gitArgs = gitDir ? [`--git-dir=${gitDir}`, ...args] : args;
+  const res = spawnSync("git", gitArgs, {
     cwd: pkgRoot,
     encoding: "utf8",
     timeout,
     maxBuffer: 8 * 1024 * 1024,
   });
+  const rawStdout = res.stdout || "";
   return {
     ok: res.status === 0 && !res.error,
     status: res.status ?? 1,
-    stdout: (res.stdout || "").trim(),
+    stdout: trimStdout ? rawStdout.trim() : rawStdout,
     stderr: (res.stderr || "").trim(),
     error: res.error || null,
   };
@@ -96,8 +98,8 @@ export function readPackageVersion(pkgRoot = DEFAULT_PKG_ROOT) {
   }
 }
 
-export function readVersionAtRef(pkgRoot, ref) {
-  const res = runGit(pkgRoot, ["show", `${ref}:package.json`]);
+export function readVersionAtRef(pkgRoot, ref, { gitDir = null } = {}) {
+  const res = runGit(pkgRoot, ["show", `${ref}:package.json`], { gitDir });
   if (!res.ok || !res.stdout) return null;
   try {
     const parsed = JSON.parse(res.stdout);
@@ -107,8 +109,8 @@ export function readVersionAtRef(pkgRoot, ref) {
   }
 }
 
-export function readFileAtRef(pkgRoot, ref, relPath) {
-  const res = runGit(pkgRoot, ["show", `${ref}:${relPath}`]);
+export function readFileAtRef(pkgRoot, ref, relPath, { gitDir = null } = {}) {
+  const res = runGit(pkgRoot, ["show", `${ref}:${relPath}`], { gitDir });
   if (!res.ok) return null;
   return res.stdout;
 }
@@ -128,17 +130,24 @@ export function getGitInfo(pkgRoot = DEFAULT_PKG_ROOT) {
   let upstream = upstreamRes.ok && upstreamRes.stdout ? upstreamRes.stdout : null;
   let remote = null;
   let upstreamBranch = null;
+  let upstreamRef = null;
 
   if (upstream && upstream.includes("/")) {
     const idx = upstream.indexOf("/");
     remote = upstream.slice(0, idx);
     upstreamBranch = upstream.slice(idx + 1);
+    if (branch) {
+      const mergeCfg = runGit(pkgRoot, ["config", "--get", `branch.${branch}.merge`]);
+      if (mergeCfg.ok && mergeCfg.stdout) upstreamRef = mergeCfg.stdout;
+    }
+    if (!upstreamRef) upstreamRef = `refs/heads/${upstreamBranch}`;
   } else if (branch) {
     const originCheck = runGit(pkgRoot, ["remote", "get-url", "origin"]);
     if (originCheck.ok) {
       remote = "origin";
       upstreamBranch = branch;
       upstream = `origin/${branch}`;
+      upstreamRef = `refs/heads/${branch}`;
     }
   }
 
@@ -151,6 +160,7 @@ export function getGitInfo(pkgRoot = DEFAULT_PKG_ROOT) {
     upstream,
     remote,
     upstreamBranch,
+    upstreamRef,
     dirty: Boolean(dirtyRes.ok && dirtyRes.stdout.length > 0),
     dirtyFiles: dirtyRes.ok && dirtyRes.stdout ? dirtyRes.stdout.split("\n").filter(Boolean) : [],
   };
@@ -367,9 +377,11 @@ export function extractReleaseNotes({
   return { source: "git-log", entries: [], commits };
 }
 
-export function getCommitsBetween(pkgRoot, fromSha, toRef) {
+export function getCommitsBetween(pkgRoot, fromSha, toRef, { gitDir = null } = {}) {
   if (!fromSha || !toRef || fromSha === toRef) return [];
-  const res = runGit(pkgRoot, ["log", "--no-merges", "--format=%h\t%ad\t%s", "--date=short", `${fromSha}..${toRef}`]);
+  const res = runGit(pkgRoot, ["log", "--no-merges", "--format=%h\t%ad\t%s", "--date=short", `${fromSha}..${toRef}`], {
+    gitDir,
+  });
   if (!res.ok || !res.stdout) return [];
   return res.stdout
     .split("\n")
@@ -380,9 +392,9 @@ export function getCommitsBetween(pkgRoot, fromSha, toRef) {
     });
 }
 
-export function getChangedFilesBetween(pkgRoot, fromSha, toRef) {
+export function getChangedFilesBetween(pkgRoot, fromSha, toRef, { gitDir = null } = {}) {
   if (!fromSha || !toRef || fromSha === toRef) return [];
-  const res = runGit(pkgRoot, ["diff", "--name-only", `${fromSha}..${toRef}`]);
+  const res = runGit(pkgRoot, ["diff", "--name-only", `${fromSha}..${toRef}`], { gitDir });
   if (!res.ok || !res.stdout) return [];
   return res.stdout.split("\n").filter(Boolean);
 }
@@ -417,8 +429,8 @@ function listFilesUnderDir(rootDir, baseRel = "") {
   return out;
 }
 
-function listGitTreeFiles(pkgRoot, ref, subdir) {
-  const res = runGit(pkgRoot, ["ls-tree", "-r", ref, "--", subdir]);
+function listGitTreeFiles(pkgRoot, ref, subdir, { gitDir = null } = {}) {
+  const res = runGit(pkgRoot, ["ls-tree", "-r", ref, "--", subdir], { gitDir });
   if (!res.ok) return null;
   const out = new Map();
   for (const line of res.stdout.split("\n")) {
@@ -440,13 +452,16 @@ function listGitTreeFiles(pkgRoot, ref, subdir) {
 export function inspectLocalDiff({
   pkgRoot = DEFAULT_PKG_ROOT,
   toRef = null,
+  gitDir = null,
   home = homedir(),
   harnessSpecs = null,
   selectedHarnesses = null,
   changedFiles = [],
   flags = {},
 } = {}) {
-  const skillFiles = toRef ? listGitTreeFiles(pkgRoot, toRef, "skills") : listFilesUnderDir(join(pkgRoot, "skills"));
+  const skillFiles = toRef
+    ? listGitTreeFiles(pkgRoot, toRef, "skills", { gitDir })
+    : listFilesUnderDir(join(pkgRoot, "skills"));
   const skillsByName = new Map();
   if (skillFiles) {
     for (const [rel, hash] of skillFiles.entries()) {
@@ -507,7 +522,7 @@ export function inspectLocalDiff({
   const vscodeExtChanges = [];
   if (!flags["no-vscode-ext"]) {
     const extFiles = toRef
-      ? listGitTreeFiles(pkgRoot, toRef, "adapters/vscode-wake")
+      ? listGitTreeFiles(pkgRoot, toRef, "adapters/vscode-wake", { gitDir })
       : listFilesUnderDir(join(pkgRoot, "adapters", "vscode-wake"));
     if (extFiles && extFiles.size > 0) {
       const editors = [
@@ -630,6 +645,200 @@ export function formatVersionBanner({ pkgRoot = DEFAULT_PKG_ROOT } = {}) {
   return `x-harness v${version}`;
 }
 
+/**
+ * Inspect the configured upstream ref without mutating `pkgRoot`'s `.git` metadata
+ * (no FETCH_HEAD writes, no remote-tracking ref updates, no writes to `.git/objects`).
+ * Uses `git ls-remote` first; only if remote commits are absent locally does it fetch
+ * into an isolated temporary bare git directory backed read-only by `pkgRoot`'s objects.
+ */
+function inspectRemoteReadOnly(pkgRoot, git) {
+  const remoteRef = git.upstreamRef || `refs/heads/${git.upstreamBranch}`;
+  const lsRes = runGit(pkgRoot, ["ls-remote", git.remote, remoteRef], { timeout: 30000 });
+  if (!lsRes.ok) {
+    const detail = lsRes.stderr || lsRes.error?.message || "git ls-remote failed";
+    return { ok: false, error: "fetch_failed", message: `Failed to fetch updates from '${git.remote}': ${detail}` };
+  }
+
+  let remoteSha = null;
+  for (const line of lsRes.stdout.split("\n")) {
+    const [sha, refName] = line.trim().split(/\s+/);
+    if (sha && refName === remoteRef) {
+      remoteSha = sha;
+      break;
+    }
+  }
+  if (!remoteSha) {
+    return {
+      ok: false,
+      error: "upstream_missing",
+      message: `Upstream ref '${git.upstream}' was not found on remote '${git.remote}'. Run 'git -C ${pkgRoot} branch --set-upstream-to=origin/main' or check your branch.`,
+    };
+  }
+
+  // Fast path 1: already at the remote commit
+  if (remoteSha === git.headSha) {
+    return {
+      ok: true,
+      upstreamSha: remoteSha,
+      upstreamShortSha: git.shortSha || remoteSha.slice(0, 7),
+      ahead: 0,
+      behind: 0,
+      targetRef: remoteSha,
+      gitDir: null,
+      cleanup: () => {},
+    };
+  }
+
+  // Fast path 2: remote commit is already present locally (e.g. local is ahead or already fetched)
+  if (runGit(pkgRoot, ["cat-file", "-e", `${remoteSha}^{commit}`]).ok) {
+    const countsRes = runGit(pkgRoot, ["rev-list", "--left-right", "--count", `HEAD...${remoteSha}`]);
+    const shortRes = runGit(pkgRoot, ["rev-parse", "--short", remoteSha]);
+    let ahead = 0;
+    let behind = 0;
+    if (countsRes.ok && countsRes.stdout) {
+      const parts = countsRes.stdout.split(/\s+/);
+      ahead = Number.parseInt(parts[0], 10) || 0;
+      behind = Number.parseInt(parts[1], 10) || 0;
+    }
+    return {
+      ok: true,
+      upstreamSha: remoteSha,
+      upstreamShortSha: (shortRes.ok && shortRes.stdout) || remoteSha.slice(0, 7),
+      ahead,
+      behind,
+      targetRef: remoteSha,
+      gitDir: null,
+      cleanup: () => {},
+    };
+  }
+
+  // Slow path: remote has unseen commits; fetch into a temporary bare git dir backed by alternates
+  const commonDirRes = runGit(pkgRoot, ["rev-parse", "--git-common-dir"]);
+  const remoteUrlRes = runGit(pkgRoot, ["remote", "get-url", git.remote]);
+  if (!commonDirRes.ok || !commonDirRes.stdout || !remoteUrlRes.ok || !remoteUrlRes.stdout) {
+    return {
+      ok: false,
+      error: "fetch_failed",
+      message: `Failed to resolve git metadata for '${git.remote}' in ${pkgRoot}.`,
+    };
+  }
+
+  const gitCommonDir = resolve(pkgRoot, commonDirRes.stdout);
+  let remoteUrl = remoteUrlRes.stdout;
+  if (
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(remoteUrl) &&
+    !/^[^/]+:/.test(remoteUrl) &&
+    existsSync(resolve(pkgRoot, remoteUrl))
+  ) {
+    remoteUrl = resolve(pkgRoot, remoteUrl);
+  }
+
+  // Forward any repo-local transport/auth config to the isolated fetch
+  const localCfgArgs = [];
+  const localCfgRes = runGit(
+    pkgRoot,
+    ["config", "--local", "--null", "--get-regexp", "^(core\\.sshCommand|http\\.|credential\\.|url\\.)"],
+    { trimStdout: false },
+  );
+  if (localCfgRes.ok && localCfgRes.stdout) {
+    for (const entry of localCfgRes.stdout.split("\0")) {
+      if (!entry) continue;
+      const nl = entry.indexOf("\n");
+      if (nl > 0) localCfgArgs.push("-c", `${entry.slice(0, nl)}=${entry.slice(nl + 1)}`);
+    }
+  }
+
+  const objFmtRes = runGit(pkgRoot, ["rev-parse", "--show-object-format"]);
+  const checkGitDir = mkdtempSync(join(tmpdir(), "x-harness-check-"));
+  const cleanup = () => {
+    try {
+      rmSync(checkGitDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  };
+
+  try {
+    const initArgs = ["init", "--bare", "--quiet"];
+    if (objFmtRes.ok && objFmtRes.stdout && objFmtRes.stdout !== "sha1") {
+      initArgs.push(`--object-format=${objFmtRes.stdout}`);
+    }
+    initArgs.push(checkGitDir);
+    const initRes = runGit(pkgRoot, initArgs);
+    if (!initRes.ok) {
+      cleanup();
+      return {
+        ok: false,
+        error: "fetch_failed",
+        message: `Failed to initialize read-only check workspace: ${initRes.stderr || "git init failed"}`,
+      };
+    }
+
+    const pkgObjectsDir = join(gitCommonDir, "objects");
+    const altDir = join(checkGitDir, "objects", "info");
+    mkdirSync(altDir, { recursive: true });
+    const needsQuote = /^[#"]/.test(pkgObjectsDir) || /[\r\n\\]/.test(pkgObjectsDir);
+    const altLine = needsQuote
+      ? `"${pkgObjectsDir.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r/g, "\\r").replace(/\n/g, "\\n")}"`
+      : pkgObjectsDir;
+    writeFileSync(join(altDir, "alternates"), `${altLine}\n`, "utf8");
+
+    const shallowSrc = join(gitCommonDir, "shallow");
+    if (existsSync(shallowSrc)) {
+      copyFileSync(shallowSrc, join(checkGitDir, "shallow"));
+    }
+
+    if (git.headSha) {
+      const localHeadRef = join(checkGitDir, "refs", "heads", "local-head");
+      mkdirSync(dirname(localHeadRef), { recursive: true });
+      writeFileSync(localHeadRef, `${git.headSha}\n`, "utf8");
+    }
+
+    const checkTargetRef = "refs/remotes/check/target";
+    const fetchRes = runGit(
+      pkgRoot,
+      [...localCfgArgs, "fetch", "--no-tags", "--quiet", remoteUrl, `${remoteRef}:${checkTargetRef}`],
+      { timeout: 30000, gitDir: checkGitDir },
+    );
+    if (!fetchRes.ok) {
+      cleanup();
+      const detail = fetchRes.stderr || fetchRes.error?.message || "git fetch failed";
+      return { ok: false, error: "fetch_failed", message: `Failed to fetch updates from '${git.remote}': ${detail}` };
+    }
+
+    const shaRes = runGit(pkgRoot, ["rev-parse", checkTargetRef], { gitDir: checkGitDir });
+    const shortRes = runGit(pkgRoot, ["rev-parse", "--short", checkTargetRef], { gitDir: checkGitDir });
+    const countsRes = runGit(pkgRoot, ["rev-list", "--left-right", "--count", `${git.headSha}...${checkTargetRef}`], {
+      gitDir: checkGitDir,
+    });
+    let ahead = 0;
+    let behind = 0;
+    if (countsRes.ok && countsRes.stdout) {
+      const parts = countsRes.stdout.split(/\s+/);
+      ahead = Number.parseInt(parts[0], 10) || 0;
+      behind = Number.parseInt(parts[1], 10) || 0;
+    }
+
+    return {
+      ok: true,
+      upstreamSha: (shaRes.ok && shaRes.stdout) || remoteSha,
+      upstreamShortSha: (shortRes.ok && shortRes.stdout) || remoteSha.slice(0, 7),
+      ahead,
+      behind,
+      targetRef: checkTargetRef,
+      gitDir: checkGitDir,
+      cleanup,
+    };
+  } catch (e) {
+    cleanup();
+    return {
+      ok: false,
+      error: "fetch_failed",
+      message: `Failed to inspect updates from '${git.remote}': ${e?.message || String(e)}`,
+    };
+  }
+}
+
 export async function runUpdateFlow(
   flags,
   {
@@ -656,254 +865,298 @@ export async function runUpdateFlow(
   let targetShortSha = git.shortSha || null;
   let targetRef = "HEAD";
   let targetVersion = currentVersion;
+  let inspectGitDir = null;
+  let cleanupInspectGitDir = () => {};
 
-  if (!skipPull) {
-    if (!git.isGitRepo) {
-      const message = `Cannot pull updates: ${pkgRoot} is not a git checkout. Re-install from https://github.com/dupe-com/x-harness or run 'x-harness update --no-pull' to refresh local configs.`;
-      if (asJson) log(JSON.stringify({ ok: false, error: "not_a_git_repo", message }, null, 2));
-      else err(message);
-      return { exitCode: 1 };
-    }
-    if (git.detached) {
-      const message = `Cannot update while on a detached HEAD (${git.shortSha}). Run 'git -C ${pkgRoot} checkout main' first, or pass --no-pull.`;
-      if (asJson) log(JSON.stringify({ ok: false, error: "detached_head", message }, null, 2));
-      else err(message);
-      return { exitCode: 1 };
-    }
-    if (!git.remote || !git.upstream) {
-      const message = `No git remote/upstream configured for branch '${git.branch}' in ${pkgRoot}. Configure an upstream or run 'x-harness update --no-pull'.`;
-      if (asJson) log(JSON.stringify({ ok: false, error: "no_upstream", message }, null, 2));
-      else err(message);
-      return { exitCode: 1 };
+  try {
+    if (!skipPull) {
+      if (!git.isGitRepo) {
+        const message = `Cannot pull updates: ${pkgRoot} is not a git checkout. Re-install from https://github.com/dupe-com/x-harness or run 'x-harness update --no-pull' to refresh local configs.`;
+        if (asJson) log(JSON.stringify({ ok: false, error: "not_a_git_repo", message }, null, 2));
+        else err(message);
+        return { exitCode: 1 };
+      }
+      if (git.detached) {
+        const message = `Cannot update while on a detached HEAD (${git.shortSha}). Run 'git -C ${pkgRoot} checkout main' first, or pass --no-pull.`;
+        if (asJson) log(JSON.stringify({ ok: false, error: "detached_head", message }, null, 2));
+        else err(message);
+        return { exitCode: 1 };
+      }
+      if (!git.remote || !git.upstream) {
+        const message = `No git remote/upstream configured for branch '${git.branch}' in ${pkgRoot}. Configure an upstream or run 'x-harness update --no-pull'.`;
+        if (asJson) log(JSON.stringify({ ok: false, error: "no_upstream", message }, null, 2));
+        else err(message);
+        return { exitCode: 1 };
+      }
+
+      if (checkOnly) {
+        const remoteInfo = inspectRemoteReadOnly(pkgRoot, git);
+        if (!remoteInfo.ok) {
+          if (asJson) log(JSON.stringify({ ok: false, error: remoteInfo.error, message: remoteInfo.message }, null, 2));
+          else err(remoteInfo.message);
+          return { exitCode: 1 };
+        }
+        inspectGitDir = remoteInfo.gitDir;
+        cleanupInspectGitDir = remoteInfo.cleanup;
+        ahead = remoteInfo.ahead;
+        behind = remoteInfo.behind;
+
+        if (ahead > 0 && behind > 0) {
+          const message = `Your local branch '${git.branch}' has diverged from '${git.upstream}' (${ahead} ahead, ${behind} behind). Resolve manually:\n  cd ${pkgRoot} && git pull --rebase && x-harness init`;
+          if (asJson) {
+            log(JSON.stringify({ ok: false, error: "diverged", ahead, behind, message }, null, 2));
+          } else {
+            err(message);
+          }
+          return { exitCode: 1 };
+        }
+
+        if (behind > 0) {
+          targetRef = remoteInfo.targetRef;
+          targetSha = remoteInfo.upstreamSha;
+          targetShortSha = remoteInfo.upstreamShortSha;
+          targetVersion = readVersionAtRef(pkgRoot, targetRef, { gitDir: inspectGitDir }) || currentVersion;
+        }
+      } else {
+        const fetchRes = runGit(pkgRoot, ["fetch", git.remote], { timeout: 30000 });
+        if (!fetchRes.ok) {
+          const detail = fetchRes.stderr || fetchRes.error?.message || "git fetch failed";
+          const message = `Failed to fetch updates from '${git.remote}': ${detail}`;
+          if (asJson) log(JSON.stringify({ ok: false, error: "fetch_failed", message }, null, 2));
+          else err(message);
+          return { exitCode: 1 };
+        }
+
+        const upstreamShaRes = runGit(pkgRoot, ["rev-parse", git.upstream]);
+        const upstreamShortRes = runGit(pkgRoot, ["rev-parse", "--short", git.upstream]);
+        if (!upstreamShaRes.ok || !upstreamShaRes.stdout) {
+          const message = `Upstream ref '${git.upstream}' was not found after fetch. Run 'git -C ${pkgRoot} branch --set-upstream-to=origin/main' or check your branch.`;
+          if (asJson) log(JSON.stringify({ ok: false, error: "upstream_missing", message }, null, 2));
+          else err(message);
+          return { exitCode: 1 };
+        }
+
+        const countsRes = runGit(pkgRoot, ["rev-list", "--left-right", "--count", `HEAD...${git.upstream}`]);
+        if (countsRes.ok && countsRes.stdout) {
+          const parts = countsRes.stdout.split(/\s+/);
+          ahead = Number.parseInt(parts[0], 10) || 0;
+          behind = Number.parseInt(parts[1], 10) || 0;
+        }
+
+        if (ahead > 0 && behind > 0) {
+          const message = `Your local branch '${git.branch}' has diverged from '${git.upstream}' (${ahead} ahead, ${behind} behind). Resolve manually:\n  cd ${pkgRoot} && git pull --rebase && x-harness init`;
+          if (asJson) {
+            log(JSON.stringify({ ok: false, error: "diverged", ahead, behind, message }, null, 2));
+          } else {
+            err(message);
+          }
+          return { exitCode: 1 };
+        }
+
+        if (behind > 0) {
+          targetRef = git.upstream;
+          targetSha = upstreamShaRes.stdout;
+          targetShortSha = upstreamShortRes.stdout || targetSha.slice(0, 7);
+          targetVersion = readVersionAtRef(pkgRoot, targetRef) || currentVersion;
+        }
+      }
     }
 
-    const fetchRes = runGit(pkgRoot, ["fetch", git.remote], { timeout: 30000 });
-    if (!fetchRes.ok) {
-      const detail = fetchRes.stderr || fetchRes.error?.message || "git fetch failed";
-      const message = `Failed to fetch updates from '${git.remote}': ${detail}`;
-      if (asJson) log(JSON.stringify({ ok: false, error: "fetch_failed", message }, null, 2));
-      else err(message);
-      return { exitCode: 1 };
+    // Determine the comparison baseline:
+    // - If pulling new commits: compare HEAD -> upstream
+    // - If already pulled (or --no-pull): compare last initialized commit (if ancestor of HEAD) -> HEAD
+    let fromSha = git.headSha || null;
+    let fromShortSha = git.shortSha || null;
+    let fromVersion = currentVersion;
+    let syncedFromPriorInit = false;
+
+    if (behind === 0 && git.isGitRepo && installState?.commit && installState.commit !== git.headSha) {
+      const ancestorCheck = runGit(pkgRoot, ["merge-base", "--is-ancestor", installState.commit, "HEAD"]);
+      if (ancestorCheck.ok) {
+        fromSha = installState.commit;
+        fromShortSha = installState.short_commit || installState.commit.slice(0, 7);
+        fromVersion = installState.version || readVersionAtRef(pkgRoot, installState.commit) || currentVersion;
+        syncedFromPriorInit = true;
+      }
     }
 
-    const upstreamShaRes = runGit(pkgRoot, ["rev-parse", git.upstream]);
-    const upstreamShortRes = runGit(pkgRoot, ["rev-parse", "--short", git.upstream]);
-    if (!upstreamShaRes.ok || !upstreamShaRes.stdout) {
-      const message = `Upstream ref '${git.upstream}' was not found after fetch. Run 'git -C ${pkgRoot} branch --set-upstream-to=origin/main' or check your branch.`;
-      if (asJson) log(JSON.stringify({ ok: false, error: "upstream_missing", message }, null, 2));
-      else err(message);
-      return { exitCode: 1 };
-    }
+    const diffGitDir = behind > 0 ? inspectGitDir : null;
+    const commits =
+      git.isGitRepo && fromSha && targetSha && fromSha !== targetSha
+        ? getCommitsBetween(pkgRoot, fromSha, targetRef, { gitDir: diffGitDir })
+        : [];
+    const changedFiles =
+      git.isGitRepo && fromSha && targetSha && fromSha !== targetSha
+        ? getChangedFilesBetween(pkgRoot, fromSha, targetRef, { gitDir: diffGitDir })
+        : [];
 
-    const countsRes = runGit(pkgRoot, ["rev-list", "--left-right", "--count", `HEAD...${git.upstream}`]);
-    if (countsRes.ok && countsRes.stdout) {
-      const parts = countsRes.stdout.split(/\s+/);
-      ahead = Number.parseInt(parts[0], 10) || 0;
-      behind = Number.parseInt(parts[1], 10) || 0;
-    }
+    const beforeChangelog =
+      git.isGitRepo && fromSha ? readFileAtRef(pkgRoot, fromSha, "CHANGELOG.md", { gitDir: diffGitDir }) : null;
+    const afterChangelog =
+      git.isGitRepo && targetRef !== "HEAD"
+        ? readFileAtRef(pkgRoot, targetRef, "CHANGELOG.md", { gitDir: diffGitDir })
+        : existsSync(join(pkgRoot, "CHANGELOG.md"))
+          ? readFileSync(join(pkgRoot, "CHANGELOG.md"), "utf8")
+          : null;
 
-    if (ahead > 0 && behind > 0) {
-      const message = `Your local branch '${git.branch}' has diverged from '${git.upstream}' (${ahead} ahead, ${behind} behind). Resolve manually:\n  cd ${pkgRoot} && git pull --rebase && x-harness init`;
+    const releaseNotes =
+      fromSha && targetSha && fromSha !== targetSha
+        ? extractReleaseNotes({ beforeChangelog, afterChangelog, beforeVersion: fromVersion, commits })
+        : { source: "none", entries: [], commits: [] };
+
+    const selectedHarnesses =
+      typeof flags.only === "string"
+        ? flags.only
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : null;
+
+    const localDiff = inspectLocalDiff({
+      pkgRoot,
+      toRef: git.isGitRepo && behind > 0 ? targetRef : null,
+      gitDir: diffGitDir,
+      home,
+      harnessSpecs,
+      selectedHarnesses,
+      changedFiles,
+      flags,
+    });
+
+    const needsPull = !skipPull && behind > 0;
+    const needsInit = !skipInit && (needsPull || localDiff.hasChanges || syncedFromPriorInit || skipPull);
+    const upToDate = !needsPull && !localDiff.hasChanges && !syncedFromPriorInit && !skipPull;
+
+    const summaryPayload = {
+      ok: true,
+      check_only: checkOnly,
+      up_to_date: upToDate,
+      repo_path: pkgRoot,
+      current: { version: fromVersion, commit: fromSha, short_commit: fromShortSha },
+      latest: { version: targetVersion, commit: targetSha, short_commit: targetShortSha },
+      git: { branch: git.branch || null, upstream: git.upstream || null, ahead, behind, dirty: Boolean(git.dirty) },
+      commit_count: commits.length,
+      release_notes: releaseNotes,
+      local_changes: localDiff,
+      pulled: false,
+      initialized: false,
+    };
+
+    if (upToDate) {
       if (asJson) {
-        log(JSON.stringify({ ok: false, error: "diverged", ahead, behind, message }, null, 2));
+        log(JSON.stringify(summaryPayload, null, 2));
+      } else {
+        const aheadNote = ahead > 0 ? ` (${ahead} local commit${ahead === 1 ? "" : "s"} ahead of ${git.upstream})` : "";
+        log(`x-harness is already up to date (v${currentVersion}, ${git.shortSha || "local"})${aheadNote}.`);
+        log(`Run 'x-harness update --no-pull' to re-sync hooks and skills anyway.`);
+      }
+      return { exitCode: 0, summary: summaryPayload };
+    }
+
+    // Dirty check before applying a pull (we still allow --check on a dirty tree so users can preview!)
+    if (!checkOnly && needsPull && git.dirty) {
+      const message = [
+        `Cannot pull updates: uncommitted changes in ${pkgRoot}:`,
+        ...git.dirtyFiles.slice(0, 10).map((f) => `  ${f}`),
+        `Commit or stash your changes first, or run 'x-harness update --check' to preview.`,
+      ].join("\n");
+      if (asJson) {
+        log(JSON.stringify({ ok: false, error: "dirty_worktree", dirty_files: git.dirtyFiles, message }, null, 2));
       } else {
         err(message);
       }
       return { exitCode: 1 };
     }
 
-    if (behind > 0) {
-      targetRef = git.upstream;
-      targetSha = upstreamShaRes.stdout;
-      targetShortSha = upstreamShortRes.stdout || targetSha.slice(0, 7);
-      targetVersion = readVersionAtRef(pkgRoot, targetRef) || currentVersion;
+    if (!asJson) {
+      const title = checkOnly ? "x-harness update (check only)" : "x-harness update";
+      log(title);
+      log(`  Repo:    ${pkgRoot}`);
+      const curLabel = `v${fromVersion}${fromShortSha ? ` (${fromShortSha})` : ""}`;
+      const latestLabel = `v${targetVersion}${targetShortSha ? ` (${targetShortSha})` : ""}`;
+      if (needsPull) {
+        log(`  Current: ${curLabel}`);
+        log(`  Latest:  ${latestLabel} — ${behind} commit${behind === 1 ? "" : "s"} behind ${git.upstream}`);
+      } else if (syncedFromPriorInit) {
+        log(`  Last initialized: ${curLabel}`);
+        log(`  Current checkout: ${latestLabel} — syncing local harness setup`);
+      } else {
+        log(`  Version: ${latestLabel} (refreshing local harness setup)`);
+      }
+
+      const notesText = formatReleaseNotesText(releaseNotes);
+      if (notesText) {
+        log("\nWhat's new:");
+        log(notesText);
+      }
+
+      const localLines = formatLocalDiffLines(localDiff);
+      if (localLines.length > 0 && !skipInit) {
+        log("\nLocal changes:");
+        for (const line of localLines) log(line);
+      }
     }
-  }
 
-  // Determine the comparison baseline:
-  // - If pulling new commits: compare HEAD -> upstream
-  // - If already pulled (or --no-pull): compare last initialized commit (if ancestor of HEAD) -> HEAD
-  let fromSha = git.headSha || null;
-  let fromShortSha = git.shortSha || null;
-  let fromVersion = currentVersion;
-  let syncedFromPriorInit = false;
-
-  if (behind === 0 && git.isGitRepo && installState?.commit && installState.commit !== git.headSha) {
-    const ancestorCheck = runGit(pkgRoot, ["merge-base", "--is-ancestor", installState.commit, "HEAD"]);
-    if (ancestorCheck.ok) {
-      fromSha = installState.commit;
-      fromShortSha = installState.short_commit || installState.commit.slice(0, 7);
-      fromVersion = installState.version || readVersionAtRef(pkgRoot, installState.commit) || currentVersion;
-      syncedFromPriorInit = true;
+    if (checkOnly) {
+      if (asJson) {
+        log(JSON.stringify(summaryPayload, null, 2));
+      } else {
+        log("\nNo changes were made (--check). Run 'x-harness update' to apply.");
+      }
+      return { exitCode: 0, summary: summaryPayload };
     }
-  }
 
-  const commits = git.isGitRepo && fromSha && targetSha && fromSha !== targetSha ? getCommitsBetween(pkgRoot, fromSha, targetRef) : [];
-  const changedFiles =
-    git.isGitRepo && fromSha && targetSha && fromSha !== targetSha ? getChangedFilesBetween(pkgRoot, fromSha, targetRef) : [];
-
-  const beforeChangelog = git.isGitRepo && fromSha ? readFileAtRef(pkgRoot, fromSha, "CHANGELOG.md") : null;
-  const afterChangelog =
-    git.isGitRepo && targetRef !== "HEAD"
-      ? readFileAtRef(pkgRoot, targetRef, "CHANGELOG.md")
-      : existsSync(join(pkgRoot, "CHANGELOG.md"))
-        ? readFileSync(join(pkgRoot, "CHANGELOG.md"), "utf8")
-        : null;
-
-  const releaseNotes =
-    fromSha && targetSha && fromSha !== targetSha
-      ? extractReleaseNotes({ beforeChangelog, afterChangelog, beforeVersion: fromVersion, commits })
-      : { source: "none", entries: [], commits: [] };
-
-  const selectedHarnesses =
-    typeof flags.only === "string"
-      ? flags.only
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : null;
-
-  const localDiff = inspectLocalDiff({
-    pkgRoot,
-    toRef: git.isGitRepo && behind > 0 ? targetRef : null,
-    home,
-    harnessSpecs,
-    selectedHarnesses,
-    changedFiles,
-    flags,
-  });
-
-  const needsPull = !skipPull && behind > 0;
-  const needsInit = !skipInit && (needsPull || localDiff.hasChanges || syncedFromPriorInit || skipPull);
-  const upToDate = !needsPull && !localDiff.hasChanges && !syncedFromPriorInit && !skipPull;
-
-  const summaryPayload = {
-    ok: true,
-    check_only: checkOnly,
-    up_to_date: upToDate,
-    repo_path: pkgRoot,
-    current: { version: fromVersion, commit: fromSha, short_commit: fromShortSha },
-    latest: { version: targetVersion, commit: targetSha, short_commit: targetShortSha },
-    git: { branch: git.branch || null, upstream: git.upstream || null, ahead, behind, dirty: Boolean(git.dirty) },
-    commit_count: commits.length,
-    release_notes: releaseNotes,
-    local_changes: localDiff,
-    pulled: false,
-    initialized: false,
-  };
-
-  if (upToDate) {
-    if (asJson) {
-      log(JSON.stringify(summaryPayload, null, 2));
-    } else {
-      const aheadNote = ahead > 0 ? ` (${ahead} local commit${ahead === 1 ? "" : "s"} ahead of ${git.upstream})` : "";
-      log(`x-harness is already up to date (v${currentVersion}, ${git.shortSha || "local"})${aheadNote}.`);
-      log(`Run 'x-harness update --no-pull' to re-sync hooks and skills anyway.`);
-    }
-    return { exitCode: 0, summary: summaryPayload };
-  }
-
-  // Dirty check before applying a pull (we still allow --check on a dirty tree so users can preview!)
-  if (!checkOnly && needsPull && git.dirty) {
-    const message = [
-      `Cannot pull updates: uncommitted changes in ${pkgRoot}:`,
-      ...git.dirtyFiles.slice(0, 10).map((f) => `  ${f}`),
-      `Commit or stash your changes first, or run 'x-harness update --check' to preview.`,
-    ].join("\n");
-    if (asJson) {
-      log(JSON.stringify({ ok: false, error: "dirty_worktree", dirty_files: git.dirtyFiles, message }, null, 2));
-    } else {
-      err(message);
-    }
-    return { exitCode: 1 };
-  }
-
-  if (!asJson) {
-    const title = checkOnly ? "x-harness update (check only)" : "x-harness update";
-    log(title);
-    log(`  Repo:    ${pkgRoot}`);
-    const curLabel = `v${fromVersion}${fromShortSha ? ` (${fromShortSha})` : ""}`;
-    const latestLabel = `v${targetVersion}${targetShortSha ? ` (${targetShortSha})` : ""}`;
     if (needsPull) {
-      log(`  Current: ${curLabel}`);
-      log(`  Latest:  ${latestLabel} — ${behind} commit${behind === 1 ? "" : "s"} behind ${git.upstream}`);
-    } else if (syncedFromPriorInit) {
-      log(`  Last initialized: ${curLabel}`);
-      log(`  Current checkout: ${latestLabel} — syncing local harness setup`);
-    } else {
-      log(`  Version: ${latestLabel} (refreshing local harness setup)`);
+      if (!asJson) log(`\nPulling ${git.upstream} (fast-forward)...`);
+      const mergeRes = runGit(pkgRoot, ["merge", "--ff-only", targetSha]);
+      if (!mergeRes.ok) {
+        const detail = mergeRes.stderr || mergeRes.stdout || "git merge --ff-only failed";
+        const message = `Failed to fast-forward ${pkgRoot}: ${detail}`;
+        if (asJson) log(JSON.stringify({ ok: false, error: "ff_failed", message }, null, 2));
+        else err(message);
+        return { exitCode: 1 };
+      }
+      summaryPayload.pulled = true;
     }
 
-    const notesText = formatReleaseNotesText(releaseNotes);
-    if (notesText) {
-      log("\nWhat's new:");
-      log(notesText);
+    if (needsInit) {
+      const binPath = resolve(pkgRoot, "bin", "x-harness.mjs");
+      const initArgs = [binPath, "init", ...buildInitPassThroughArgs(flags)];
+      if (!asJson) log("\nRefreshing hooks, skills, and MCP configs (x-harness init)...");
+      const initRes = spawnSync(process.execPath, initArgs, {
+        cwd: pkgRoot,
+        stdio: asJson ? "pipe" : "inherit",
+        env: { ...process.env, HOME: home, X_HARNESS_DIR: dataDir },
+      });
+      if (initRes.status !== 0 || initRes.error) {
+        const detail = initRes.stderr?.toString() || initRes.error?.message || `exit ${initRes.status}`;
+        const message = `x-harness init failed after update: ${detail}`;
+        if (asJson) log(JSON.stringify({ ok: false, error: "init_failed", message }, null, 2));
+        else err(message);
+        return { exitCode: 1 };
+      }
+      summaryPayload.initialized = true;
+      // Ensure install state is recorded even if an older checkout's init didn't write it.
+      writeInstallState({ dataDir, pkgRoot });
     }
 
-    const localLines = formatLocalDiffLines(localDiff);
-    if (localLines.length > 0 && !skipInit) {
-      log("\nLocal changes:");
-      for (const line of localLines) log(line);
-    }
-  }
-
-  if (checkOnly) {
     if (asJson) {
       log(JSON.stringify(summaryPayload, null, 2));
     } else {
-      log("\nNo changes were made (--check). Run 'x-harness update' to apply.");
+      log(`\nUpdated x-harness to v${targetVersion}${targetShortSha ? ` (${targetShortSha})` : ""}.`);
+      if (localDiff.vscodeExtChanges.length > 0 && !skipInit) {
+        const editors = localDiff.vscodeExtChanges.map((e) => e.editor).join(" / ");
+        log(`Note: Reload your ${editors} window to activate the updated wake extension.`);
+      }
+      if (localDiff.contextCoachChanged) {
+        log(`Note: The optional Claude Code 'context-coach' mod changed. If installed, update it with:`);
+        log(`  claude plugin update context-coach@x-harness`);
+      }
+      log(`See full release notes: ${join(pkgRoot, "CHANGELOG.md")}`);
     }
+
     return { exitCode: 0, summary: summaryPayload };
+  } finally {
+    cleanupInspectGitDir();
   }
-
-  if (needsPull) {
-    if (!asJson) log(`\nPulling ${git.upstream} (fast-forward)...`);
-    const mergeRes = runGit(pkgRoot, ["merge", "--ff-only", targetSha]);
-    if (!mergeRes.ok) {
-      const detail = mergeRes.stderr || mergeRes.stdout || "git merge --ff-only failed";
-      const message = `Failed to fast-forward ${pkgRoot}: ${detail}`;
-      if (asJson) log(JSON.stringify({ ok: false, error: "ff_failed", message }, null, 2));
-      else err(message);
-      return { exitCode: 1 };
-    }
-    summaryPayload.pulled = true;
-  }
-
-  if (needsInit) {
-    const binPath = resolve(pkgRoot, "bin", "x-harness.mjs");
-    const initArgs = [binPath, "init", ...buildInitPassThroughArgs(flags)];
-    if (!asJson) log("\nRefreshing hooks, skills, and MCP configs (x-harness init)...");
-    const initRes = spawnSync(process.execPath, initArgs, {
-      cwd: pkgRoot,
-      stdio: asJson ? "pipe" : "inherit",
-      env: { ...process.env, HOME: home, X_HARNESS_DIR: dataDir },
-    });
-    if (initRes.status !== 0 || initRes.error) {
-      const detail = initRes.stderr?.toString() || initRes.error?.message || `exit ${initRes.status}`;
-      const message = `x-harness init failed after update: ${detail}`;
-      if (asJson) log(JSON.stringify({ ok: false, error: "init_failed", message }, null, 2));
-      else err(message);
-      return { exitCode: 1 };
-    }
-    summaryPayload.initialized = true;
-    // Ensure install state is recorded even if an older checkout's init didn't write it.
-    writeInstallState({ dataDir, pkgRoot });
-  }
-
-  if (asJson) {
-    log(JSON.stringify(summaryPayload, null, 2));
-  } else {
-    log(`\nUpdated x-harness to v${targetVersion}${targetShortSha ? ` (${targetShortSha})` : ""}.`);
-    if (localDiff.vscodeExtChanges.length > 0 && !skipInit) {
-      const editors = localDiff.vscodeExtChanges.map((e) => e.editor).join(" / ");
-      log(`Note: Reload your ${editors} window to activate the updated wake extension.`);
-    }
-    if (localDiff.contextCoachChanged) {
-      log(`Note: The optional Claude Code 'context-coach' mod changed. If installed, update it with:`);
-      log(`  claude plugin update context-coach@x-harness`);
-    }
-    log(`See full release notes: ${join(pkgRoot, "CHANGELOG.md")}`);
-  }
-
-  return { exitCode: 0, summary: summaryPayload };
 }
