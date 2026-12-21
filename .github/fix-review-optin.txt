@@ -1,0 +1,15 @@
+# Fix-review opt-in list — Phase 4 second-opinion re-review on autofix commits.
+#
+# Read by .github/workflows/pr-review-autofix-run.yml ("Check the fix-review gate"), always
+# from origin/main's copy so a PR cannot opt itself in.
+#
+# One GitHub username per line. When the autofixer pushes a fix to an open, non-draft, same-repo
+# PR authored by a listed user, Copilot is asked to review the fix commit. Capped at 3 Copilot
+# reviews per PR (the original plus up to 2 fix-review rounds).
+#
+# Kept separate from .github/auto-review-optin.txt because branch editing and extra review
+# rounds are separate consents. For a one-off on a single PR, add the `fix-review` label.
+#
+# Lines starting with # and blank lines are ignored.
+
+i8ramin
