@@ -2,7 +2,7 @@
 
 One section for every **skill**, **mod**, **hook**, and **CLI command** shipped by `x-harness`: what it does, which harnesses it works in, how to install it, how to verify it, and how to remove it.
 
-For the 60-second quickstart, see [README.md](../README.md).
+For the 60-second quickstart, see [README.md](../README.md). For release history, see [CHANGELOG.md](../CHANGELOG.md).
 
 ---
 
@@ -293,6 +293,13 @@ All commands ship inside the single zero-dependency `x-harness` CLI (`~/.local/b
 - **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
 - **Install:** `git clone https://github.com/dupe-com/x-harness.git && node x-harness/bin/x-harness.mjs init`
 - **Verify:** `x-harness status`
+- **Remove:** `x-harness uninstall`
+
+### `x-harness update` *(alias: `x-harness upgrade`)*
+- **What it does:** Fetches the latest commits from git, displays release notes from `CHANGELOG.md` and a diff of local skills/hooks/extensions against your current version, fast-forwards the checkout (`--ff-only`), and re-runs the newly updated `x-harness init`. Pass `--check` (or `--dry-run`) to preview without modifying anything, `--no-pull` to only re-sync local files, or `--json` for machine-readable output.
+- **Harnesses:** All (CLI).
+- **Install:** Included with `x-harness init`. (On older installs before `update` existed, run `git pull --ff-only && node bin/x-harness.mjs init` in your clone once.)
+- **Verify:** `x-harness update --check` and `x-harness --version`
 - **Remove:** `x-harness uninstall`
 
 ### `x-harness status`

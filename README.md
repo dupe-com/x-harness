@@ -19,9 +19,11 @@
   <a href="#features">Features</a> •
   <a href="#the-problem">The problem</a> •
   <a href="#install"><b>Install</b></a> •
+  <a href="#updating">Updating</a> •
   <a href="#try-it-in-60-seconds">Try it in 60s</a> •
   <a href="#how-it-works">How it works</a> •
   <a href="#scaling-up">Scaling up</a> •
+  <a href="./CHANGELOG.md">Release notes</a> •
   <a href="#what-this-is-not">What this is not</a>
 </p>
 
@@ -63,6 +65,39 @@ node x-harness/bin/x-harness.mjs init
 ```
 
 `init` wires MCP, hooks, and skills for every harness you have installed, and symlinks `x-harness` into `~/.local/bin` when present (otherwise run `npm link` inside `x-harness`). Check everything anytime with `x-harness status`.
+
+## Updating
+
+### Option 1: One-command update (recommended)
+
+```bash
+x-harness update --check   # Preview release notes & local changes without modifying anything
+x-harness update           # Pull latest and refresh hooks, skills, MCP configs & extensions
+```
+
+`x-harness upgrade` is an alias for `x-harness update`. It fetches `origin`, shows what was added/changed/fixed since your current commit (from [CHANGELOG.md](./CHANGELOG.md)), previews which skills, hooks, and extensions will be added or updated, fast-forwards your checkout safely (`--ff-only`), and re-runs `x-harness init`.
+
+Useful flags: `--check` / `--dry-run` (preview only), `--no-pull` (re-sync local setup without running `git pull`), `--no-init` (pull repo only), `--json` (machine-readable summary).
+
+### Option 2: Paste into Claude Code / Antigravity / Codex
+
+```text
+Update x-harness on this machine to the latest version: run `x-harness update` (or if that command isn't installed yet, locate my x-harness clone, run `git pull --ff-only`, and run `node bin/x-harness.mjs init`), verify with `x-harness status`, summarize what was added or updated from CHANGELOG.md, and let me know if I should restart my session.
+```
+
+### Option 3: Manual update (older installs without `x-harness update`)
+
+```bash
+cd ~/Work/x-harness        # or wherever you cloned x-harness
+git pull --ff-only
+node bin/x-harness.mjs init
+```
+
+**After updating:**
+- Restart open agent sessions (or open fresh sessions) so they pick up updated MCP tools, hooks, and skills.
+- If the VS Code / Cursor wake extension updated, reload your editor window.
+- If you installed the optional Claude Code `context-coach` mod, update it with `claude plugin update context-coach@x-harness`.
+- See [CHANGELOG.md](./CHANGELOG.md) for full release notes.
 
 ## Try it in 60 seconds
 

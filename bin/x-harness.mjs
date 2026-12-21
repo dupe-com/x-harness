@@ -17,6 +17,8 @@ import {
   runStatusLine,
   runTriage,
   runUninstall,
+  runUpdate,
+  runVersion,
   runWatch,
 } from "../src/cli.mjs";
 import { startMcpServer } from "../src/mcp-server.mjs";
@@ -35,6 +37,15 @@ switch (cmd) {
     break;
   case "init":
     await runInit(rest);
+    break;
+  case "update":
+  case "upgrade":
+    await runUpdate(rest);
+    break;
+  case "-v":
+  case "--version":
+  case "version":
+    runVersion();
     break;
   case "status":
     await runStatus();
@@ -88,7 +99,9 @@ switch (cmd) {
 
 Everyday commands:
   x-harness init [--only ...] [--no-hooks]         Set up MCP, hooks & skills for detected harnesses
-  x-harness status                                 Show configured harnesses, memory & online sessions
+  x-harness update [--check] [--no-pull] [--json]  Update to the latest x-harness, show what's new & re-sync (alias: upgrade)
+  x-harness status                                 Show version, configured harnesses, memory & online sessions
+  x-harness --version                              Show installed x-harness version & git commit
   x-harness statusline [install [--only agy,claude]] [--brief]
                                                    Render or wire the built-in 2-line terminal status line
   x-harness sitrep [list|show|statusline|refresh|dump]

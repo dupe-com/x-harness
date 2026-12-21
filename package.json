@@ -26,6 +26,7 @@
     "mcp_config.json",
     ".claude-plugin",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
