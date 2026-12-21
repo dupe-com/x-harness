@@ -1,0 +1,12 @@
+# Review bots whose comments the PR-review autofixer treats as findings.
+# Read by .github/workflows/pr-review-autofix-sweep.yml and pr-review-autofix-run.yml.
+#
+# One bot per line: the telemetry slug, then every login GitHub shows for it. GraphQL drops the
+# [bot] suffix and REST keeps it, and Copilot's REST login is plain "Copilot", so list them all.
+# Matching is exact and case-insensitive.
+#
+# Adding a bot here makes the autofixer act on it. The Phase 4 fix-review round cap stays
+# Copilot-only on purpose (see pr-review-autofix-run.yml), whatever is listed here.
+
+copilot           copilot-pull-request-reviewer  copilot-pull-request-reviewer[bot]  Copilot
+claude-pr-review  claude  claude[bot]

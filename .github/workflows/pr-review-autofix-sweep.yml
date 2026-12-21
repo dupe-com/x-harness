@@ -1,0 +1,131 @@
+name: Auto-review sweep
+
+# Scheduled sweep that makes the PR-review autofixer always-on per developer.
+# Finds open, non-draft, same-repo PRs that are (a) authored by someone in
+# .github/auto-review-optin.txt OR (b) carry the `auto-review` label, AND have bot review
+# feedback newer than the autofixer's last pass, then runs the reusable processor on each.
+# Which bots count is defined in .github/review-bots.txt.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "List candidate PRs without processing them"
+        type: boolean
+        default: false
+      pr_number:
+        description: "Process just this PR now, skipping the opt-in and freshness checks (the processor's own safety check still applies)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: autofix-sweep
+  cancel-in-progress: false
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    outputs:
+      prs: ${{ steps.find.outputs.prs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          ONE_PR: ${{ github.event.inputs.pr_number || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ONE_PR" ]; then
+            [[ "$ONE_PR" =~ ^[0-9]+$ ]] || { echo "::error::pr_number must be a number"; exit 1; }
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "DRY RUN — would process: $ONE_PR"; echo "prs=[]" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "Manual run for PR #$ONE_PR"
+            echo "prs=[$ONE_PR]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          OPTIN_FILE=".github/auto-review-optin.txt"
+          mapfile -t OPTIN < <(grep -vE '^[[:space:]]*(#|$)' "$OPTIN_FILE" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+          BOTS_JSON=$(grep -vE '^[[:space:]]*(#|$)' .github/review-bots.txt | awk '{for(i=2;i<=NF;i++) print tolower($i)}' | jq -R . | jq -sc .)
+          [ "$BOTS_JSON" = "[]" ] && { echo "::error::.github/review-bots.txt lists no bots"; exit 1; }
+          is_optin() { local a; a=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]'); local u; for u in "${OPTIN[@]:-}"; do [ "$u" = "$a" ] && return 0; done; return 1; }
+
+          RECENT_DAYS=4
+          CUTOFF=$(date -u -d "${RECENT_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)
+          MAX_PER_SWEEP=10
+
+          gh pr list --state open --limit 100 --json number,isDraft,author,labels,updatedAt,isCrossRepository > prs.json
+          NEED=()
+          while read -r pr; do
+            [ -z "$pr" ] && continue
+            author=$(jq -r --argjson n "$pr" '.[]|select(.number==$n)|.author.login' prs.json)
+            haslabel=$(jq -r --argjson n "$pr" '.[]|select(.number==$n)|((.labels|map(.name)|index("auto-review"))!=null)' prs.json)
+            updated=$(jq -r --argjson n "$pr" '.[]|select(.number==$n)|.updatedAt' prs.json)
+            crossrepo=$(jq -r --argjson n "$pr" '.[]|select(.number==$n)|.isCrossRepository' prs.json)
+            # Never process fork PRs: schedule runs get no fork-secret protection.
+            if [ "$crossrepo" = "true" ]; then continue; fi
+            if [ "$haslabel" != "true" ] && ! is_optin "$author"; then continue; fi
+            if [ "$haslabel" != "true" ] && [[ "$updated" < "$CUTOFF" ]]; then
+              echo "PR #$pr ($author): skipped — not updated since $CUTOFF"
+              continue
+            fi
+
+            data=$(gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved isOutdated comments(last:1){nodes{author{login} createdAt}}}} comments(last:50){nodes{author{login} createdAt body}}}}}' -F o="$OWNER" -F r="$REPO" -F n="$pr")
+
+            bot_ts=$(echo "$data" | jq -r --argjson bots "$BOTS_JSON" '
+              [ .data.repository.pullRequest.reviewThreads.nodes[]
+                  | select(.isResolved==false and .isOutdated==false) | .comments.nodes[0]
+                  | select(.author!=null and ((.author.login|ascii_downcase) as $l | $bots | index($l)))
+                  | .createdAt
+              ] | max // ""')
+            af_ts=$(echo "$data" | jq -r '[ .data.repository.pullRequest.comments.nodes[] | select(.body|test("autofix-bot")) | .createdAt ] | max // ""')
+
+            if [ -n "$bot_ts" ] && { [ -z "$af_ts" ] || [[ "$bot_ts" > "$af_ts" ]]; }; then
+              NEED+=("$pr")
+              echo "PR #$pr ($author): NEEDS processing (bot_ts=$bot_ts af_ts=${af_ts:-none})"
+            else
+              echo "PR #$pr ($author): up to date (bot_ts=${bot_ts:-none} af_ts=${af_ts:-none})"
+            fi
+          done < <(jq -r '.[]|select(.isDraft==false)|.number' prs.json)
+
+          if [ "${#NEED[@]}" -gt "$MAX_PER_SWEEP" ]; then
+            echo "::warning::${#NEED[@]} PRs need processing; capping at $MAX_PER_SWEEP this sweep (rest next run)."
+            NEED=("${NEED[@]:0:$MAX_PER_SWEEP}")
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY RUN — would process: ${NEED[*]:-none}"
+            echo "prs=[]" >> "$GITHUB_OUTPUT"
+          else
+            arr=$(printf '%s\n' "${NEED[@]:-}" | jq -R . | jq -sc 'map(select(length>0)|tonumber)')
+            echo "Dispatching: $arr"
+            echo "prs=$arr" >> "$GITHUB_OUTPUT"
+          fi
+
+  process:
+    needs: find
+    if: needs.find.outputs.prs != '' && needs.find.outputs.prs != '[]'
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        pr: ${{ fromJSON(needs.find.outputs.prs) }}
+    uses: ./.github/workflows/pr-review-autofix-run.yml
+    with:
+      pr_number: ${{ matrix.pr }}
+    secrets: inherit

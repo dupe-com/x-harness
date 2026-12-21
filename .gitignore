@@ -9,3 +9,8 @@ node_modules/
 site/out/
 site/next-env.d.ts
 *.tsbuildinfo
+.autofix-log.json
+.autofix-resolve.txt
+.autofix-resolve-logic.txt
+.autofix-logic-context.md
+.fixreview-log.json

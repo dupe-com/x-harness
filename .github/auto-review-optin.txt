@@ -1,0 +1,14 @@
+# Auto-review opt-in list — always-on PR-review autofixer per developer.
+#
+# One GitHub username per line. Every open, non-draft, same-repo PR authored by a listed user is
+# swept by .github/workflows/pr-review-autofix-sweep.yml: once the review bots in
+# .github/review-bots.txt (Copilot and the Claude reviewer) have weighed in, safe findings
+# are auto-fixed and judgment findings are batched into a comment tagging you.
+#
+# To enable it for yourself: add your GitHub username below (open a PR — it's self-serve).
+# To opt out: remove your line. For a one-off on a single PR without joining this list,
+# add the `auto-review` label to that PR instead.
+#
+# Lines starting with # and blank lines are ignored.
+
+i8ramin
