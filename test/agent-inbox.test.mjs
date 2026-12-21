@@ -6337,6 +6337,61 @@ try {
       );
       assert.equal(divergeRes.exitCode, 1);
       assert.ok(divergeErr.join("\n").includes("diverged"));
+
+      // 6) SHA-256 repository: `--check` parses 64-char blob IDs and hashes disk files with SHA-256
+      const sha256Probe = spawnSync("git", ["init", "--bare", "--object-format=sha256", join(updTmp, "sha256-remote.git")], {
+        encoding: "utf8",
+      });
+      if (sha256Probe.status === 0) {
+        const s256Remote = join(updTmp, "sha256-remote.git");
+        const s256Seed = join(updTmp, "sha256-seed");
+        const s256Clone = join(updTmp, "sha256-clone");
+        const s256Home = join(updTmp, "sha256-home");
+        const s256Data = join(updTmp, "sha256-data");
+        mkdirSync(join(s256Home, ".claude"), { recursive: true });
+        mkdirSync(join(s256Home, ".agents", "skills", "alpha"), { recursive: true });
+        gitRun(s256Remote, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+        mkdirSync(s256Seed, { recursive: true });
+        gitRun(s256Seed, ["init", "--object-format=sha256", "-b", "main"]);
+        writeFileSync(join(s256Seed, "package.json"), JSON.stringify({ name: "@dupe/x-harness", version: "0.5.0" }) + "\n");
+        mkdirSync(join(s256Seed, "skills", "alpha"), { recursive: true });
+        const alphaV1 = "---\nname: alpha\ndescription: Alpha v1\n---\n# Alpha v1\n";
+        writeFileSync(join(s256Seed, "skills", "alpha", "SKILL.md"), alphaV1);
+        writeFileSync(join(s256Home, ".agents", "skills", "alpha", "SKILL.md"), alphaV1);
+        gitRun(s256Seed, ["add", "."]);
+        gitRun(s256Seed, ["commit", "-m", "SHA-256 initial"]);
+        gitRun(s256Seed, ["remote", "add", "origin", s256Remote]);
+        gitRun(s256Seed, ["push", "-u", "origin", "main"]);
+        gitRun(updTmp, ["clone", s256Remote, s256Clone]);
+
+        // Remote adds beta and updates alpha
+        writeFileSync(
+          join(s256Seed, "skills", "alpha", "SKILL.md"),
+          "---\nname: alpha\ndescription: Alpha v2\n---\n# Alpha v2\n",
+        );
+        mkdirSync(join(s256Seed, "skills", "beta"), { recursive: true });
+        writeFileSync(
+          join(s256Seed, "skills", "beta", "SKILL.md"),
+          "---\nname: beta\ndescription: Beta v1\n---\n# Beta v1\n",
+        );
+        gitRun(s256Seed, ["add", "."]);
+        gitRun(s256Seed, ["commit", "-m", "SHA-256 update"]);
+        gitRun(s256Seed, ["push", "origin", "main"]);
+
+        const s256Check = await runUpdateFlow(
+          { check: true, only: "claude" },
+          {
+            pkgRoot: s256Clone,
+            home: s256Home,
+            dataDir: s256Data,
+            log: () => {},
+            err: () => {},
+          },
+        );
+        assert.equal(s256Check.exitCode, 0);
+        assert.deepEqual(s256Check.summary.local_changes.skillsAdded, ["beta"]);
+        assert.deepEqual(s256Check.summary.local_changes.skillsUpdated, ["alpha"]);
+      }
     } finally {
       rmSync(updTmp, { recursive: true, force: true });
     }

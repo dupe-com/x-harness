@@ -399,43 +399,51 @@ export function getChangedFilesBetween(pkgRoot, fromSha, toRef, { gitDir = null 
   return res.stdout.split("\n").filter(Boolean);
 }
 
-function gitBlobHash(buf) {
-  const header = Buffer.from(`blob ${buf.length}\0`, "utf8");
-  return createHash("sha1").update(header).update(buf).digest("hex");
+function detectObjectFormat(pkgRoot, { gitDir = null } = {}) {
+  const res = runGit(pkgRoot, ["rev-parse", "--show-object-format"], { gitDir });
+  return res.ok && res.stdout === "sha256" ? "sha256" : "sha1";
 }
 
-function hashDiskFile(filePath) {
+function gitBlobHash(buf, objectFormat = "sha1") {
+  const algo = objectFormat === "sha256" ? "sha256" : "sha1";
+  const header = Buffer.from(`blob ${buf.length}\0`, "utf8");
+  return createHash(algo).update(header).update(buf).digest("hex");
+}
+
+function hashDiskFile(filePath, objectFormat = "sha1") {
   if (!existsSync(filePath)) return null;
   try {
     if (!statSync(filePath).isFile()) return null;
-    return gitBlobHash(readFileSync(filePath));
+    return gitBlobHash(readFileSync(filePath), objectFormat);
   } catch {
     return null;
   }
 }
 
-function listFilesUnderDir(rootDir, baseRel = "") {
+function listFilesUnderDir(rootDir, baseRel = "", objectFormat = "sha1") {
   const out = new Map();
   if (!existsSync(rootDir)) return out;
   for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
     const abs = join(rootDir, entry.name);
     const rel = baseRel ? `${baseRel}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      for (const [k, v] of listFilesUnderDir(abs, rel)) out.set(k, v);
+      for (const [k, v] of listFilesUnderDir(abs, rel, objectFormat)) out.set(k, v);
     } else if (entry.isFile()) {
-      out.set(rel, hashDiskFile(abs));
+      out.set(rel, hashDiskFile(abs, objectFormat));
     }
   }
   return out;
 }
 
-function listGitTreeFiles(pkgRoot, ref, subdir, { gitDir = null } = {}) {
+function listGitTreeFiles(pkgRoot, ref, subdir, { gitDir = null, objectFormat = "sha1" } = {}) {
   const res = runGit(pkgRoot, ["ls-tree", "-r", ref, "--", subdir], { gitDir });
   if (!res.ok) return null;
+  const hashLen = objectFormat === "sha256" ? 64 : 40;
+  const lineRe = new RegExp(`^\\d+\\s+blob\\s+([0-9a-f]{${hashLen}})\\t(.+)$`);
   const out = new Map();
   for (const line of res.stdout.split("\n")) {
     if (!line) continue;
-    const m = line.match(/^\d+\s+blob\s+([0-9a-f]{40})\t(.+)$/);
+    const m = line.match(lineRe);
     if (!m) continue;
     const [, hash, fullPath] = m;
     const prefix = `${subdir}/`;
@@ -459,9 +467,10 @@ export function inspectLocalDiff({
   changedFiles = [],
   flags = {},
 } = {}) {
+  const objectFormat = toRef ? detectObjectFormat(pkgRoot, { gitDir }) : "sha1";
   const skillFiles = toRef
-    ? listGitTreeFiles(pkgRoot, toRef, "skills", { gitDir })
-    : listFilesUnderDir(join(pkgRoot, "skills"));
+    ? listGitTreeFiles(pkgRoot, toRef, "skills", { gitDir, objectFormat })
+    : listFilesUnderDir(join(pkgRoot, "skills"), "", objectFormat);
   const skillsByName = new Map();
   if (skillFiles) {
     for (const [rel, hash] of skillFiles.entries()) {
@@ -488,7 +497,7 @@ export function inspectLocalDiff({
       }
       let differs = false;
       for (const { subPath, hash } of files) {
-        const localHash = hashDiskFile(join(destDir, subPath));
+        const localHash = hashDiskFile(join(destDir, subPath), objectFormat);
         if (localHash !== hash) {
           differs = true;
           break;
@@ -522,8 +531,8 @@ export function inspectLocalDiff({
   const vscodeExtChanges = [];
   if (!flags["no-vscode-ext"]) {
     const extFiles = toRef
-      ? listGitTreeFiles(pkgRoot, toRef, "adapters/vscode-wake", { gitDir })
-      : listFilesUnderDir(join(pkgRoot, "adapters", "vscode-wake"));
+      ? listGitTreeFiles(pkgRoot, toRef, "adapters/vscode-wake", { gitDir, objectFormat })
+      : listFilesUnderDir(join(pkgRoot, "adapters", "vscode-wake"), "", objectFormat);
     if (extFiles && extFiles.size > 0) {
       const editors = [
         { editor: "VS Code", root: join(home, ".vscode"), extDir: join(home, ".vscode", "extensions", VSCODE_EXT_DIR_NAME) },
@@ -537,7 +546,7 @@ export function inspectLocalDiff({
         }
         let differs = false;
         for (const [subPath, hash] of extFiles.entries()) {
-          if (hashDiskFile(join(ed.extDir, subPath)) !== hash) {
+          if (hashDiskFile(join(ed.extDir, subPath), objectFormat) !== hash) {
             differs = true;
             break;
           }
