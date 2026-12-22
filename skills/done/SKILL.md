@@ -34,7 +34,7 @@ git status --porcelain=v1 -b
 git stash list
 git worktree list --porcelain
 git status --porcelain=v1 --ignored=matching                       # "!!" lines: ignored files
-x-harness handoff status                                          # this folder's handoff note
+x-harness handoff status --cwd "<the folder this session started in>"  # start folder's handoff note, not shell cwd
 ```
 
 Other live agent sessions in this folder (any harness, any account). This lists agent programs
