@@ -38,11 +38,14 @@ git branch --show-current
 git status --short
 git log --oneline -10
 gh pr view --json number,title,url,state,isDraft,reviewDecision,mergedAt,statusCheckRollup
-x-harness handoff status
+x-harness handoff status --cwd "<the folder this session started in>"
 ```
 
-If this folder is not a git repository, skip these. The script still works, since it goes by the
-folder, not the repo.
+Pass the start folder to `x-harness handoff status`, not the shell's current folder: handoffs are
+keyed on the start folder, and any `cd` during the session would otherwise miss it.
+
+If this folder is not a git repository, skip the git and `gh` commands above. The script and
+`x-harness handoff status` still work, since they go by the folder, not the repo.
 
 Also look for the obvious notes, if they exist: the handoff note `x-harness handoff status` points
 to, a `TODO.md` or feature doc the session was using (for example `docs/features/active/<name>/`),
