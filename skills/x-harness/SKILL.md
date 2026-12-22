@@ -101,9 +101,12 @@ and canonical `~/.agents/` skills, memory, and handoffs.
   in topic `.md` files in the same directory.
 
 ### 5. Unified cross-harness handoffs
-- Run `x-harness handoff path --rotate` to rotate any prior `latest.md` and get
-  the canonical `~/.agents/handoffs/<slug>.<hash>/latest.md` path for this
-  worktree (pass `--name <session>` in shared folders like `branches/main`).
+- Run `x-harness handoff path --rotate --cwd "<the folder this session started in>"`
+  to rotate any prior `latest.md` and get the canonical
+  `~/.agents/handoffs/<slug>.<hash>/latest.md` path for this worktree (pass
+  `--name <session>` in shared folders like `branches/main`). Without `--cwd`
+  the key is the shell's current folder, which moves with any `cd`, and the next
+  session, which starts in the start folder, would never see the handoff.
 - `SessionStart` hooks automatically pick up fresh handoffs (`< 60m`) once per
   mtime across Antigravity, Claude Code, and Codex (checking `~/.agents/handoffs`
   then `~/.claude/handoffs`, sharing `.picked-up` markers so double-injection
