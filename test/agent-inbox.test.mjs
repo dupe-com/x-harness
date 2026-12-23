@@ -308,6 +308,12 @@ try {
   const listedAfterSearch = await agy1.request("tools/list");
   const afterSearchNames = new Set(listedAfterSearch.result.tools.map((t) => t.name));
   assert.ok(afterSearchNames.has("orch_check") && afterSearchNames.has("orch_record") && afterSearchNames.has("orch_digest"));
+  const orchCheckTool = listedAfterSearch.result.tools.find((t) => t.name === "orch_check");
+  const orchRecordTool = listedAfterSearch.result.tools.find((t) => t.name === "orch_record");
+  assert.ok(orchCheckTool.description.includes("<=10 lanes/ws"));
+  assert.ok(!orchCheckTool.description.includes("3/ws") && !orchCheckTool.description.includes("10/day"));
+  assert.ok(orchRecordTool.description.includes("10 lanes/ws"));
+  assert.ok(!orchRecordTool.description.includes("3 lanes/ws") && !orchRecordTool.description.includes("10 lanes/day"));
   assert.ok(agy1.notifications.some((n) => n.method === "notifications/tools/list_changed"));
 
   // 2. Concurrent startup auto-naming: clean suffix (-2) with no truncation/crash
@@ -1197,10 +1203,10 @@ try {
     const nine = tomorrowNine(Date.UTC(2026, 5, 1, 18, 0, 0), "America/New_York");
     assert.ok(nine > Date.UTC(2026, 5, 1, 18, 0, 0));
 
-    const runCli = (args) =>
+    const runCli = (args, extraEnv = {}) =>
       new Promise((resolvePromise) => {
         const p = spawn(RUNTIME, [BIN, ...args], {
-          env: { ...process.env, X_HARNESS_DB: DB_PATH },
+          env: { ...process.env, X_HARNESS_DB: DB_PATH, ...extraEnv },
           stdio: ["ignore", "pipe", "pipe"],
         });
         let stdout = "";
@@ -1478,6 +1484,12 @@ try {
     const cliOrchCheck = await runCli(["orch", "check", "--dry-run", "--json"]);
     assert.equal(cliOrchCheck.code, 0, cliOrchCheck.stderr);
     assert.equal(typeof JSON.parse(cliOrchCheck.stdout).should_wake, "boolean");
+
+    const cliOrchCheckQuiet = await runCli(["orch", "check", "--dry-run"], {
+      X_HARNESS_DB: join(mirrorDir, "orch-quiet-cli.db"),
+    });
+    assert.equal(cliOrchCheckQuiet.code, 0, cliOrchCheckQuiet.stderr);
+    assert.equal(cliOrchCheckQuiet.stdout.trim(), "[orchestrator] Quiet (0 workstreams, 0 lanes today).");
 
     const cliOrchDigest = await runCli(["orch", "digest"]);
     assert.equal(cliOrchDigest.code, 0, cliOrchDigest.stderr);

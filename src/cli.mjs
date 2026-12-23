@@ -2639,9 +2639,11 @@ export async function runOrch(argv) {
       if (res.should_wake && res.wake_text) {
         console.log(res.wake_text);
       } else {
-        console.log(
-          `[orchestrator] Quiet (${res.workstreams.length} workstreams, ${res.lanes_today}/${res.lanes_per_day_limit} lanes today).`
-        );
+        const lanesTodayLabel =
+          res.lanes_per_day_limit == null
+            ? `${res.lanes_today} lanes today`
+            : `${res.lanes_today}/${res.lanes_per_day_limit} lanes today`;
+        console.log(`[orchestrator] Quiet (${res.workstreams.length} workstreams, ${lanesTodayLabel}).`);
       }
       return;
     }
