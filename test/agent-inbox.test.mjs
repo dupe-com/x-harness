@@ -111,6 +111,7 @@ import {
 import {
   DIGEST_MAX_LINES,
   LANES_PER_DAY,
+  LANES_PER_WS,
   PUSH_AFTER_MS,
   recordOrchAction,
   renderOrchDigest,
@@ -307,6 +308,12 @@ try {
   const listedAfterSearch = await agy1.request("tools/list");
   const afterSearchNames = new Set(listedAfterSearch.result.tools.map((t) => t.name));
   assert.ok(afterSearchNames.has("orch_check") && afterSearchNames.has("orch_record") && afterSearchNames.has("orch_digest"));
+  const orchCheckTool = listedAfterSearch.result.tools.find((t) => t.name === "orch_check");
+  const orchRecordTool = listedAfterSearch.result.tools.find((t) => t.name === "orch_record");
+  assert.ok(orchCheckTool.description.includes("<=10 lanes/ws"));
+  assert.ok(!orchCheckTool.description.includes("3/ws") && !orchCheckTool.description.includes("10/day"));
+  assert.ok(orchRecordTool.description.includes("10 lanes/ws"));
+  assert.ok(!orchRecordTool.description.includes("3 lanes/ws") && !orchRecordTool.description.includes("10 lanes/day"));
   assert.ok(agy1.notifications.some((n) => n.method === "notifications/tools/list_changed"));
 
   // 2. Concurrent startup auto-naming: clean suffix (-2) with no truncation/crash
@@ -1128,7 +1135,10 @@ try {
     assert.equal(st1.data.counts.in_flight, 1);
     assert.equal(st1.data.counts.queued, 1);
     assert.ok(st1.data.markdown.includes("## Broken"));
+    assert.ok(st1.data.markdown.includes("## Queued / next"));
+    assert.ok(st1.data.markdown.includes("## Done since last rollup"));
     assert.ok(st1.data.markdown.includes("[merge-pr-9]"));
+    assert.ok(!st1.data.markdown.includes("· since 2026-") || st1.data.markdown.split("## In flight")[1].split("## Queued")[0].includes("· progress "));
     assert.equal(existsSync(statusMirrorPath), true);
     assert.ok(readFileSync(statusMirrorPath, "utf8").includes("[ci-red]"));
 
@@ -1193,10 +1203,10 @@ try {
     const nine = tomorrowNine(Date.UTC(2026, 5, 1, 18, 0, 0), "America/New_York");
     assert.ok(nine > Date.UTC(2026, 5, 1, 18, 0, 0));
 
-    const runCli = (args) =>
+    const runCli = (args, extraEnv = {}) =>
       new Promise((resolvePromise) => {
         const p = spawn(RUNTIME, [BIN, ...args], {
-          env: { ...process.env, X_HARNESS_DB: DB_PATH },
+          env: { ...process.env, X_HARNESS_DB: DB_PATH, ...extraEnv },
           stdio: ["ignore", "pipe", "pipe"],
         });
         let stdout = "";
@@ -1344,55 +1354,70 @@ try {
       assert.equal(cDrop.dropped.some((d) => d.offer_key === "push:frag:ask-1"), true);
       assert.equal(cDrop.candidates.some((c) => c.key === "push:frag:ask-1"), false);
 
-      // 3 lanes/workstream cap
+      // 10 lanes/workstream default cap (and configurable lanesPerWs / lanesPerDay overrides)
+      assert.equal(LANES_PER_WS, 10);
+      assert.equal(LANES_PER_DAY, Infinity);
+      const inFlightUpserts = [];
+      for (let n = 2; n <= LANES_PER_WS; n++) {
+        inFlightUpserts.push({ id: `lane-${n}`, section: "in_flight", text: `Lane ${n}` });
+      }
+      inFlightUpserts.push({ id: "q-1", section: "queued", text: "Queued task 11" });
       updateWorkstreamStatus(orchDb, {
         workstream: "frag",
         actor: "claude-frag-coord",
         now: tDrop,
-        upsert: [
-          { id: "lane-2", section: "in_flight", text: "Lane 2" },
-          { id: "lane-3", section: "in_flight", text: "Lane 3" },
-          { id: "q-1", section: "queued", text: "Queued task 4" },
-        ],
+        upsert: inFlightUpserts,
       });
       const cCapWs = runOrchCheck(orchDb, { now: tDrop + 1000 });
+      assert.equal(cCapWs.lanes_per_ws_limit, 10);
+      assert.equal(cCapWs.lanes_per_day_limit, null);
       assert.equal(cCapWs.candidates.some((c) => c.kind === "lane"), false);
       assert.equal(cCapWs.capped_logged.length, 1);
       const recCapWs = recordOrchAction(orchDb, {
         kind: "lane",
         workstream: "frag",
-        text: "Try 4th lane",
+        text: "Try 11th lane",
         now: tDrop + 2000,
       });
       assert.equal(recCapWs.is_error, true);
       assert.equal(recCapWs.capped, true);
 
-      // 10 lanes/day cap across workstreams
+      // Unlimited daily lanes by default, plus optional custom lanesPerDay cap enforcement
       updateWorkstreamStatus(orchDb, {
         workstream: "billing",
         actor: "coord",
         now: tDrop,
         upsert: [{ id: "b-q1", section: "queued", text: "Billing task" }],
       });
-      for (let i = 0; i < LANES_PER_DAY; i++) {
-        // Use distinct workstreams so we isolate the daily cap of 10
+      const customDayCap = 12;
+      for (let i = 0; i < customDayCap; i++) {
         const wsName = `ws${i}`;
         const r = recordOrchAction(orchDb, {
           kind: "lane",
           workstream: wsName,
           text: `Start lane ${i}`,
           now: tDrop + 3000 + i,
+          lanesPerDay: customDayCap,
         });
         assert.equal(r.ok, true, `Expected lane ${i} to succeed: ${r.message}`);
       }
       const recCapDay = recordOrchAction(orchDb, {
         kind: "lane",
         workstream: "billing",
-        text: "Start 11th lane today",
+        text: "Exceed custom daily cap",
         now: tDrop + 5000,
+        lanesPerDay: customDayCap,
       });
       assert.equal(recCapDay.is_error, true);
       assert.equal(recCapDay.capped, true);
+      // With default unlimited daily cap, billing lane is still allowed!
+      const recUnlimitedDay = recordOrchAction(orchDb, {
+        kind: "lane",
+        workstream: "billing",
+        text: "Allowed under default unlimited daily cap",
+        now: tDrop + 5001,
+      });
+      assert.equal(recUnlimitedDay.ok, true);
 
       // Dead-coordinator restart (1/day cap): flip frag coordinator to dead PID (999999)
       orchDb.run("UPDATE agents SET pid = 999999 WHERE name = 'claude-frag-coord'");
@@ -1459,6 +1484,12 @@ try {
     const cliOrchCheck = await runCli(["orch", "check", "--dry-run", "--json"]);
     assert.equal(cliOrchCheck.code, 0, cliOrchCheck.stderr);
     assert.equal(typeof JSON.parse(cliOrchCheck.stdout).should_wake, "boolean");
+
+    const cliOrchCheckQuiet = await runCli(["orch", "check", "--dry-run"], {
+      X_HARNESS_DB: join(mirrorDir, "orch-quiet-cli.db"),
+    });
+    assert.equal(cliOrchCheckQuiet.code, 0, cliOrchCheckQuiet.stderr);
+    assert.equal(cliOrchCheckQuiet.stdout.trim(), "[orchestrator] Quiet (0 workstreams, 0 lanes today).");
 
     const cliOrchDigest = await runCli(["orch", "digest"]);
     assert.equal(cliOrchDigest.code, 0, cliOrchDigest.stderr);

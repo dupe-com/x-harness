@@ -61,37 +61,43 @@ Valid kinds: `note`, `report`, `decision`, `routed`, `answer`, `handback`.
 
 ## 6. Spawning Builders & Model/Harness Routing
 
-- **Stateful multi-turn builder lanes (worktree + tmux pane):** Spawn with `x-harness launch` (auto-detects active `$TMUX` session; `--mode` sets both the harness flag and `X_HARNESS_PERMISSION_MODE`, with `--permission-mode` as alias):
+- **Stateful multi-turn builder lanes (worktree + tmux pane):** Spawn with `x-harness launch` (or `work open <name> --harness <claude|agy|codex>` in `work`-managed repos; `--mode` sets both the harness flag and `X_HARNESS_PERMISSION_MODE`):
   ```bash
-  # Spawn an Antigravity (agy) builder on Gemini 4 Neon
-  x-harness launch --harness agy --model gemini-4-neon-high --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
+  # Spawn a Claude Code builder on Sonnet 5.6 or Opus 5.6
+  x-harness launch --harness claude --model sonnet --effort medium --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
 
-  # Spawn a Claude Code builder on Sonnet or Opus
-  x-harness launch --harness claude --model sonnet --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
+  # Spawn a Codex builder on GPT-6.3 Astra
+  x-harness launch --harness codex --model gpt-6.3-astra --effort high --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
+
+  # Spawn an Antigravity (agy) builder on Gemini 4 Neon (or Carbon / Helium)
+  x-harness launch --harness agy --model gemini-4-neon-high --mode auto --worktree <ws>-<task> --role builder --prompt "<brief>"
   ```
-- **Stateless one-shot reviews, audits, and plan critiques (no tmux pane needed):** Use `inbox_delegate` (defaults to read-only `permission_mode: "plan"` and delivers findings to your inbox on completion):
+- **Stateless one-shot reviews, spec critiques, and audits (no tmux pane needed):** Use `inbox_delegate` (defaults to read-only `permission_mode: "plan"` and delivers findings to your inbox on completion):
   ```
   inbox_delegate(harness: "agy", model: "gemini-4-neon-high", permission_mode: "plan", mode: "async", task: "Add-only review of PR #42...")
+  inbox_delegate(harness: "agy", model: "gemini-4-carbon-high", permission_mode: "plan", mode: "async", task: "Pre-code spec critique of technical-spec.md...")
   ```
 
-Route jobs using this canonical table:
+Route jobs using this canonical table (updated 2026-12-23):
 
-| Job | Primary | Secondary / Additive |
+| Job | Primary | Secondary / Cross-Family Route |
 | :--- | :--- | :--- |
-| **Coordination** | `claude` + Opus 5.5 | Zero-token `orch_check` scripts; Haiku 5.5 for cheap summaries |
-| **Hardest Architecture / Long Autonomous** | `claude` + Fable 5.2 | Opus 5.5; optional **additive** `agy` `gemini-4-neon-high --mode plan` critique |
-| **Planning** | `claude` + Opus 5.5 | Sonnet 5.5 |
-| **Clear-Spec Building** | `claude` + Sonnet 5.5 | `agy` `gemini-4-hydrogen-high` / Codex `gpt-6.2-sol` |
-| **Open-Ended Coding & Debugging** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high` (strong, ~½ cost, separate quota; verify parity on your repo before treating as equal) |
-| **UI & User-Facing Copy** | `claude` + Opus 5.5 / Fable 5.2 | Keeps taste work on top Claude models (`agy` only for automated visual verification if needed) |
-| **Code Review** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high --mode plan` as an **additive** 2nd pass on high-stakes PRs (never replaces or vetoes Opus) |
-| **Security Audits** | `claude` + Opus 5.5 | `agy` `gemini-4-neon-high` as an **add-only** 2nd pass (adds findings, never vetoes; especially useful on attack-surface audits to avoid Opus 4.8 attack-routing) |
-| **Large Docs & Logs (1M ctx)** | `claude` + Sonnet 5.5 | `agy` `gemini-4-hydrogen-high` / Haiku 5.5 |
+| **Orchestration & Coordination** | `claude` + Opus 5.6 (`low`/`medium`) + zero-token `orch_check` | `agy` `gemini-4-neon-high` / `gemini-4-neon-xhigh` (or `gemini-pro-orchestrator-neon`) on non-UI workstreams; Haiku 5.5 for cheap sweeps (never Carbon on frequent polling loops — ~4.7× quota burn) |
+| **Architecture & Pre-Code Spec Relay** | `claude` + Opus 5.6 (`medium`/`high`) | Parallel `plan`-mode spec critique: `codex` `gpt-6.3-astra` (`high`, <272K ctx, verifies repo types/rollout) + `agy` `gemini-4-carbon-high` (4.24% hallucination, hunts concurrency/cold-start gaps); Fable 5.2 optional for long autonomous runs |
+| **Planning** | `claude` + Opus 5.6 (`medium`/`high`) | `codex` `gpt-6.3-astra` (`high`, <272K ctx) for file-by-file migration & rollout plans; Sonnet 5.6 (`medium`) |
+| **Clear-Spec Building & Migrations** | `claude` + Sonnet 5.6 (`medium`) | `codex` `gpt-6.3-astra` (`medium`/`high`; `persistent` for bounded multi-hour test/migration loops); `agy` `gemini-helium-high` / `gemini-4-hydrogen-high`. If Sonnet `medium` struggles, escalate to **Opus 5.6 `low`/`medium`** (not Sonnet `xhigh`) |
+| **Open-Ended Coding, Multi-Bug Debugging & Rescues** | `claude` + Opus 5.6 (`medium`/`high`; `xhigh` for hardest systems, avoid `max`) | `agy` `gemini-4-neon-high` / `xhigh` (stubborn multi-bug grinder, separate `agy` subscription quota). **2-strike rescue rule:** if a builder stalls twice on the same bug, spawn a fresh cross-family lane (`codex` `gpt-6.3-astra` `xhigh` or `agy` `gemini-4-neon-xhigh`) |
+| **UI Taste & User-Facing Copy** | `claude` + Opus 5.6 (`medium`/`high`) & Sonnet 5.6 (`medium` for pixel-level CSS polish) | `codex` `gpt-6.3-astra` for responsive layout checks; `agy` `/browser` (isolated Flash subagent) or Astra/Neon video (`.mp4`) inspection for visual QA |
+| **Code Review** | `claude` + Opus 5.6 / Sonnet 5.6 (`low` effort) + required `codex` `gpt-6.3-astra` (`high`, precision-filtered) | `agy` `gemini-4-neon-high --mode plan` (on `agy` subscription quota) as an **additive** pass on high-stakes PRs |
+| **Security & Test-Completeness Audits** | `claude` + Opus 5.6 (`medium`/`high`) | `agy` `gemini-4-neon-high` (90.5% SEC-Bench Pro, strong *RSI-Audit* test-completeness auditor) or `gemini-4-carbon-high` (71.0% CWE-Bench) as an **add-only** pass; never rely on Astra alone to judge test-suite completeness |
+| **Large Docs, Logs & Repo Analysis (>272K–1M ctx)** | `claude` + Opus 5.6 / Sonnet 5.6 (`medium`) or `agy` `gemini-4-neon-high` | Mechanical sweeps: `claude` Haiku 5.5, `agy` `gemini-helium-high`, or `codex` `gpt-6-luna` (keep `gpt-6.3-astra` <272K to avoid 2× whole-request price cliff) |
 
-Review & audit rules:
+Review, rescue & builder rules:
 - Always run reviewers/auditors in a **fresh, isolated session** (never let the authoring session sign off on its own non-trivial PR).
-- A cross-family second reviewer may only **add** findings (never veto or replace Opus's primary pass).
+- A cross-family second reviewer may only **add** findings (never veto or replace the primary review).
 - Treat deterministic checks (tests, typecheck, linters) as ground truth over model opinion, and require exact `file:line` proof for blocking findings.
+- When briefing `agy` or `codex` builders on a clear plan, include: *"Make the smallest change that meets the plan; don't rewrite code that already works."*
+- **2-strike rescue rule:** When any builder fails twice on the same bug or test failure, spawn a fresh cross-family sibling lane or `inbox_delegate` task with only the repro and diff instead of burning a third anchored turn.
 
 ## 7. Going Idle (Auto-Wakeup)
 

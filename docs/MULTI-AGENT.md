@@ -31,7 +31,7 @@ Solo and builder sessions see the 12 core tools upfront (keeping `coord_*` and `
 | `coord_board` | Read or append to the workstream's append-only board log (`note`, `report`, `decision`, `routed`, `answer`, `handback`) |
 | `coord_sessions` | List live builder/coordinator sessions in a workstream with state, PR URL, and who-owes-whom status |
 | `orch_check` | Zero-token Orchestrator gate across all workstreams (30m push safety net, 60m stuck lane nudge, queued lane start under caps, dead-coordinator restart) |
-| `orch_record` | Transactionally record an Orchestrator action BEFORE acting (`<= 3` lanes/ws, `<= 10` lanes/day, `<= 1` restart/day; `denied` halts without retrying) |
+| `orch_record` | Transactionally record an Orchestrator action BEFORE acting (`<= 10` lanes/ws, `<= 1` restart/day; `denied` halts without retrying) |
 | `orch_digest` | Render a concise `<= 40`-line cross-workstream rollup digest |
 
 ### Workstream keys: `<project>/<ws>`

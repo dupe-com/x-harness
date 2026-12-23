@@ -511,7 +511,7 @@ export const ALL_TOOLS = [
   {
     name: "orch_check",
     description:
-      "Run the deterministic Orchestrator gate across all workstreams: detects 30m unpushed asks, 60m stuck in-flight lanes, idle coordinators with queued work (under 3/ws & 10/day caps), and dead coordinators with open work (<=1 restart/day). Supports offer-once + retry-once dedup.",
+      "Run the deterministic Orchestrator gate across all workstreams: detects 30m unpushed asks, 60m stuck in-flight lanes, idle coordinators with queued work (<=10 lanes/ws), and dead coordinators with open work (<=1 restart/day). Supports offer-once + retry-once dedup.",
     inputSchema: {
       type: "object",
       properties: {
@@ -526,7 +526,7 @@ export const ALL_TOOLS = [
   {
     name: "orch_record",
     description:
-      "Record an Orchestrator action BEFORE acting so hard rate caps (3 lanes/ws, 10 lanes/day, 1 restart/day) are enforced transactionally. Settles pending offers; kind='denied' settles all offers for that workstream and halts without retrying.",
+      "Record an Orchestrator action BEFORE acting so hard rate caps (10 lanes/ws, 1 restart/day) are enforced transactionally. Settles pending offers; kind='denied' settles all offers for that workstream and halts without retrying.",
     inputSchema: {
       type: "object",
       properties: {
