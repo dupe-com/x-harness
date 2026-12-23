@@ -125,6 +125,7 @@ export function buildDelegateCommand({
     case "codex": {
       const args = ["exec"];
       if (cleanModel) args.push("--model", cleanModel);
+      if (cleanEffort) args.push("-c", `model_reasoning_effort="${cleanEffort}"`);
       args.push(...modeArgs, ...extraArgs, "--", cleanTask);
       return { binary: process.env.X_HARNESS_CODEX_BIN || "codex", args };
     }

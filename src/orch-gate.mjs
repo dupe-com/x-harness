@@ -22,8 +22,8 @@ export const STUCK_AFTER_MS = 60 * 60_000;
 export const RETRY_AFTER_MS = 60 * 60_000;
 export const DEFAULT_STALE_AFTER_MS = 90 * 60_000;
 export const OFFER_TRIES = 2;
-export const LANES_PER_WS = 3;
-export const LANES_PER_DAY = 10;
+export const LANES_PER_WS = 10;
+export const LANES_PER_DAY = Infinity;
 export const DIGEST_MAX_LINES = 40;
 const OFFER_PRUNE_MS = 7 * 24 * 3600_000;
 
@@ -147,6 +147,8 @@ export function runOrchCheck(
     staleAfterMs = DEFAULT_STALE_AFTER_MS,
     timeZone = resolveTimezone(),
     dryRun = false,
+    lanesPerWs = LANES_PER_WS,
+    lanesPerDay = LANES_PER_DAY,
   } = {}
 ) {
   const today = dayKey(now, timeZone);
@@ -238,13 +240,14 @@ export function runOrchCheck(
         const key = `lane:${ws}:${nextQueued.id}`;
         const running = lanesRunning(db, ws, status);
         const dayCount = lanesToday(db, now, timeZone);
-        if (running >= LANES_PER_WS || dayCount >= LANES_PER_DAY) {
+        const hasDayCap = Number.isFinite(lanesPerDay);
+        if (running >= lanesPerWs || (hasDayCap && dayCount >= lanesPerDay)) {
           const capKey = `capped:${key}`;
           if (!offerMap.has(capKey)) {
             const why =
-              running >= LANES_PER_WS
-                ? `${running}/${LANES_PER_WS} lanes running`
-                : `${dayCount}/${LANES_PER_DAY} lanes today`;
+              running >= lanesPerWs
+                ? `${running}/${lanesPerWs} lanes running`
+                : `${dayCount}/${lanesPerDay} lanes today`;
             pendingCappedActions.push({
               capKey,
               workstream: ws,
@@ -252,12 +255,13 @@ export function runOrchCheck(
             });
           }
         } else if (canOffer(key)) {
+          const dayNote = hasDayCap ? `, ${dayCount}/${lanesPerDay} today` : "";
           candidates.push({
             key,
             kind: "lane",
             workstream: ws,
             ids: [nextQueued.id],
-            line: `lane ${ws} (${coord.name}): start queued [${nextQueued.id}] "${nextQueued.text}" (${running}/${LANES_PER_WS} running, ${dayCount}/${LANES_PER_DAY} today)`,
+            line: `lane ${ws} (${coord.name}): start queued [${nextQueued.id}] "${nextQueued.text}" (${running}/${lanesPerWs} running${dayNote})`,
           });
         }
       }
@@ -379,8 +383,8 @@ export function runOrchCheck(
     checked_iso: new Date(now).toISOString(),
     day_key: today,
     lanes_today: lanesToday(db, now, timeZone),
-    lanes_per_day_limit: LANES_PER_DAY,
-    lanes_per_ws_limit: LANES_PER_WS,
+    lanes_per_day_limit: Number.isFinite(lanesPerDay) ? lanesPerDay : null,
+    lanes_per_ws_limit: lanesPerWs,
     candidates,
     dropped,
     capped_logged: cappedLogged,
@@ -391,7 +395,16 @@ export function runOrchCheck(
 
 export function recordOrchAction(
   db,
-  { kind, workstream, text, ids = [], now = Date.now(), timeZone = resolveTimezone() } = {}
+  {
+    kind,
+    workstream,
+    text,
+    ids = [],
+    now = Date.now(),
+    timeZone = resolveTimezone(),
+    lanesPerWs = LANES_PER_WS,
+    lanesPerDay = LANES_PER_DAY,
+  } = {}
 ) {
   const cleanKind = String(kind ?? "").trim();
   if (!VALID_ORCH_RECORD_KINDS.includes(cleanKind)) {
@@ -443,11 +456,12 @@ export function recordOrchAction(
     if (cleanKind === "lane") {
       const running = lanesRunning(db, ws, status);
       const dayCount = lanesToday(db, now, timeZone);
-      if (running >= LANES_PER_WS || dayCount >= LANES_PER_DAY) {
+      const hasDayCap = Number.isFinite(lanesPerDay);
+      if (running >= lanesPerWs || (hasDayCap && dayCount >= lanesPerDay)) {
         const why =
-          running >= LANES_PER_WS
-            ? `${ws} already has ${running}/${LANES_PER_WS} lanes running`
-            : `${dayCount}/${LANES_PER_DAY} lanes started today`;
+          running >= lanesPerWs
+            ? `${ws} already has ${running}/${lanesPerWs} lanes running`
+            : `${dayCount}/${lanesPerDay} lanes started today`;
         db.run(
           `INSERT INTO orch_actions (day_key, kind, workstream, text, created_at)
            VALUES (?, 'capped', ?, ?, ?)`,

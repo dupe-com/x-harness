@@ -254,9 +254,10 @@ export function getWorkstreamStatus(db, workstream) {
 
 export function renderStatusMarkdown(status, { owner = ownerLabel() } = {}) {
   const iso = (ms) => (ms ? new Date(ms).toISOString() : "-");
+  const by = status.owner_agent ? ` by ${status.owner_agent}` : "";
   const lines = [
     `# ${status.emoji || "◆"} ${status.workstream} status`,
-    `Updated: ${status.updated_iso || new Date().toISOString()}`,
+    `Updated: ${status.updated_iso || new Date().toISOString()}${by}`,
     "",
     `## Waiting on ${owner}`,
   ];
@@ -282,25 +283,25 @@ export function renderStatusMarkdown(status, { owner = ownerLabel() } = {}) {
     lines.push("- none");
   } else {
     for (const i of status.sections.in_flight) {
-      lines.push(`- [${i.id}] ${i.text} · since ${iso(i.since_at)} · progress ${iso(i.progress_at)}`);
+      lines.push(`- [${i.id}] ${i.text} · progress ${iso(i.progress_at ?? i.since_at)}`);
     }
   }
 
-  lines.push("", "## Queued");
+  lines.push("", "## Queued / next");
   if (status.sections.queued.length === 0) {
     lines.push("- none");
   } else {
     for (const i of status.sections.queued) {
-      lines.push(`- [${i.id}] ${i.text} · since ${iso(i.since_at)}`);
+      lines.push(`- ${i.text}`);
     }
   }
 
-  lines.push("", "## Done");
+  lines.push("", "## Done since last rollup");
   if (status.sections.done.length === 0) {
     lines.push("- none");
   } else {
     for (const i of status.sections.done) {
-      lines.push(`- [${i.id}] ${i.text} · since ${iso(i.since_at)}`);
+      lines.push(`- ${i.text}`);
     }
   }
 

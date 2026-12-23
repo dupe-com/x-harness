@@ -25,11 +25,14 @@ x-harness launch \
 Examples:
 
 ```bash
-# Spawn an Antigravity (agy) session on Gemini 4 Neon in the current tmux session
+# Spawn an Antigravity (agy) session on Gemini 4 Neon (or Carbon / Helium) in the current tmux session
 x-harness launch --harness agy --model gemini-4-neon-high --worktree chat-review --role builder --mode plan --prompt "Audit PR #42 and report findings to claude-chat-coord"
 
-# Spawn a Claude Code builder on Opus
-x-harness launch --harness claude --model opus --worktree chat-auth --role builder --prompt "Implement OAuth callback flow per spec"
+# Spawn a Codex builder on GPT-6.3 Astra
+x-harness launch --harness codex --model gpt-6.3-astra --effort high --worktree chat-migrate --role builder --mode auto --prompt "Migrate retailer schema per approved spec"
+
+# Spawn a Claude Code builder on Sonnet 5.6 or Opus 5.6
+x-harness launch --harness claude --model sonnet --effort medium --worktree chat-auth --role builder --prompt "Implement OAuth callback flow per spec"
 ```
 
 What this does automatically:

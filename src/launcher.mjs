@@ -183,6 +183,7 @@ export function buildHarnessCommand({ harness, prompt, model, effort, mode, extr
         binary: process.env.X_HARNESS_CODEX_BIN || "codex",
         args: [
           ...(m ? ["--model", m] : []),
+          ...(eff ? ["-c", `model_reasoning_effort="${eff}"`] : []),
           ...modeArgs,
           ...extraArgs,
           ...(prompt ? [prompt] : []),

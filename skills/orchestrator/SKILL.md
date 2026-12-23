@@ -34,7 +34,7 @@ x-harness orch check --json
 What the gate checks automatically:
 - **30m safety-net push**: `waiting` or `broken` items open >= 30 minutes with no `pushed_at`.
 - **60m stuck lane nudge**: `in_flight` lanes with no `progress_at` change for >= 60 minutes (when coordinator is online).
-- **Queued lane start**: idle online coordinator with a `queued` item, subject to `<= 3` active lanes per workstream and `<= 10` new lanes per day.
+- **Queued lane start**: idle online coordinator with a `queued` item, subject to `<= 10` active lanes per workstream.
 - **Dead-coordinator restart**: coordinator went offline since the previous check with open work remaining, subject to `<= 1` restart per workstream per day.
 - **Offer-once + retry-once**: an unrecorded offer is retried once after 60 minutes, then dropped with a digest `note`.
 
@@ -58,12 +58,12 @@ Always call `orch_record` **before** taking any action so SQLite enforces hard c
 
 ## 5. Fleet Topology & Model Routing
 
-- **Orchestrator & Coordinators:** Default to **Claude Code + Opus 5.5** (`orch_check` zero-token scripts for polling; Haiku 5.5 for cheap summaries).
-- **Cross-Harness Builders:** Coordinators follow the canonical routing table in the `coordinator` skill — using **Sonnet 5.5** (or `agy` `gemini-4-hydrogen-high`) for clear-spec builds, **Opus 5.5** (with `agy` `gemini-4-neon-high` as a strong ~½-cost / separate-quota secondary) for open-ended coding/debugging, **Fable 5.2** for hardest architecture / long autonomous runs, and **Claude (Opus 5.5 / Fable 5.2)** for UI & user-facing copy.
-- **Additive Cross-Family Review & Security Audits:** **Opus 5.5 stays the primary code reviewer and security auditor.** On high-stakes PRs or attack-surface security audits, route an **add-only** second pass to `agy` (`gemini-4-neon-high`, read-only `permission_mode: "plan"`) via `inbox_delegate` (no tmux pane needed; adds findings only — never replaces or vetoes Opus).
-- **Restarting a Dead Coordinator:** After `orch_record(kind: "restart", workstream: "<ws>", ...)`, relaunch with:
+- **Orchestrator & Coordinators:** Default to **Claude Code + Opus 5.6 (`low`/`medium`)** (`orch_check` zero-token scripts for polling; Haiku 5.5 for cheap summaries), with **Antigravity (`agy` + `gemini-4-neon-high` / `gemini-pro-orchestrator-neon`)** supported as a live workstream Coordinator on non-UI workstreams (never use `gemini-4-carbon` on frequent polling loops due to ~4.7× quota burn).
+- **Cross-Harness Builders:** Coordinators follow the canonical routing table in the `coordinator` skill — using **Sonnet 5.6 (`medium`)** (escalating to **Opus 5.6 `low`/`medium`**, not Sonnet `xhigh`), **Codex `gpt-6.3-astra`** (`medium`/`high`, or `persistent` for bounded multi-hour test/migration loops), or **`agy` `gemini-helium-high` / `gemini-4-hydrogen-high`** for clear-spec builds and migrations; **Opus 5.6 (`medium`/`high`)** and **`agy` `gemini-4-neon-high` / `xhigh`** for open-ended coding and multi-bug grinding (with a **2-strike cross-family rescue** on stalled bugs); and **Claude (Opus 5.6 / Sonnet 5.6)** for UI taste and user-facing copy.
+- **Additive Cross-Family Review, Spec Relays & Security Audits:** **Opus 5.6 / Sonnet 5.6 (`low`)** plus required **Codex `gpt-6.3-astra` (`high`)** handle routine logic reviews. On major specs, high-stakes PRs, security audits, or test-completeness checks, route an **add-only** pass to `agy` (`gemini-4-neon-high` or `gemini-4-carbon-high`, read-only `permission_mode: "plan"`) on the Antigravity subscription quota via `inbox_delegate` (adds findings only — never vetoes).
+- **Restarting a Dead Coordinator:** After `orch_record(kind: "restart", workstream: "<ws>", ...)`, relaunch on the workstream's configured harness (`claude` or `agy`):
   ```bash
-  x-harness launch --harness claude --role coordinator --workstream <ws> --cwd <repo-path>
+  x-harness launch --harness <claude|agy> --role coordinator --workstream <ws> --cwd <repo-path>
   ```
 
 ## 6. Handing Off Full Lanes (`/handoff all`)
