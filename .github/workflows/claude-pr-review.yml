@@ -105,7 +105,9 @@ jobs:
           base_file() { gh api -X GET "repos/$REPO/contents/$1" -f ref="$BASE_REF" -H "Accept: application/vnd.github.raw"; }
           body() { awk 'NR==1 && $0!="---"{fm=2} fm>=2{print; next} /^---$/{fm++}'; }
           {
-            if ! base_file .github/copilot-instructions.md 2>/dev/null; then
+            if base_inst=$(base_file .github/copilot-instructions.md 2>/dev/null); then
+              printf '%s\n' "$base_inst"
+            else
               printf 'No review instructions on %s yet. Report confirmed correctness, safety and security problems only.\n' "$BASE_REF"
             fi
             if names_json=$(gh api -X GET "repos/$REPO/contents/.github/instructions" -f ref="$BASE_REF" 2>/dev/null); then
