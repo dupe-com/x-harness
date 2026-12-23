@@ -44,8 +44,8 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       REPO: ${{ github.repository }}
       MARKER: "<!-- claude-pr-review -->"
-      SONNET_MODEL: claude-sonnet-5-5
-      OPUS_MODEL: claude-opus-5-5
+      SONNET_MODEL: claude-sonnet-5-6
+      OPUS_MODEL: claude-opus-5-6
       MIN_LINES: "20"
       OPUS_MIN_LINES: "500"
       ADDITIONS: ${{ github.event.pull_request.additions }}
@@ -172,6 +172,7 @@ jobs:
           classify_inline_comments: "false"
           claude_args: |
             --model ${{ steps.gate.outputs.model }}
+            --effort low
             --max-turns 50
             --allowedTools Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment
             --disallowedTools Bash,Read(./.git/**)
