@@ -13,6 +13,7 @@ import {
   computeWaitingStatus,
   detectGitContext,
   detectTmuxTarget,
+  findTmuxPaneByPid,
   findUniqueTmuxPaneForHarness,
   inferRole,
   inferWorkstreamKey,
@@ -321,19 +322,25 @@ export function createInboxSession(db, opts = {}) {
     opts.project !== undefined
       ? opts.project
       : projectOf(cwd, gitCtx.gitCommonDir) ?? (opts.worktreeRoot ? projectOf(opts.worktreeRoot) : null);
-  const resolveCodexTmuxTarget = (targetHarness, targetCwd, excludeName = null) => {
+  const resolveCodexTmuxTarget = (targetHarness, targetCwd, excludeName = null, targetPid = null) => {
+    const claimIfUnheld = (candidate) => {
+      if (!candidate) return null;
+      const holder = db
+        .all("SELECT name, pid FROM agents WHERE tmux_target = ?", candidate)
+        .find((r) => isPidAlive(r.pid) && r.name !== excludeName);
+      return holder ? null : candidate;
+    };
+    if (targetPid && targetHarness) {
+      const byPid = claimIfUnheld(findTmuxPaneByPid({ harness: targetHarness, pid: targetPid }));
+      if (byPid) return byPid;
+    }
     if (String(targetHarness || "").toLowerCase() !== "codex" || !targetCwd) return null;
-    // Only match when unambiguous: at most one other online codex agent in this cwd
+    // Only match by cwd when unambiguous: at most one other online codex agent in this cwd
     const peers = db
       .all("SELECT name, pid, tmux_target FROM agents WHERE harness = 'codex' AND cwd = ?", targetCwd)
       .filter((r) => isPidAlive(r.pid) && r.name !== excludeName);
     if (peers.length > 0) return null;
-    const candidate = findUniqueTmuxPaneForHarness({ harness: "codex", cwd: targetCwd });
-    if (!candidate) return null;
-    const holder = db
-      .all("SELECT name, pid FROM agents WHERE tmux_target = ?", candidate)
-      .find((r) => isPidAlive(r.pid) && r.name !== excludeName);
-    return holder ? null : candidate;
+    return claimIfUnheld(findUniqueTmuxPaneForHarness({ harness: "codex", cwd: targetCwd }));
   };
   const resolveCodexTerminalTarget = (targetHarness, targetCwd, excludeName = null) => {
     if (String(targetHarness || "").toLowerCase() !== "codex" || !targetCwd) return null;
@@ -351,7 +358,7 @@ export function createInboxSession(db, opts = {}) {
   const tmuxTarget =
     opts.tmuxTarget !== undefined
       ? opts.tmuxTarget
-      : detectTmuxTarget() || resolveCodexTmuxTarget(harness, cwd);
+      : detectTmuxTarget() || resolveCodexTmuxTarget(harness, cwd, null, pid);
   const terminalTarget =
     opts.terminalTarget !== undefined
       ? opts.terminalTarget
@@ -976,7 +983,7 @@ export function createInboxSession(db, opts = {}) {
       cleanDeliverMode !== "passive" &&
       process.env.X_HARNESS_NO_AUTO_WAKE !== "1"
     ) {
-      const discovered = resolveCodexTmuxTarget(recipientRow.harness, recipientRow.cwd, recipientRow.name);
+      const discovered = resolveCodexTmuxTarget(recipientRow.harness, recipientRow.cwd, recipientRow.name, recipientRow.pid);
       if (discovered) {
         recipientTmuxTarget = discovered;
         try {
