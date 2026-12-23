@@ -18,7 +18,7 @@ import {
 } from "./core.mjs";
 import { ensureWorktree, mapHarnessModeArgs, VALID_HARNESSES } from "./launcher.mjs";
 import { findUniqueTerminalTargetForHarness, nudgeTerminalTarget } from "./wake.mjs";
-import { findUniqueTmuxPaneForHarness } from "./workstream.mjs";
+import { findTmuxPaneByPid, findUniqueTmuxPaneForHarness } from "./workstream.mjs";
 
 const MAX_CAPTURE_BYTES = 256 * 1024;
 const MAX_WAIT_SECONDS = 110;
@@ -285,25 +285,33 @@ function deliverCompletionToParent(db, row, { resultText, errorText, status, exe
   if (parent.watcher_pid && isPidAlive(parent.watcher_pid)) return;
   let parentTmuxTarget = parent.tmux_target || null;
   let parentTerminalTarget = parent.terminal_target || null;
-  if (!parentTmuxTarget && !parentTerminalTarget && String(parent.harness || "").toLowerCase() === "codex" && parent.cwd) {
-    const peers = db
-      .all("SELECT name, pid FROM agents WHERE harness = 'codex' AND cwd = ?", parent.cwd)
-      .filter((r) => isPidAlive(r.pid) && r.name !== parent.name);
-    if (peers.length === 0) {
-      const candidate = findUniqueTmuxPaneForHarness({ harness: "codex", cwd: parent.cwd });
-      if (candidate) {
-        const holder = db
-          .all("SELECT name, pid FROM agents WHERE tmux_target = ?", candidate)
-          .find((r) => isPidAlive(r.pid) && r.name !== parent.name);
-        if (!holder) {
-          parentTmuxTarget = candidate;
-          try {
-            db.run("UPDATE agents SET tmux_target = ? WHERE name = ? AND tmux_target IS NULL", candidate, parent.name);
-          } catch {
-            // Best-effort backfill
-          }
+  if (!parentTmuxTarget && !parentTerminalTarget && parent.pid) {
+    let candidate = findTmuxPaneByPid({ harness: parent.harness, pid: parent.pid });
+    if (!candidate && String(parent.harness || "").toLowerCase() === "codex" && parent.cwd) {
+      const peers = db
+        .all("SELECT name, pid FROM agents WHERE harness = 'codex' AND cwd = ?", parent.cwd)
+        .filter((r) => isPidAlive(r.pid) && r.name !== parent.name);
+      if (peers.length === 0) {
+        candidate = findUniqueTmuxPaneForHarness({ harness: "codex", cwd: parent.cwd });
+      }
+    }
+    if (candidate) {
+      const holder = db
+        .all("SELECT name, pid FROM agents WHERE tmux_target = ?", candidate)
+        .find((r) => isPidAlive(r.pid) && r.name !== parent.name);
+      if (!holder) {
+        parentTmuxTarget = candidate;
+        try {
+          db.run("UPDATE agents SET tmux_target = ? WHERE name = ? AND tmux_target IS NULL", candidate, parent.name);
+        } catch {
+          // Best-effort backfill
         }
-      } else {
+      }
+    } else if (String(parent.harness || "").toLowerCase() === "codex" && parent.cwd) {
+      const peers = db
+        .all("SELECT name, pid FROM agents WHERE harness = 'codex' AND cwd = ?", parent.cwd)
+        .filter((r) => isPidAlive(r.pid) && r.name !== parent.name);
+      if (peers.length === 0) {
         const termCandidate = findUniqueTerminalTargetForHarness({ harness: "codex", cwd: parent.cwd });
         if (termCandidate) {
           const holder = db

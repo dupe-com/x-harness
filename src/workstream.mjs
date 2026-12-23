@@ -276,6 +276,78 @@ export function isPaneVerifiedForAgent({ harness, pid, paneCommand, panePid, run
 }
 
 /**
+ * Deterministic PID-ancestry tmux-pane lookup for harnesses whose MCP server runs
+ * inside a tmux pane with `$TMUX` / `$TMUX_PANE` stripped from its subprocess env
+ * (notably Codex CLI spawned via `work open` / `work start`, where tmux may report
+ * `pane_current_command=zsh` and `pane_current_path` at the repo root rather than
+ * the worktree `cwd`).
+ * Walks `pid`'s parent chain up to a live tmux pane's `#{pane_pid}` and verifies
+ * that the pane is actively running `harness` in the foreground.
+ */
+export function findTmuxPaneByPid({ harness, pid, runner = spawnSync } = {}) {
+  if (process.env.X_HARNESS_NO_TMUX_DISCOVERY === "1") return null;
+  const child = Number(pid);
+  if (!harness || !Number.isInteger(child) || child <= 1) return null;
+  try {
+    const tmuxRes = runner(
+      "tmux",
+      ["list-panes", "-a", "-F", "#{session_name}:#{window_id}.#{pane_id}\t#{pane_current_command}\t#{pane_pid}"],
+      { encoding: "utf8", timeout: 800 }
+    );
+    if (tmuxRes.status !== 0 || !tmuxRes.stdout) return null;
+    const panesByPid = new Map();
+    for (const line of tmuxRes.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [target, paneCommand, panePidRaw] = line.split("\t");
+      const panePid = Number(panePidRaw);
+      if (!target || !Number.isInteger(panePid) || panePid <= 1) continue;
+      panesByPid.set(panePid, { target: target.trim(), paneCommand: (paneCommand || "").trim() });
+    }
+    if (panesByPid.size === 0) return null;
+
+    const psRes = runner("ps", ["-ww", "-eo", "pid=,ppid=,stat=,args="], {
+      encoding: "utf8",
+      timeout: 1000,
+    });
+    if (psRes.status !== 0 || !psRes.stdout) return null;
+    const procs = new Map();
+    for (const line of psRes.stdout.split(/\r?\n/)) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+      if (m) {
+        procs.set(Number(m[1]), { ppid: Number(m[2]), stat: m[3], args: m[4] });
+      }
+    }
+
+    const chain = [];
+    const visited = new Set();
+    let cur = child;
+    for (let depth = 0; depth < 16 && cur > 1 && !visited.has(cur); depth++) {
+      visited.add(cur);
+      const info = procs.get(cur);
+      if (info) chain.push({ pid: cur, ...info });
+      const pane = panesByPid.get(cur);
+      if (pane) {
+        if (matchesHarnessForegroundCommand(harness, pane.paneCommand)) return pane.target;
+        const cleanCmd = normalizeCommandBasename(pane.paneCommand);
+        const allowAncestryFallback = !cleanCmd || SHELL_COMMANDS.has(cleanCmd) || RUNTIME_WRAPPERS.has(cleanCmd);
+        if (
+          allowAncestryFallback &&
+          chain.some((p) => p.stat.includes("+") && !p.stat.includes("T") && matchesHarnessProcessCommand(harness, p.args))
+        ) {
+          return pane.target;
+        }
+        return null;
+      }
+      if (!info) break;
+      cur = info.ppid;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Fallback tmux-pane lookup for harnesses whose MCP server runs in a detached daemon
  * without `$TMUX` / `$TMUX_PANE` (notably Codex's `app-server-daemon`).
  * Queries `tmux list-panes -a` (which talks to the user's default tmux socket even

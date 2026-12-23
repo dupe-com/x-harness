@@ -134,6 +134,7 @@ import {
   bareNameShared,
   bucketForAgent,
   extractTmuxPaneId,
+  findTmuxPaneByPid,
   findUniqueTmuxPaneForHarness,
   groupAgentsByBucket,
   hasUserDraftInPane,
@@ -5377,6 +5378,62 @@ try {
         );
       } finally {
         rmSync(paneDir, { recursive: true, force: true });
+      }
+    }
+    // 8. findTmuxPaneByPid walks PID ancestry to find an exact pane even when pane_current_command=zsh
+    {
+      const pidTreeRunner = (cmd) => {
+        if (cmd === "tmux") {
+          return {
+            status: 0,
+            stdout: [
+              "dev:@1257.%2009\tzsh\t59570",
+              "dev:@219.%1653\tcodex\t48162",
+              "dev:@1.%99\tvim\t77000",
+            ].join("\n"),
+          };
+        }
+        if (cmd === "ps") {
+          return {
+            status: 0,
+            stdout: [
+              "59570 4128 Ss+ zsh",
+              "60689 59570 S+ /opt/codex/bin/codex --model gpt-6.3-astra",
+              "69963 60689 S /usr/local/bin/node /Users/ramin/Work/x-harness/bin/x-harness.mjs serve",
+              "48162 4128 Ss+ /opt/codex/bin/codex --model gpt-6.3-astra",
+              "58822 48162 S /usr/local/bin/node /Users/ramin/Work/x-harness/bin/x-harness.mjs serve",
+              "77000 4128 Ss+ vim",
+              "77001 77000 S+ /opt/codex/bin/codex",
+              "77002 77001 S /usr/local/bin/node /Users/ramin/Work/x-harness/bin/x-harness.mjs serve",
+              "88001 59570 T /opt/codex/bin/codex --stopped",
+              "88002 88001 S /usr/local/bin/node /Users/ramin/Work/x-harness/bin/x-harness.mjs serve",
+              "99001 1 S /opt/codex/bin/codex --detached",
+              "99002 99001 S /usr/local/bin/node /Users/ramin/Work/x-harness/bin/x-harness.mjs serve",
+            ].join("\n"),
+          };
+        }
+        return { status: 1, stdout: "" };
+      };
+      // MCP server -> foreground codex -> zsh pane_pid: resolves exact pane
+      assert.equal(findTmuxPaneByPid({ harness: "codex", pid: 69963, runner: pidTreeRunner }), "dev:@1257.%2009");
+      // MCP server -> codex running directly as pane_pid: resolves exact pane
+      assert.equal(findTmuxPaneByPid({ harness: "codex", pid: 58822, runner: pidTreeRunner }), "dev:@219.%1653");
+      // Wrong harness does not match codex foreground process
+      assert.equal(findTmuxPaneByPid({ harness: "claude", pid: 69963, runner: pidTreeRunner }), null);
+      // Unrelated TUI (vim) is rejected
+      assert.equal(findTmuxPaneByPid({ harness: "codex", pid: 77002, runner: pidTreeRunner }), null);
+      // Ctrl-Z stopped codex under zsh is rejected
+      assert.equal(findTmuxPaneByPid({ harness: "codex", pid: 88002, runner: pidTreeRunner }), null);
+      // Detached process (parent PID 1, not under any tmux pane) returns null
+      assert.equal(findTmuxPaneByPid({ harness: "codex", pid: 99002, runner: pidTreeRunner }), null);
+      // Respects X_HARNESS_NO_TMUX_DISCOVERY=1
+      const prevNoTmux = process.env.X_HARNESS_NO_TMUX_DISCOVERY;
+      process.env.X_HARNESS_NO_TMUX_DISCOVERY = "1";
+      try {
+        assert.equal(findTmuxPaneByPid({ harness: "codex", pid: 69963, runner: pidTreeRunner }), null);
+      } finally {
+        if (prevNoTmux === undefined) delete process.env.X_HARNESS_NO_TMUX_DISCOVERY;
+        else process.env.X_HARNESS_NO_TMUX_DISCOVERY = prevNoTmux;
       }
     }
   }
