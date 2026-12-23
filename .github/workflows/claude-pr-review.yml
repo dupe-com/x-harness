@@ -105,8 +105,14 @@ jobs:
           base_file() { gh api -X GET "repos/$REPO/contents/$1" -f ref="$BASE_REF" -H "Accept: application/vnd.github.raw"; }
           body() { awk 'NR==1 && $0!="---"{fm=2} fm>=2{print; next} /^---$/{fm++}'; }
           {
-            base_file .github/copilot-instructions.md
-            names=$(gh api -X GET "repos/$REPO/contents/.github/instructions" -f ref="$BASE_REF" --jq '.[].name | select(endswith(".instructions.md"))' 2>/dev/null || true)
+            if ! base_file .github/copilot-instructions.md 2>/dev/null; then
+              printf 'No review instructions on %s yet. Report confirmed correctness, safety and security problems only.\n' "$BASE_REF"
+            fi
+            if names_json=$(gh api -X GET "repos/$REPO/contents/.github/instructions" -f ref="$BASE_REF" 2>/dev/null); then
+              names=$(printf '%s\n' "$names_json" | jq -r 'if type == "array" then .[].name | select(endswith(".instructions.md")) else empty end')
+            else
+              names=""
+            fi
             for name in $names; do
               text=$(base_file ".github/instructions/$name")
               glob=$(printf '%s\n' "$text" | sed -n '/^applyTo:/{s/^applyTo:[[:space:]]*//;p;q;}' | tr -d "\"'")
