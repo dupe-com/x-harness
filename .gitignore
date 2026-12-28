@@ -14,3 +14,4 @@ site/next-env.d.ts
 .autofix-resolve-logic.txt
 .autofix-logic-context.md
 .fixreview-log.json
+.omx/
