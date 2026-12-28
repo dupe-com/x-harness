@@ -35,7 +35,7 @@ git symbolic-ref --quiet --short refs/remotes/origin/HEAD          # default bra
 git status --porcelain=v1 -b
 git stash list
 git worktree list --porcelain
-git status --porcelain=v1 --ignored=matching                       # "!!" lines: ignored files
+git status --porcelain=v1 --ignored=traditional --untracked-files=all  # "!!" lines: ignored files
 x-harness handoff status --cwd "<the folder this session started in>"  # start folder's handoff note, not shell cwd
 ```
 
@@ -173,7 +173,7 @@ the same step. Never stop a program this session did not start.
 
 After the yes:
 
-1. Run `git status --porcelain --ignored=matching` and the live-session check from step 1 once
+1. Run `git status --porcelain --ignored=traditional --untracked-files=all` and the live-session check from step 1 once
    more, right before removing anything. Another session may have started here while the user was
    deciding. If anything changed (including a new ignored file that cannot be rebuilt), or a
    session now shows up, or `lsof` is missing, stop and report it.
