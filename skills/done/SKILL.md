@@ -35,7 +35,7 @@ git symbolic-ref --quiet --short refs/remotes/origin/HEAD          # default bra
 git status --porcelain=v1 -b
 git stash list
 git worktree list --porcelain
-git status --porcelain=v1 --ignored=traditional --untracked-files=all  # "!!" lines: ignored files
+git status --porcelain=v1 --ignored=matching                       # "!!" lines: ignored files
 x-harness handoff status --cwd "<the folder this session started in>"  # start folder's handoff note, not shell cwd
 ```
 
@@ -100,6 +100,9 @@ Read the facts like this:
   them. Leave out folders that can be rebuilt (`node_modules/`, `dist/`, `build/`, `.next/`,
   `.turbo/`, `coverage/`, caches). Anything left, such as `.env.local`, local config or data
   files, is not a blocker, but it must be named in the cleanup question in step 4.
+  Keep `--ignored=matching`, which prints one line per ignored folder. Adding
+  `--untracked-files=all` prints every file inside `node_modules/` (589,904 lines in one large
+  repo), and the cut-off output can hide the `.env.local` this check is for.
 - **Handoff note**: if this session wrote one and `x-harness handoff status` shows it not yet picked
   up, the next session will continue from it. That is fine, not a blocker.
 
@@ -173,7 +176,7 @@ the same step. Never stop a program this session did not start.
 
 After the yes:
 
-1. Run `git status --porcelain --ignored=traditional --untracked-files=all` and the live-session check from step 1 once
+1. Run `git status --porcelain --ignored=matching` and the live-session check from step 1 once
    more, right before removing anything. Another session may have started here while the user was
    deciding. If anything changed (including a new ignored file that cannot be rebuilt), or a
    session now shows up, or `lsof` is missing, stop and report it.
