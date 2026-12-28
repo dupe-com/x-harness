@@ -176,9 +176,11 @@ the same step. Never stop a program this session did not start.
 
 After the yes (or right away with `/done clean`):
 
-1. Run `git status --porcelain` and the live-session check from step 1 once more, right before
-   removing anything. Another session may have started here while the user was deciding. If
-   anything changed, or a session now shows up, or `lsof` is missing, stop and report it.
+1. Run `git status --porcelain`, `git status --porcelain=v1 --ignored=matching`, and the
+   live-session check from step 1 once more, right before removing anything. Another session may
+   have started here while the user was deciding. If anything changed, a new non-rebuildable
+   ignored file or folder shows up (same filtering as step 1), a session now shows up, or `lsof` is
+   missing, stop and report it.
 2. Find the main checkout: the first `worktree` line of `git worktree list --porcelain`. From
    here on, run every git command as `git -C <main checkout> ...`. Once the worktree is removed,
    the shell is left in a deleted folder and a plain `git` command fails with "Unable to read
