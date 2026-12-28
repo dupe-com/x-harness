@@ -17,9 +17,9 @@ There are three possible answers:
 - **Not safe to exit.** Exiting or cleaning up now would lose work. Say what and how to save it.
 
 `/done clean` means the user has already said yes to cleanup: skip the question in step 4, but only
-when the answer is **Finished** and every check in step 4 passes. One exception: if cleanup would
-delete ignored files that cannot be rebuilt (step 1), still ask, because the user may not know they
-are there.
+when the answer is **Finished** and every check in step 4 passes. Ignored files such as
+`.env.local` are not a reason to ask: every worktree has its own (custom ports, local settings),
+and they go with the worktree. Name them in the closing line instead.
 
 ## 1. Gather the facts (run these in parallel)
 
@@ -99,7 +99,8 @@ Read the facts like this:
 - **Ignored files** (`!!` lines): `git status` never shows them, but removing the worktree deletes
   them. Leave out folders that can be rebuilt (`node_modules/`, `dist/`, `build/`, `.next/`,
   `.turbo/`, `coverage/`, caches). Anything left, such as `.env.local`, local config or data
-  files, is not a blocker, but it must be named in the cleanup question in step 4.
+  files, is not a blocker. Name it in the cleanup question in step 4 or, with `/done clean`, in
+  the closing line.
   Keep `--ignored=matching`, which prints one line per ignored folder. Adding
   `--untracked-files=all` prints every file inside `node_modules/` (589,904 lines in one large
   repo), and the cut-off output can hide the `.env.local` this check is for.
@@ -163,8 +164,7 @@ Before cleanup, all of these must hold. If one fails, do not clean up; say which
 - `git fetch origin` succeeded, so the remote facts are current.
 - The live-session check ran (`lsof` exists) and found no other session in this worktree.
 
-**Ask once,** naming exactly what will go. Skip the question only if the user typed `/done clean`
-and step 1 found no ignored files that cannot be rebuilt:
+**Ask once,** naming exactly what will go, unless the user typed `/done clean`:
 
 > Remove the worktree `<path>` and delete the local branch `<branch>`? This also deletes these
 > ignored files: `apps/api/.env.local`.
@@ -174,12 +174,11 @@ Leave out the last sentence if step 1 found no such ignored files.
 Stop any program this session started that is still running (by its own task or process id) in
 the same step. Never stop a program this session did not start.
 
-After the yes:
+After the yes (or right away with `/done clean`):
 
-1. Run `git status --porcelain --ignored=matching` and the live-session check from step 1 once
-   more, right before removing anything. Another session may have started here while the user was
-   deciding. If anything changed (including a new ignored file that cannot be rebuilt), or a
-   session now shows up, or `lsof` is missing, stop and report it.
+1. Run `git status --porcelain` and the live-session check from step 1 once more, right before
+   removing anything. Another session may have started here while the user was deciding. If
+   anything changed, or a session now shows up, or `lsof` is missing, stop and report it.
 2. Find the main checkout: the first `worktree` line of `git worktree list --porcelain`. From
    here on, run every git command as `git -C <main checkout> ...`. Once the worktree is removed,
    the shell is left in a deleted folder and a plain `git` command fails with "Unable to read
@@ -205,8 +204,8 @@ After the yes:
 5. Leave the remote branch alone. GitHub usually deletes it on merge, and deleting it by hand is
    not part of this skill.
 
-End with one line: what was removed, and that the user can now exit the session (`/exit` in Claude
-Code). Do not start other work after this: the session's folder is gone.
+End with one line: what was removed (including any ignored files named in step 1), and that the
+user can now exit the session (`/exit` in Claude Code). Do not start other work after this: the session's folder is gone.
 
 ## Hard rules
 
@@ -216,5 +215,3 @@ Code). Do not start other work after this: the session's folder is gone.
 - Never push, merge, or close a PR from this skill.
 - Never close, stop or message another session. If one is using this folder, say so and leave it.
 - Never clean up when the answer is not **Finished**, even with `/done clean`.
-- Never delete ignored files that cannot be rebuilt without naming them and getting a yes, even
-  with `/done clean`.
