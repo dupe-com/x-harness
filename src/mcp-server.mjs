@@ -657,7 +657,11 @@ function runSessionSearch(args, harness) {
   argv.push("--", String(args.query ?? ""));
   return new Promise((done, fail) => {
     execFile(process.execPath, argv, { maxBuffer: 32 * 1024 * 1024, timeout: 55_000 }, (err, stdout, stderr) => {
-      if (err) return fail(new Error(String(stderr).split("\n")[0] || err.message));
+      if (err) {
+        // Progress goes to stderr as well, so skip it to reach the reason.
+        const reason = String(stderr).split("\n").find((l) => l.trim() && !l.startsWith("Reading session logs:"));
+        return fail(new Error(reason || (err.killed ? "session search timed out" : err.message)));
+      }
       try {
         done(JSON.parse(stdout));
       } catch (parseErr) {

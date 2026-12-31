@@ -401,6 +401,12 @@ try {
     assert.ok(!res.results.some((r) => r.session_id === codexId));
   }
 
+  // --- Every ~/.claude* account, however it is named ---
+  {
+    put(claudeLog("claude-two", WORK, ".claude2"), [typed("sandpiper")]);
+    assert.equal((await search("sandpiper")).results[0].resume, `cd ${WORK} && CLAUDE_CONFIG_DIR=${join(HOME, ".claude2")} claude --resume claude-two`);
+  }
+
   // --- One long session does not crowd out the others ---
   {
     put(claudeLog("long"), Array.from({ length: 2500 }, (_, i) => typed(`magpie ${i}`)));
@@ -567,6 +573,22 @@ try {
     const bad = cli(["call", "session_search", JSON.stringify({ query: "x", days: "soon" })]);
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /--days must be/);
+
+    // A failure after progress lines still reports the failure. The stub stands in for `node`.
+    if (process.platform !== "win32") {
+      const { createToolDispatcher } = await import("../src/mcp-server.mjs");
+      const stub = join(TMP, "slow-node");
+      writeFileSync(stub, "#!/bin/sh\necho 'Reading session logs: 12% (1 of 9 logs, 2s)' >&2\necho 'Search failed: disk is full' >&2\nexit 1\n");
+      chmodSync(stub, 0o755);
+      const call = createToolDispatcher(null, { touchSelf() {}, whoami: () => ({ harness: "codex" }) });
+      const node = process.execPath;
+      process.execPath = stub;
+      try {
+        await assert.rejects(call("session_search", { query: "x" }), { message: "Search failed: disk is full" });
+      } finally {
+        process.execPath = node;
+      }
+    }
   }
 
   // --- /confused uses the same parser ---

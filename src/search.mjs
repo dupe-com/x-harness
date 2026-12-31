@@ -225,7 +225,7 @@ export function listSessionLogs({ home = homedir(), env = process.env } = {}) {
   // Several account folders can share one projects/ through a symlink. ~/.claude goes first, so a
   // shared log gets the plain resume command.
   const main = join(home, ".claude");
-  const accounts = listDir(home).map((e) => e.name).filter((n) => n.startsWith(".claude-")).sort();
+  const accounts = listDir(home).map((e) => e.name).filter((n) => n.startsWith(".claude") && n !== ".claude").sort();
   const roots = [main, ...accounts.map((n) => join(home, n))];
   if (env.CLAUDE_CONFIG_DIR) roots.push(resolve(env.CLAUDE_CONFIG_DIR));
   for (const root of roots) {
