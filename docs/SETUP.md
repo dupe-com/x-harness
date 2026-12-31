@@ -24,6 +24,8 @@ Both `x-harness statusline` and the Claude Code `context-coach` mod read the sam
    ```
 3. Defaults: `200000` (yellow) and `300000` (red)
 
+`context.autoHandoffPercent` in the same file (or `X_HARNESS_CONTEXT_AUTO_HANDOFF`) turns on the `context-coach` mod's [auto handoff](../mods/context-coach/README.md#auto-handoff-off-by-default). Claude Code only: Codex and agy ignore it. It is off unless set.
+
 ### Agents that need you: blocked / done state and iTerm alerts (Claude Code, tmux)
 
 When a Claude Code session waits at a permission prompt, or finishes a turn while you are looking at another pane, x-harness marks it and tells you:
@@ -237,7 +239,7 @@ same names, so `/code-review` works the same way in every harness, and they carr
 ## Mods (Claude Code Plugins)
 
 ### `context-coach` *(Claude Code only)*
-- **What it does:** Warns once when a session crosses your shared yellow (`200K`) or red (`300K`) context tier via a toast, a note on the next user prompt, and an above-prompt band with a one-key `h` (`/handoff`) button.
+- **What it does:** Warns once when a session crosses your shared yellow (`200K`) or red (`300K`) context tier via a toast, a note on the next user prompt, and an above-prompt band with a one-key `h` (`/handoff`) button. With `context.autoHandoffPercent` set, a session that reaches that share of its window writes its handoff, clears itself, and continues as a fresh session (interactive sessions only, never coordinators or orchestrators).
 - **Harnesses:** **Claude Code only** (uses Claude Code's plugin UI mod API).
 - **Install:**
   ```bash
