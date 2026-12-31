@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { openSqliteFile } from "../src/db.mjs";
 import { ALL_TOOLS } from "../src/mcp-server.mjs";
@@ -600,6 +601,29 @@ try {
     const r = cli(["uninstall", "--purge"], { HOME: purgeHome, X_HARNESS_SEARCH_DB: copy, X_HARNESS_DB: join(TMP, "purge-state.db") });
     assert.equal(r.status, 0, r.stderr);
     assert.equal(existsSync(copy), false);
+  }
+
+  // --- `--help` never runs the command ---
+  if (process.platform !== "win32") {
+    const stubs = join(TMP, "stubs");
+    const ran = join(TMP, "ran");
+    mkdirSync(stubs);
+    for (const name of ["claude", "tmux", "codex", "agy"]) {
+      writeFileSync(join(stubs, name), `#!/bin/sh\necho ${name} >> '${ran}'\n`);
+      chmodSync(join(stubs, name), 0o755);
+    }
+    const PATH = `${stubs}${delimiter}/usr/bin${delimiter}/bin`;
+    const emptyHome = join(TMP, "empty-home");
+    mkdirSync(join(emptyHome, ".claude"), { recursive: true });
+    for (const args of [["launch", "--help"], ["launch", "-h", "--no-tmux"], ["init", "--help"], ["uninstall", "--help"], ["serve", "--help"], ["triage", "--help"], ["handoff", "path", "--rotate", "--help"]]) {
+      const r = cli(args, { PATH, HOME: emptyHome });
+      assert.equal(r.status, 0, `${args.join(" ")}: ${r.stderr}`);
+      assert.match(r.stdout, /Everyday commands:/, args.join(" "));
+    }
+    assert.equal(existsSync(ran), false, "no session was opened");
+    assert.equal(existsSync(join(emptyHome, ".agents")), false, "nothing was installed");
+    assert.match(cli(["search", "--help"]).stdout, /Usage: x-harness search/);
+    assert.match(cli(["update", "--help"]).stdout, /Usage: x-harness update/);
   }
 
   console.log(`SEARCH TESTS PASSED on ${typeof globalThis.Bun !== "undefined" ? "Bun" : "Node"} (${process.version})`);

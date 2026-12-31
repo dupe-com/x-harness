@@ -30,6 +30,7 @@ All notable changes to `x-harness` are documented in this file.
 - **Non-destructive shared skills management (`.x-harness-shared`):** `init` and `uninstall` track only files owned by `x-harness` inside `~/.agents/skills/<name>` and back up conflicting folders before overwriting, preserving user-added scripts and custom skills (#13).
 
 ### Fixed
+- **`--help` never runs a command:** `x-harness launch --help` opened a real session. `--help` or `-h` after any command now only prints help.
 - **`/confused` reads logs more accurately:** It now shows messages sent with an image, messages typed while the agent was working, and the arguments of slash commands. It no longer lists compaction summaries as something you typed, or Codex's own helper sessions.
 - **iTerm2 auto-wake, detached Codex discovery, and `ps` truncation:** Added plain-text Claude/Codex placeholder prompt detection, trailing blank row trimming, `ps -ww` + `lsof` native terminal discovery for detached-daemon MCP servers (such as Codex), removal of AppleScript `System Events` dependency, and bounded terminal contents reads (#25).
 - **`/post-merge` & `/reviews` shell alias resilience:** Replaced `ls` checks with POSIX `[ -f ]` tests so shells aliasing `ls` (e.g. `eza --icons`) still find repo-local post-merge checklists and rebase markers (#23).

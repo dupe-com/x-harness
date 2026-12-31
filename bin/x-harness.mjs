@@ -23,7 +23,14 @@ import {
 } from "../src/cli.mjs";
 import { startMcpServer } from "../src/mcp-server.mjs";
 
-const [cmd = "serve", ...rest] = process.argv.slice(2);
+let [cmd = "serve", ...rest] = process.argv.slice(2);
+
+// `--help` on any command prints help and does nothing else. Without this, `launch --help` opens a
+// real session. These commands print their own usage.
+const beforeDashes = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest;
+if (beforeDashes.some((a) => a === "--help" || a === "-h") && !["search", "update", "upgrade", "migrate-keys"].includes(cmd)) {
+  cmd = "help";
+}
 
 switch (cmd) {
   case "serve":
