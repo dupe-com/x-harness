@@ -7,6 +7,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, r
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
+import { claudeMessage, codexMessage, isCodexSubagent } from "./transcripts.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name, fallback) => {
@@ -124,6 +125,9 @@ const walk = (dir) => {
 walk(join(home, ".codex", "sessions"));
 candidates.sort((a, b) => b.m - a.m);
 
+const keep = (s, m) => {
+  if (m) (m.role === "user" ? s.typed : s.replies).push({ t: m.t, text: m.text });
+};
 const readClaude = (c) => {
   const rows = readRows(c.file);
   const cwds = rows.map((r) => r.cwd).filter(Boolean);
@@ -133,16 +137,7 @@ const readClaude = (c) => {
   const s = { harness: `claude (${basename(c.root)})`, id: basename(c.file, ".jsonl"), where, typed: [], replies: [] };
   for (const r of rows) {
     if (r.timestamp) { s.first ??= r.timestamp; s.last = r.timestamp; }
-    if (r.isSidechain) continue;
-    if (r.type === "user" && typeof r.message?.content === "string" && !r.isMeta) {
-      const text = r.message.content;
-      const cmd = text.match(/<command-name>([^<]*)<\/command-name>[\s\S]*?(?:<command-args>([^<]*)<\/command-args>)?/);
-      if (cmd) s.typed.push({ t: r.timestamp, text: `${cmd[1]} ${cmd[2] || ""}`.trim() });
-      else if (!text.startsWith("<")) s.typed.push({ t: r.timestamp, text });
-    } else if (r.type === "assistant" && Array.isArray(r.message?.content)) {
-      const text = r.message.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
-      if (text) s.replies.push({ t: r.timestamp, text });
-    }
+    keep(s, claudeMessage(r));
   }
   return s;
 };
@@ -154,12 +149,7 @@ const readCodex = (c, meta) => {
   const s = { harness: "codex", id: meta.id, where: meta.cwd, typed: [], replies: [] };
   for (const r of readRows(c.file)) {
     if (r.timestamp) { s.first ??= r.timestamp; s.last = r.timestamp; }
-    const p = r.payload;
-    if (r.type !== "response_item" || p?.type !== "message") continue;
-    const text = (p.content || []).map((b) => b.text || "").join("\n").trim();
-    if (!text) continue;
-    if (p.role === "user" && !text.startsWith("<") && !text.startsWith("# AGENTS.md")) s.typed.push({ t: r.timestamp, text });
-    if (p.role === "assistant") s.replies.push({ t: r.timestamp, text });
+    keep(s, codexMessage(r));
   }
   return s;
 };
@@ -176,7 +166,7 @@ const collect = (exact) => {
       s = readClaude(c);
     } else {
       const meta = codexMeta(c);
-      if (!meta || meta.id === exclude || !inFolder(meta.cwd) || (exact && meta.cwd !== cwd)) continue;
+      if (!meta || isCodexSubagent(meta) || meta.id === exclude || !inFolder(meta.cwd) || (exact && meta.cwd !== cwd)) continue;
       s = readCodex(c, meta);
     }
     if (!inFolder(s.where) || (exact ? s.where !== cwd : s.where === cwd)) continue;

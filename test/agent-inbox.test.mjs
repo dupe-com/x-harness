@@ -295,9 +295,9 @@ try {
   await agy2.request("initialize", { protocolVersion: "2025-03-26" });
   await claude.request("initialize", { protocolVersion: "2025-03-26" });
 
-  // Solo session sees only core tools (12), keeping coord_*/orch_* out of prompt bloat
+  // Solo session sees only core tools (13), keeping coord_*/orch_* out of prompt bloat
   const listedSolo = await agy1.request("tools/list");
-  assert.equal(listedSolo.result.tools.length, 12);
+  assert.equal(listedSolo.result.tools.length, 13);
   const soloNames = new Set(listedSolo.result.tools.map((t) => t.name));
   assert.ok(soloNames.has("inbox_delegate") && soloNames.has("xharness_tool_search"));
   assert.ok(!soloNames.has("coord_status") && !soloNames.has("orch_check"));
@@ -2520,10 +2520,10 @@ try {
   // 16. New T3-inspired features: role-scoped tools, next hints, idempotency, deliver_mode,
   //     stale alert auto-clear, permission ceilings, headless inbox_delegate, and `x-harness call`
   // 16a. Role-scoped tool helper & X_HARNESS_ALL_TOOLS override
-  assert.equal(getExposedTools({ role: "solo", allTools: false }).length, 12);
-  assert.equal(getExposedTools({ role: "coordinator", allTools: false }).length, 15);
-  assert.equal(getExposedTools({ role: "orchestrator", allTools: false }).length, 18);
-  assert.equal(getExposedTools({ role: "solo", allTools: true }).length, 18);
+  assert.equal(getExposedTools({ role: "solo", allTools: false }).length, 13);
+  assert.equal(getExposedTools({ role: "coordinator", allTools: false }).length, 16);
+  assert.equal(getExposedTools({ role: "orchestrator", allTools: false }).length, 19);
+  assert.equal(getExposedTools({ role: "solo", allTools: true }).length, 19);
   assert.ok(searchTools("board").some((t) => t.name === "coord_board"));
 
   // 16b. waiting_for_children state maps to working in buckets & OSC 7501

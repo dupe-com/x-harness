@@ -31,8 +31,8 @@
   ],
   "scripts": {
     "start": "node ./bin/x-harness.mjs serve",
-    "test": "node ./test/agent-inbox.test.mjs",
-    "test:bun": "bun ./test/agent-inbox.test.mjs"
+    "test": "node ./test/agent-inbox.test.mjs && node ./test/search.test.mjs",
+    "test:bun": "bun ./test/agent-inbox.test.mjs && bun ./test/search.test.mjs"
   },
   "engines": {
     "node": ">=22.5.0"

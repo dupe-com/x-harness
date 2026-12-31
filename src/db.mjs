@@ -279,6 +279,20 @@ function applyAdditiveMigrations(raw) {
   `);
 }
 
+/** Opens any SQLite file under Node or Bun, with no schema applied. */
+async function openRaw(dbPath, { readOnly = false } = {}) {
+  if (typeof globalThis.Bun !== "undefined") {
+    const { Database } = await import("bun:sqlite");
+    return new Database(dbPath, readOnly ? { readonly: true } : { create: true });
+  }
+  const { DatabaseSync } = await import("node:sqlite");
+  return readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+}
+
+export async function openSqliteFile(dbPath, options) {
+  return wrapDatabase(await openRaw(dbPath, options), dbPath);
+}
+
 /**
  * Opens the state database. `readOnly` is for inventory commands: it returns null when the file
  * does not exist, and otherwise opens it without creating a folder, a table or a column.
@@ -287,16 +301,7 @@ export async function openDatabase(dbPath = resolveDbPath(), { readOnly = false 
   if (readOnly && !existsSync(dbPath)) return null;
   if (!readOnly) mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
 
-  let raw;
-  const isBun = typeof globalThis.Bun !== "undefined";
-
-  if (isBun) {
-    const { Database } = await import("bun:sqlite");
-    raw = new Database(dbPath, readOnly ? { readonly: true } : { create: true });
-  } else {
-    const { DatabaseSync } = await import("node:sqlite");
-    raw = readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
-  }
+  const raw = await openRaw(dbPath, { readOnly });
 
   if (readOnly) {
     // query_only also covers a Node too old to know the readOnly option.
@@ -334,6 +339,10 @@ function wrapDatabase(raw, dbPath) {
     path: dbPath,
     exec(sql) {
       raw.exec(sql);
+    },
+    /** A reusable statement, for loops where preparing each time would dominate. */
+    prepare(sql) {
+      return raw.prepare(sql);
     },
     get(sql, ...params) {
       return raw.prepare(sql).get(...params) ?? null;

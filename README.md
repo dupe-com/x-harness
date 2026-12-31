@@ -37,6 +37,7 @@
 - ⚡ **Zero-nudge auto-wake.** Sending a message automatically wakes an idle recipient in **tmux**, **iTerm2**, **Ghostty**, **macOS Terminal**, or **VS Code / Cursor integrated terminals** (only when hooks/screen checks confirm it's idle and you're not mid-typing), or triggers an active background `x-harness watch` task. No more switching windows to type *"ok"* or *"check inbox"*.
 - 🧠 **Shared project memory across harnesses & worktrees.** Repo-keyed memory lives in `~/.agents/memory/<repo-id>/` so every git worktree shares one source of truth. Antigravity and Codex automatically load your `MEMORY.md` at session start, and a `PreToolUse` budget guard keeps `MEMORY.md` under its size limit on both Claude Code and Antigravity.
 - 🔁 **Unified cross-harness handoffs.** Bundled `/handoff` skill + `x-harness handoff path --rotate` before clearing or switching tools; the next fresh session in that directory (in *any* harness) picks it up once automatically, sharing `.picked-up` markers so nothing ever double-injects.
+- 🔎 **Search every past session.** `x-harness search 'why did we cap refunds at $100'` finds the old Claude Code, Codex, or Antigravity session where it came up and prints the command to reopen it. Agents can ask too, through the `session_search` tool. The index stays on your machine, with keys and passwords removed before anything is written. ([details →](./docs/SETUP.md#x-harness-search))
 - 🪶 **Zero daemon, zero ports, zero npm dependencies.** Backed by a single local SQLite WAL file using Node 22.5+'s built-in `node:sqlite` or Bun's built-in `bun:sqlite`. Nothing stays running in the background; dead sessions are pruned automatically by PID.
 - 🧩 **One-command setup for every harness.** `x-harness init` wires MCP servers, lifecycle hooks, canonical `~/.agents/skills/` (with relative symlinks that respect dotfiles repos), `~/.local/bin/x-harness`, an optional 2-line terminal status line (`x-harness statusline` — context %, rate limits, model, subagents, git branch, PR badge, unread count, pinned notes), and optional lean-Haiku session briefs (`x-harness sitrep`).
 - 🧭 **Scales up to multi-agent fleets (optional).** Ready when you need workstream Coordinators, an interactive Human Triage TUI (`x-harness triage`), a zero-token Orchestrator gate (`x-harness orch check`), a tmux launcher (`x-harness launch`), or a GitHub PR feedback router (`x-harness pr-watch`). ([details →](./docs/MULTI-AGENT.md))
@@ -120,6 +121,9 @@ Claude Code          Antigravity (agy)          Codex / OpenCode / Cursor
               • direct & broadcast messages + threads
               • optional workstreams, board log & triage answers
                                   │
+             ~/.local/share/x-harness/search-index.db  (separate file)
+              • text of past sessions, secrets removed, safe to delete
+                                  │
              ~/.agents/{skills,memory,handoffs}  (canonical files)
               • shared MEMORY.md per git repo + PreToolUse budget guard
               • once-only SessionStart handoff pickup (.picked-up mtime)
@@ -134,7 +138,7 @@ Claude Code          Antigravity (agy)          Codex / OpenCode / Cursor
 The everyday layer above is all most people need. When you're running parallel git worktrees and want structured Coordinator status, a Human Triage TUI, a zero-token Orchestrator gate, tmux session launching, or GitHub PR feedback routing:
 
 - [**Setup & Reference Guide**](./docs/SETUP.md) — install, verify, and remove instructions for every skill, mod (`context-coach`), hook, and CLI command.
-- [**Multi-Agent Workstreams & Tool Reference**](./docs/MULTI-AGENT.md) — all 14 MCP tools, `coord`, `triage`, `orch`, `launch`, `pr-watch`, and hooks.
+- [**Multi-Agent Workstreams & Tool Reference**](./docs/MULTI-AGENT.md) — all 19 MCP tools, `coord`, `triage`, `orch`, `launch`, `pr-watch`, and hooks.
 - [**Architecture**](./docs/ARCHITECTURE.md) — the full 4-layer design and SQLite schema.
 
 ## What this is *not*

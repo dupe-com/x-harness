@@ -197,8 +197,8 @@ bundled skill descriptions stay under 400 characters (a test enforces this).
 - **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/done`).
 
 ### `confused`
-- **What it does:** Catches you up when you've lost track: what this session, or the last ones in this folder, was working on, where it stands, what is left, and the one next step. Its script (`scripts/recent.mjs`) reads past session logs from every Claude Code account folder (`~/.claude*`) and from Codex. It also uses the branch, the PR and the handoff note. It reads only. Named `confused` because Claude Code has a built-in `/recap` (a one-line summary of the current session), and a skill with that name would replace it.
-- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor. Past logs are read for Claude Code and Codex sessions only.
+- **What it does:** Catches you up when you've lost track: what this session, or the last ones in this folder, was working on, where it stands, what is left, and the one next step. Its script (`scripts/recent.mjs`) reads past session logs from every Claude Code account folder (`~/.claude*`) and from Codex. For a question about a topic it runs `x-harness search`, which covers every folder. It also uses the branch, the PR and the handoff note. It reads only. Named `confused` because Claude Code has a built-in `/recap` (a one-line summary of the current session), and a skill with that name would replace it.
+- **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor. The recent-sessions script reads Claude Code and Codex logs; topic search also covers Antigravity.
 - **Install:** `x-harness init`
 - **Verify:** `node ~/.agents/skills/confused/scripts/recent.mjs --cwd <a folder you worked in>`, or type `/confused` in a fresh session.
 - **Remove:** `x-harness uninstall` (or `rm -rf ~/.agents/skills/confused`).
@@ -330,6 +330,20 @@ All commands ship inside the single zero-dependency `x-harness` CLI (`~/.local/b
 - **Verify:** `x-harness messages --limit 10` (or `x-harness messages --follow`).
 - **Remove:** `x-harness uninstall`
 
+### `x-harness search`
+- **What it does:** Finds past sessions by what you typed and what the agent replied, across every folder. Shows the best match per session with its date, folder, harness and the command that reopens it. Agents have the same search as the `session_search` MCP tool.
+- **Harnesses:** Claude Code (every `~/.claude*` account folder), Codex and Antigravity (`agy`). Subagent logs and `x-harness sitrep` runs are left out.
+- **Install:** Included with `x-harness init`. The first search builds the index and shows progress; later ones read only what is new. There is no background process.
+- **Options:** `--project <name|path>`, `--harness <claude|codex|agy>`, `--days <n>`, `--limit <n>`, `--json`, `--max-seconds <n>` (stop updating the index after n seconds and search what is there) and `--rebuild`. Use single quotes around the question, because the shell changes `$100` inside double quotes. Put `"double quotes"` inside it to match an exact phrase.
+- **What is stored:** Only message text, never tool calls, tool output or thinking. Private keys, API keys, tokens and passwords are replaced with `[redacted]` before anything is written. This works by pattern, so an unusual secret with no telltale words around it can be missed. The index is `search-index.db` next to `state.db`, readable only by you (`X_HARNESS_SEARCH_DB` moves it). x-harness never uploads, syncs or bundles it; a backup of your whole disk can include it.
+- **Leaving folders out:** List folder names or paths in `~/.config/x-harness/config.json`, for example `{ "search": { "exclude": ["private-lane", "~/Work/secret-project"] } }`, or set `X_HARNESS_SEARCH_EXCLUDE` (comma-separated). A session with any message sent from such a folder is not indexed, and one already indexed is erased on the next search. Sessions elsewhere that only mention the folder are still indexed. While the list is set, a session whose folder is not known is left out too.
+- **Deleted logs:** Harnesses delete old logs. Messages already indexed still show up, marked as impossible to reopen. A rebuild reads only the logs that exist, so it forgets the rest. An update that changes the index format or the secret rules rebuilds it automatically.
+- **Removed worktrees:** Claude Code can reopen a session only from the folder it started in. If that folder is gone, the command creates it again, empty.
+- **Project names:** `--project shop` matches `shop`, `shop-web` and `my-shop/branches/x`, but not `workshop`.
+- **JSON:** `version` is `1`. New fields may be added; a renamed or removed field raises it. `index.complete` is `false` when a time limit left logs unread: run the search again.
+- **Verify:** `x-harness search 'something you worked on' --limit 3`
+- **Remove:** `x-harness uninstall --purge`, or delete `search-index.db`, `search-index.db-wal` and `search-index.db-shm`.
+
 ### `x-harness memory`
 - **What it does:** Inspects, locates, or symlinks a repository's canonical shared memory directory (`~/.agents/memory/<repo-id>/`).
 - **Harnesses:** Claude Code, Antigravity (`agy`), Codex, OpenCode, Cursor.
@@ -388,7 +402,7 @@ All commands ship inside the single zero-dependency `x-harness` CLI (`~/.local/b
 - **Remove:** `x-harness uninstall`
 
 ### `x-harness uninstall`
-- **What it does:** Removes all `x-harness` MCP registrations, lifecycle hooks, bundled skills (unless `--keep-skill`), and the `~/.local/bin/x-harness` symlink (add `--purge` to delete `state.db`).
+- **What it does:** Removes all `x-harness` MCP registrations, lifecycle hooks, bundled skills (unless `--keep-skill`), and the `~/.local/bin/x-harness` symlink (add `--purge` to delete `state.db` and the search index).
 - **Harnesses:** All.
 - **Install:** Included with `x-harness init`.
 - **Verify:** `x-harness uninstall && x-harness status`

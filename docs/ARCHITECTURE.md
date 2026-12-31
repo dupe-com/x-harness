@@ -172,6 +172,8 @@ All portable assets follow the [Agent Skills](https://agentskills.io) standard w
 agent-inbox/
 ├── bin/agent-inbox.mjs           # Unified CLI entrypoint
 ├── src/                          # 100% harness-agnostic Node >=22.5 / Bun core
+│   ├── search.mjs                # Past-session search index (own SQLite file, FTS5)
+│   ├── redact.mjs                # Removes secrets before text is indexed
 │   ├── db.mjs                    # SQLite WAL + schema migrations
 │   ├── core.mjs                  # Layer 1: agents, messages, threads
 │   ├── cli.mjs                   # CLI commands, hooks, canonical symlink installer

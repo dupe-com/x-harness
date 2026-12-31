@@ -31,6 +31,8 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
 export const BRIEF_VERSION = 5;
+/** How every sitrep prompt starts; search.mjs uses it to skip the logs these runs leave behind. */
+export const SITREP_PROMPT_LEAD = "You are writing a terse situation report";
 const TAIL_BYTES = 200_000;
 const BRIEF_INPUT_CHARS = 7000;
 const STALE_MIN_AGE_MS = 60_000;
@@ -325,7 +327,7 @@ export function generateBrief(sess, { home = homedir(), model = defaultSitrepMod
   if (ctx) excerpt = `${ctx}\n${excerpt}`;
 
   const prompt = [
-    "You are writing a terse situation report for a developer who just switched back to this terminal tab and needs to recall what's going on in this AI coding session. Below is the tail of the session transcript (USER/ASSISTANT/TOOL lines).",
+    `${SITREP_PROMPT_LEAD} for a developer who just switched back to this terminal tab and needs to recall what's going on in this AI coding session. Below is the tail of the session transcript (USER/ASSISTANT/TOOL lines).`,
     "",
     "Output EXACTLY four lines, nothing else. Telegraphic style — drop articles and filler, plain language, no jargon. These render in a one-line status bar, so the character limits are HARD limits. Never annotate lines with character counts or anything else:",
     "ASK: <the session's mission, synthesized in your own words (NOT the ask quoted back), folding in how it evolved — MAX 55 characters>",

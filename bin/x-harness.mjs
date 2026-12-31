@@ -59,6 +59,12 @@ switch (cmd) {
   case "messages":
     await runMessages(rest);
     break;
+  case "search": {
+    // Loaded on demand, so hooks and every other command start without it.
+    const { runSearch } = await import("../src/search.mjs");
+    process.exitCode = await runSearch(rest);
+    break;
+  }
   case "memory":
     await runMemory(rest);
     break;
@@ -108,6 +114,8 @@ Everyday commands:
                                                    AI-distilled 1-line session briefs (lean Haiku) & SSH fleet view
   x-harness messages [--follow] [--limit N] [--agent <name>]
                                                    Live human-facing message & delivery/read receipt feed
+  x-harness search '<question>' [--project <p>] [--harness <h>] [--days N] [--limit N] [--json]
+                                                   Find past Claude, Codex & agy sessions by what was said
   x-harness memory [status|link|path] [--cwd <d>]  Inspect or link shared repo memory (~/.agents/memory)
   x-harness handoff [status|path --rotate]         Inspect or rotate a cross-harness handoff note
   x-harness handoff candidates [--json]            List live lanes by context size: which should hand off

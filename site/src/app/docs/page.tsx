@@ -50,6 +50,11 @@ const MESSAGING_TOOLS = [
     purpose:
       "Return canonical memory directory, MEMORY.md content, and topic files for the current repo",
   },
+  {
+    name: "session_search",
+    purpose:
+      "Find past Claude Code, Codex and Antigravity sessions by what was said, with the command to reopen each one",
+  },
 ];
 
 const COORD_TOOLS = [

@@ -4,9 +4,9 @@ Everything below is **opt-in**. You don't need any of it to use `x-harness` for 
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design.
 
-## All 18 MCP Tools (Role-Scoped by Default)
+## All 19 MCP Tools (Role-Scoped by Default)
 
-Solo and builder sessions see the 12 core tools upfront (keeping `coord_*` and `orch_*` schemas out of everyday context). Registering as `role: "coordinator"` / `"orchestrator"` or calling `xharness_tool_search` unlocks the rest dynamically via `notifications/tools/list_changed` (set `X_HARNESS_ALL_TOOLS=1` to always list all 18). Any tool can also be called via the shell fallback `x-harness call <tool> '<json>'`.
+Solo and builder sessions see the 13 core tools upfront (keeping `coord_*` and `orch_*` schemas out of everyday context). Registering as `role: "coordinator"` / `"orchestrator"` or calling `xharness_tool_search` unlocks the rest dynamically via `notifications/tools/list_changed` (set `X_HARNESS_ALL_TOOLS=1` to always list all 19). Any tool can also be called via the shell fallback `x-harness call <tool> '<json>'`.
 
 ### Messaging, Delegation & Presence (Core)
 | Tool | Purpose |
@@ -22,6 +22,7 @@ Solo and builder sessions see the 12 core tools upfront (keeping `coord_*` and `
 | `inbox_delegate_status` | Inspect one delegated task (marks result delivered) or list recent delegations with `work_state` (`working` / `waiting_for_children` / `result_available`) |
 | `inbox_delegate_cancel` | Stop a running delegated task by `task_id` |
 | `memory_info` | Return canonical memory directory, `MEMORY.md` content, and topic files for the current repo |
+| `session_search` | Find past Claude Code, Codex and Antigravity sessions by what was said, with date, folder and reopen command (same as `x-harness search --json`) |
 | `xharness_tool_search` | Dynamically load optional `coord_*` / `orch_*` tools on demand |
 
 ### Workstream Coordination & Orchestration

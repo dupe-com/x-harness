@@ -2990,5 +2990,11 @@ export async function runUninstall(argv) {
       rmSync(dbPath + suffix, { force: true });
     }
     console.log(`[purged] ${dbPath}`);
+    const { removeSearchIndex, resolveSearchDbPath } = await import("./search.mjs");
+    const searchPath = resolveSearchDbPath();
+    if (existsSync(searchPath)) {
+      removeSearchIndex(searchPath);
+      console.log(`[purged] ${searchPath}`);
+    }
   }
 }
